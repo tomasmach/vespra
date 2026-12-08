@@ -5,9 +5,58 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestWebFetchToolRefusesLocalServer(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write([]byte("token = \"secret\""))
+	}))
+	defer srv.Close()
+
+	localhostURL := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/api/config"
+	for _, url := range []string{srv.URL + "/api/config", localhostURL} {
+		args, _ := json.Marshal(map[string]string{"url": url})
+		result, err := (&webFetchTool{}).Call(context.Background(), args)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result != "Error: only public internet addresses can be fetched." {
+			t.Errorf("%s: expected refusal, got: %s", url, result)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Errorf("local server received %d requests, want 0", hits.Load())
+	}
+}
+
+func TestIsPublicAddress(t *testing.T) {
+	for address, want := range map[string]bool{
+		"127.0.0.1":         false,
+		"::1":               false,
+		"::ffff:127.0.0.1":  false,
+		"0.0.0.0":           false,
+		"10.0.0.5":          false,
+		"172.18.0.1":        false,
+		"192.168.1.32":      false,
+		"169.254.169.254":   false,
+		"100.69.148.43":     false,
+		"fd7a:115c:a1e0::1": false,
+		"fe80::1":           false,
+		"::%eth0":           false,
+		"8.8.8.8":           true,
+		"2606:4700::1111":   true,
+	} {
+		if got := isPublicAddress(netip.MustParseAddr(address)); got != want {
+			t.Errorf("isPublicAddress(%s) = %v, want %v", address, got, want)
+		}
+	}
+}
 
 func TestExtractText(t *testing.T) {
 	html := `<html><head><title>Test</title><style>body{color:red}</style></head>
@@ -92,7 +141,7 @@ func TestWebFetchToolHTTPError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tool := &webFetchTool{}
+	tool := &webFetchTool{allowLocal: true}
 	args, _ := json.Marshal(map[string]string{"url": srv.URL})
 	result, err := tool.Call(context.Background(), args)
 	if err != nil {
@@ -110,7 +159,7 @@ func TestWebFetchToolSuccess(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tool := &webFetchTool{}
+	tool := &webFetchTool{allowLocal: true}
 	args, _ := json.Marshal(map[string]string{"url": srv.URL})
 	result, err := tool.Call(context.Background(), args)
 	if err != nil {
@@ -134,7 +183,7 @@ func TestWebFetchToolTruncation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tool := &webFetchTool{}
+	tool := &webFetchTool{allowLocal: true}
 	args, _ := json.Marshal(map[string]string{"url": srv.URL})
 	result, err := tool.Call(context.Background(), args)
 	if err != nil {

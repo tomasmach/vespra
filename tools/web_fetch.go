@@ -3,10 +3,14 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/html"
@@ -29,8 +33,53 @@ var skipTags = map[string]bool{
 	"iframe":   true,
 }
 
+var errNonPublicAddress = errors.New("address is not on the public internet")
+
+var tailscaleAddresses = netip.MustParsePrefix("100.64.0.0/10")
+
+var publicInternetClient = newPublicInternetClient()
+
+func newPublicInternetClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   rejectNonPublicAddress,
+	}).DialContext
+	return &http.Client{Transport: transport}
+}
+
+func rejectNonPublicAddress(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return err
+	}
+	if !isPublicAddress(ip) {
+		return fmt.Errorf("%w: %s", errNonPublicAddress, ip)
+	}
+	return nil
+}
+
+func isPublicAddress(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.Zone() == "" && ip.IsGlobalUnicast() && !ip.IsPrivate() && !tailscaleAddresses.Contains(ip)
+}
+
 type webFetchTool struct {
 	timeoutSeconds int
+	allowLocal     bool // for testing
+}
+
+func (t *webFetchTool) client() *http.Client {
+	if t.allowLocal {
+		return http.DefaultClient
+	}
+	return publicInternetClient
 }
 
 func (t *webFetchTool) Name() string { return ToolNameWebFetch }
@@ -75,7 +124,10 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 	req.Header.Set("User-Agent", "Vespra/1.0 (Discord Bot)")
 	req.Header.Set("Accept", "text/html")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := t.client().Do(req)
+	if errors.Is(err, errNonPublicAddress) {
+		return "Error: only public internet addresses can be fetched.", nil
+	}
 	if err != nil {
 		return fmt.Sprintf("Error: failed to fetch URL: %s", err), nil
 	}

@@ -87,6 +87,7 @@ go test -tags sqlite_fts5 ./...
 - In server channels the system prompt lists up to 50 of the server's custom emoji as `<:name:id>` (`<a:name:id>` for animated), taken from the gateway state cache with a REST fallback and cached per agent for 10 minutes. The `react` tool accepts the same tags
 - Embeddings stored as little-endian float32 blobs in SQLite
 - Bot messages suppress link previews; generated images still show because they are uploaded as attachments
+- `web_fetch` connects only to public internet addresses. It checks the IP of every connection, including redirects, so loopback, private, link-local and Tailscale (`100.64.0.0/10`) addresses are refused and the bot cannot read its own web UI or other local services
 - Soft-delete only for memories (`forgotten=1` flag)
 - Tool-call loop repeats until LLM produces plain text (no tool calls)
 - Discord messages split at the 2000-char limit, after a line break or space so words stay whole. Discord has no tables, so the prompt forbids them and any markdown table outside a code block is sent as a list
