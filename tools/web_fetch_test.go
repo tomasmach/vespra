@@ -48,6 +48,7 @@ func TestIsPublicAddress(t *testing.T) {
 		"100.69.148.43":     false,
 		"fd7a:115c:a1e0::1": false,
 		"fe80::1":           false,
+		"::%eth0":           false,
 		"8.8.8.8":           true,
 		"2606:4700::1111":   true,
 	} {

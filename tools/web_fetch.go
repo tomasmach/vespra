@@ -37,11 +37,17 @@ var errNonPublicAddress = errors.New("address is not on the public internet")
 
 var tailscaleAddresses = netip.MustParsePrefix("100.64.0.0/10")
 
-var publicInternetClient = &http.Client{
-	Transport: &http.Transport{
-		DialContext:       (&net.Dialer{Control: rejectNonPublicAddress}).DialContext,
-		ForceAttemptHTTP2: true,
-	},
+var publicInternetClient = newPublicInternetClient()
+
+func newPublicInternetClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   rejectNonPublicAddress,
+	}).DialContext
+	return &http.Client{Transport: transport}
 }
 
 func rejectNonPublicAddress(_, address string, _ syscall.RawConn) error {
@@ -61,7 +67,7 @@ func rejectNonPublicAddress(_, address string, _ syscall.RawConn) error {
 
 func isPublicAddress(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !tailscaleAddresses.Contains(ip)
+	return ip.Zone() == "" && ip.IsGlobalUnicast() && !ip.IsPrivate() && !tailscaleAddresses.Contains(ip)
 }
 
 type webFetchTool struct {
