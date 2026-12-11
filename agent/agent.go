@@ -114,8 +114,7 @@ type ChannelAgent struct {
 	imageWg           sync.WaitGroup // tracks in-flight image generation goroutines
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
 
-	firstMessageID string // first message this agent recorded or answered; backfill loads what came before it
-	backfilled     bool   // channel history from before this agent started is loaded
+	lastSeenID string // newest channel message history already covers; catchUp loads what came after it
 
 	ctx        context.Context               // agent's own context; set at the start of run()
 	msgCh      chan *discordgo.MessageCreate // buffered 100
@@ -387,21 +386,17 @@ func earlierMediaParts(ctx context.Context, httpClient *http.Client, msgs, attac
 	return parts
 }
 
-// earlierMedia returns a message with the images from the earlierMediaLookback
-// messages before beforeID, so the bot sees every recent image in the channel.
-// It goes to the model in front of the conversation and is left out of history:
-// the next turn looks the images up again. attached are the messages whose media
-// the user message already has. A main model that sees images gets them as they
-// are; a text-only one gets the vision model's description, written with
-// question, the user message, in view. The result is nil when there is nothing
-// to show.
-func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, question, beforeID, botID, botName string, attached ...*discordgo.Message) *llm.Message {
-	msgs, err := a.resources.Session.ChannelMessages(a.channelID, earlierMediaLookback, beforeID, "", "", discordgo.WithContext(ctx))
-	if err != nil {
-		a.logger.Warn("failed to fetch earlier messages for media", "error", err)
-		return nil
-	}
-	parts := earlierMediaParts(ctx, a.httpClient, msgs, attached, botID, botName)
+// earlierMedia returns a message with the images from recent, the channel
+// messages before the current one, newest first, so the bot sees every recent
+// image in the channel. It looks at the newest earlierMediaLookback of them.
+// The message goes to the model in front of the conversation and is left out of
+// history: the next turn looks the images up again. attached are the messages
+// whose media the user message already has. A main model that sees images gets
+// them as they are; a text-only one gets the vision model's description,
+// written with question, the user message, in view. The result is nil when
+// there is nothing to show.
+func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, question string, recent []*discordgo.Message, botID, botName string, attached ...*discordgo.Message) *llm.Message {
+	parts := earlierMediaParts(ctx, a.httpClient, recent[:min(len(recent), earlierMediaLookback)], attached, botID, botName)
 	if len(parts) == 0 {
 		return nil
 	}
@@ -762,36 +757,57 @@ func (a *ChannelAgent) run(ctx context.Context) {
 	}
 }
 
-func (a *ChannelAgent) backfillHistory(ctx context.Context, beforeID string) []llm.Message {
-	limit := a.cfgStore.Get().Agent.HistoryBackfillLimit
-	if limit <= 0 {
-		return nil
-	}
-	if limit > 100 {
-		limit = 100 // Discord API max
-	}
-	msgs, err := a.resources.Session.ChannelMessages(a.channelID, limit, beforeID, "", "")
+// newerID reports whether Discord message ID id is newer than than. IDs are
+// decimal snowflakes that grow over time; "" is older than every ID.
+func newerID(id, than string) bool {
+	return len(id) > len(than) || (len(id) == len(than) && id > than)
+}
+
+// catchUp adds to history the channel messages it does not cover yet: those
+// older than firstID, the first message of the turn ("" when no message
+// started it), and newer than lastSeenID, up to history_backfill_limit of
+// them. Reading them from Discord at the start of a turn, not when they arrive,
+// costs nothing for a message nobody addressed to the bot and gives the text as
+// it stands now, without messages deleted since. The bot's own messages are
+// taken only on the first load; later ones are in history from the turns that
+// sent them. It returns the messages before lastID, newest first, for
+// earlierMedia.
+func (a *ChannelAgent) catchUp(ctx context.Context, cfg *config.Config, firstID, lastID string) []*discordgo.Message {
+	backfill := min(max(cfg.Agent.HistoryBackfillLimit, 0), 100) // Discord API max
+	msgs, err := a.resources.Session.ChannelMessages(a.channelID, max(backfill, earlierMediaLookback), lastID, "", "", discordgo.WithContext(ctx))
 	if err != nil {
-		a.logger.Warn("failed to backfill channel history", "error", err)
+		a.logger.Warn("failed to fetch channel messages", "error", err)
 		return nil
 	}
 	botID := a.resources.Session.State.User.ID
 	botName := a.resources.Session.State.User.Username
+	firstLoad := a.lastSeenID == ""
+	seen := a.lastSeenID
 	// msgs is newest-first; reverse to chronological order
-	history := make([]llm.Message, 0, len(msgs))
-	for i := len(msgs) - 1; i >= 0; i-- {
-		m := msgs[i]
+	for _, m := range slices.Backward(msgs[:min(len(msgs), backfill)]) {
+		if !newerID(m.ID, a.lastSeenID) || (firstID != "" && !newerID(firstID, m.ID)) {
+			continue
+		}
+		seen = m.ID
 		switch {
 		case m.Author == nil:
 		case m.Author.ID == botID:
-			if m.Content != "" {
-				history = append(history, llm.Message{Role: "assistant", Content: m.Content})
+			if firstLoad && m.Content != "" {
+				a.history = append(a.history, llm.Message{Role: "assistant", Content: m.Content})
 			}
-		case !m.Author.Bot && messageBody(m, botID, botName) != "":
-			history = append(history, llm.Message{Role: "user", Content: historyUserContent(m, botID, botName)})
+		case !m.Author.Bot && !a.ignores(m.Author.ID) && messageBody(m, botID, botName) != "":
+			a.history = append(a.history, llm.Message{Role: "user", Content: historyUserContent(m, botID, botName)})
 		}
 	}
-	return history
+	a.lastSeenID = seen
+	a.history = capHistory(a.history, cfg.Agent.HistoryLimit)
+	return msgs
+}
+
+// ignores reports whether userID is on the agent's ignore list, whose messages
+// the router drops.
+func (a *ChannelAgent) ignores(userID string) bool {
+	return a.resources.Config != nil && slices.Contains(a.resources.Config.IgnoreUsers, userID)
 }
 
 // capHistory keeps the newest limit messages and repairs what the cut left behind.
@@ -800,37 +816,6 @@ func capHistory(history []llm.Message, limit int) []llm.Message {
 		history = history[len(history)-limit:]
 	}
 	return sanitizeHistory(history)
-}
-
-// observe records messages nobody addressed to the bot in a mention channel,
-// so a later turn knows what was said in between. It makes no LLM or Discord
-// call.
-func (a *ChannelAgent) observe(cfg *config.Config, botID, botName string, msgs ...*discordgo.MessageCreate) {
-	for _, m := range msgs {
-		if messageBody(m.Message, botID, botName) == "" {
-			continue
-		}
-		a.history = append(a.history, llm.Message{Role: "user", Content: historyUserContent(m.Message, botID, botName)})
-	}
-	a.history = capHistory(a.history, cfg.Agent.HistoryLimit)
-}
-
-// ensureBackfill loads, once per agent, the channel messages from before the
-// first message this agent recorded or answered and puts them in front of
-// history. Without such a message it loads the messages before beforeID ("" for
-// the latest).
-func (a *ChannelAgent) ensureBackfill(ctx context.Context, cfg *config.Config, beforeID string) {
-	if a.backfilled {
-		return
-	}
-	a.backfilled = true
-	if a.firstMessageID != "" {
-		beforeID = a.firstMessageID
-	}
-	if len(a.history) >= cfg.Agent.HistoryLimit {
-		return
-	}
-	a.history = capHistory(append(a.backfillHistory(ctx, beforeID), a.history...), cfg.Agent.HistoryLimit)
 }
 
 // recordPendingReactions records queued reactions before a turn. select picks
@@ -858,16 +843,19 @@ const reactionNotePrefix = "[reaction] "
 
 // recordReaction adds a reaction to history as a user note, so the next turn
 // sees how people reacted without the reaction causing a reply. Reactions to
-// the same message in a row share one note.
+// the same message in a row share one note. An empty history stays empty,
+// because the note would end up in front of the channel messages the next turn
+// loads.
 func recordReaction(history []llm.Message, note reactionNote, limit int) []llm.Message {
+	if len(history) == 0 {
+		return history
+	}
 	entry := note.userLabel + " reacted " + note.emoji
 	target := " to your message: \"" + note.snippet + "\""
-	if len(history) > 0 {
-		if last := &history[len(history)-1]; last.Role == "user" && len(last.ContentParts) == 0 &&
-			strings.HasPrefix(last.Content, reactionNotePrefix) && strings.HasSuffix(last.Content, target) {
-			last.Content = strings.TrimSuffix(last.Content, target) + ", " + entry + target
-			return history
-		}
+	if last := &history[len(history)-1]; last.Role == "user" && len(last.ContentParts) == 0 &&
+		strings.HasPrefix(last.Content, reactionNotePrefix) && strings.HasSuffix(last.Content, target) {
+		last.Content = strings.TrimSuffix(last.Content, target) + ", " + entry + target
+		return history
 	}
 	return capHistory(append(history, llm.Message{Role: "user", Content: reactionNotePrefix + entry + target}), limit)
 }
@@ -1029,6 +1017,10 @@ type turnParams struct {
 	// history; nil when there is none. Next to the newest message it drew a
 	// text-only model away from that message.
 	earlierMedia *llm.Message
+	// lastMessageID is the newest channel message this turn answers; history
+	// covers the channel up to it once the turn is stored. "" for turns that
+	// no channel message started.
+	lastMessageID string
 }
 
 func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.MessageCreate) {
@@ -1040,15 +1032,13 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	botName := a.resources.Session.State.User.Username
 	addressed := isAddressedToBot(msg, botID, botName)
 
-	if mode == config.ModeNone {
+	switch mode {
+	case config.ModeNone:
 		return
-	}
-	if a.firstMessageID == "" {
-		a.firstMessageID = msg.ID
-	}
-	if mode == config.ModeMention && !addressed {
-		a.observe(cfg, botID, botName, msg)
-		return
+	case config.ModeMention:
+		if !addressed {
+			return
+		}
 	}
 
 	directedAtOther := !addressed && mode == "smart" && isDirectedAtOther(msg, botID, botName)
@@ -1059,7 +1049,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	}
 	defer stopTyping()
 
-	a.ensureBackfill(ctx, cfg, msg.ID)
+	recent := a.catchUp(ctx, cfg, msg.ID, msg.ID)
 
 	var userID string
 	if msg.Author != nil {
@@ -1086,7 +1076,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	}
 
 	userMsg := buildUserMessage(ctx, a.httpClient, msg, botID, botName)
-	earlierMedia := a.earlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), msg.ID, botID, botName, msg.ReferencedMessage)
+	earlierMedia := a.earlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), recent, botID, botName, msg.ReferencedMessage)
 	mediaDescription := a.prepareMedia(ctx, cfg, &userMsg)
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
 	copy(llmMsgs, a.history)
@@ -1099,6 +1089,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 		reg:              reg,
 		llmMsgs:          llmMsgs,
 		earlierMedia:     earlierMedia,
+		lastMessageID:    msg.ID,
 		userMsgText:      messageLine(msg.Message, botID, botName),
 		addressed:        addressed,
 		directedAtOther:  directedAtOther,
@@ -1284,15 +1275,13 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		}
 	}
 
-	if mode == config.ModeNone {
+	switch mode {
+	case config.ModeNone:
 		return
-	}
-	if a.firstMessageID == "" {
-		a.firstMessageID = msgs[0].ID
-	}
-	if mode == config.ModeMention && !anyAddressed {
-		a.observe(cfg, botID, botName, msgs...)
-		return
+	case config.ModeMention:
+		if !anyAddressed {
+			return
+		}
 	}
 
 	var allDirectedAtOther bool
@@ -1312,7 +1301,9 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	defer stopTyping()
 
-	a.ensureBackfill(ctx, cfg, msgs[0].ID)
+	// Fetching back from the last message also covers media posted between the
+	// batch messages that never reached the agent, such as other bots'.
+	recent := a.catchUp(ctx, cfg, msgs[0].ID, lastMsg.ID)
 
 	recallParts := make([]string, 0, len(msgs))
 	for _, m := range msgs {
@@ -1355,13 +1346,11 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 
 	combinedUserMsg := a.buildCombinedUserMessage(ctx, msgs, botID, botName)
-	// Looking back from the last message also covers messages posted between
-	// the batch messages that never reached the agent, such as other bots'.
 	attached := make([]*discordgo.Message, 0, 2*len(msgs))
 	for _, m := range msgs {
 		attached = append(attached, m.Message, m.ReferencedMessage)
 	}
-	earlierMedia := a.earlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), lastMsg.ID, botID, botName, attached...)
+	earlierMedia := a.earlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
 	mediaDescription := a.prepareMedia(ctx, cfg, &combinedUserMsg)
 
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
@@ -1380,6 +1369,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		reg:              reg,
 		llmMsgs:          llmMsgs,
 		earlierMedia:     earlierMedia,
+		lastMessageID:    lastMsg.ID,
 		userMsgText:      strings.Join(userLogLines, "\n"),
 		addressed:        anyAddressed,
 		directedAtOther:  allDirectedAtOther,
@@ -1412,7 +1402,11 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	mode := cfg.ResolveResponseMode(a.serverID, a.channelID, a.parentID)
 	stopTyping := a.startTyping(ctx)
 	defer stopTyping()
-	a.ensureBackfill(ctx, cfg, "")
+	// A none channel is loaded once; later tasks there read it with
+	// search_messages, so its messages do not keep flowing into history.
+	if mode != config.ModeNone || a.lastSeenID == "" {
+		a.catchUp(ctx, cfg, "", "")
+	}
 	botName := a.resources.Session.State.User.Username
 	when := task.NextRun.Format("2006-01-02 15:04 MST (UTC-07:00)")
 	if task.At != "" {
@@ -2046,6 +2040,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	}
 	tp.llmMsgs = sanitizeHistory(tp.llmMsgs)
 	a.history = tp.llmMsgs
+	if tp.lastMessageID != "" {
+		a.lastSeenID = tp.lastMessageID
+	}
 	if assistantContent != "" || tp.reg.Replied || tp.reg.Polled {
 		a.turnCount++
 		if interval := cfg.Agent.MemoryExtractionInterval; interval > 0 && a.turnCount%interval == 0 {

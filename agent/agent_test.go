@@ -2009,6 +2009,12 @@ func TestRecordReaction(t *testing.T) {
 		}
 	})
 
+	t.Run("leaves empty history for backfill", func(t *testing.T) {
+		if got := recordReaction(nil, laugh, 20); len(got) != 0 {
+			t.Fatalf("got %+v, want empty history", got)
+		}
+	})
+
 	t.Run("trim keeps history starting with a user message", func(t *testing.T) {
 		got := recordReaction([]llm.Message{user, reply}, laugh, 2)
 		if len(got) != 1 || got[0].Role != "user" || !strings.HasPrefix(got[0].Content, reactionNotePrefix) {

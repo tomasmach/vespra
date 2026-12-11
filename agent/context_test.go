@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -106,38 +107,44 @@ func guildMsg(id, userID, username, content string, sent time.Time) *discordgo.M
 }
 
 // A question nobody put to the bot, followed by a short message that passes it
-// on to the bot: the bot can answer only when it kept the question.
-func TestMentionChannelKeepsMessagesTheBotDidNotAnswer(t *testing.T) {
-	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`,
-		`[{"id":"90","content":"kup si midnight","author":{"id":"u9","username":"roytak"},"timestamp":"`+time.Date(2026, 12, 11, 15, 34, 0, 0, time.Local).Format(time.RFC3339)+`"}]`,
-		`{"role":"assistant","content":"Základ stojí 50 eur."}`)
+// on to the bot: the bot can answer only when it read the question.
+func TestMentionChannelReadsMessagesSinceTheLastTurn(t *testing.T) {
 	at := func(minute int) time.Time { return time.Date(2026, 12, 11, 15, minute, 0, 0, time.Local) }
+	channelMsg := func(id, userID, username, content string, minute int) string {
+		return fmt.Sprintf(`{"id":%q,"content":%q,"author":{"id":%q,"username":%q},"timestamp":%q}`, id, content, userID, username, at(minute).Format(time.RFC3339))
+	}
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`,
+		"["+channelMsg("100", "u1", "retard", "kolik je midnight", 35)+","+channelMsg("090", "u9", "roytak", "kup si midnight", 34)+"]",
+		`{"role":"assistant","content":"Základ stojí 50 eur."}`, `{"role":"assistant","content":"Epic 90."}`)
 
 	a.handleMessage(context.Background(), guildMsg("100", "u1", "retard", "kolik je midnight", at(35)))
 	if len(rec.requests) != 0 || len(rec.historyBefore) != 0 {
 		t.Fatalf("a message not addressed to the bot caused %d chat and %d Discord requests", len(rec.requests), len(rec.historyBefore))
 	}
 	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> kolik", at(36)))
+	a.handleMessage(context.Background(), guildMsg("102", "u2", "jacky32", "<@bot> a epic?", at(37)))
 
-	if len(rec.requests) == 0 {
-		t.Fatal("the addressed message caused no chat request")
+	want := [][]string{
+		{
+			"[Dec 11 15:34] roytak (<@u9>): kup si midnight",
+			"[Dec 11 15:35] retard (<@u1>): kolik je midnight",
+			"[Dec 11 15:36] jacky32 (<@u2>): @Vespra kolik",
+		},
+		{
+			"[Dec 11 15:34] roytak (<@u9>): kup si midnight",
+			"[Dec 11 15:35] retard (<@u1>): kolik je midnight",
+			"[Dec 11 15:36] jacky32 (<@u2>): @Vespra kolik",
+			"Základ stojí 50 eur.",
+			"[Dec 11 15:37] jacky32 (<@u2>): @Vespra a epic?",
+		},
 	}
-	got := rec.requests[0]
-	want := []string{
-		"[Dec 11 15:34] roytak (<@u9>): kup si midnight",
-		"[Dec 11 15:35] retard (<@u1>): kolik je midnight",
-		"[Dec 11 15:36] jacky32 (<@u2>): @Vespra kolik",
-	}
-	if len(got) != len(want) {
-		t.Fatalf("model got %d messages %q, want %d", len(got), got, len(want))
+	if len(rec.requests) != len(want) {
+		t.Fatalf("%d chat requests, want %d", len(rec.requests), len(want))
 	}
 	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("message %d = %q, want %q", i, got[i], want[i])
+		if !slices.Equal(rec.requests[i], want[i]) {
+			t.Errorf("turn %d: model got %q, want %q", i+1, rec.requests[i], want[i])
 		}
-	}
-	if rec.historyBefore[0] != "5:100" {
-		t.Errorf("backfill asked for %q, want the 5 messages before the first one the agent recorded (5:100)", rec.historyBefore[0])
 	}
 }
 
