@@ -68,7 +68,7 @@ func sanitizeHistory(msgs []llm.Message) []llm.Message {
 		dropped++
 	}
 	if dropped > 0 {
-		slog.Warn("dropped leading non-user messages after history trim", "count", dropped)
+		slog.Debug("dropped leading non-user messages after history trim", "count", dropped)
 	}
 	// Merge consecutive plain-text assistant messages (no tool calls) into one.
 	// Back-to-back assistant entries confuse some models and can cause empty responses.
@@ -114,7 +114,7 @@ type ChannelAgent struct {
 	imageWg           sync.WaitGroup // tracks in-flight image generation goroutines
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
 
-	firstMessageID string // first message this agent received; backfill loads what came before it
+	firstMessageID string // first message this agent recorded or answered; backfill loads what came before it
 	backfilled     bool   // channel history from before this agent started is loaded
 
 	ctx        context.Context               // agent's own context; set at the start of run()
@@ -357,9 +357,13 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, withVideos
 
 const earlierMediaLookback = 30
 
-// earlierMediaHeader opens the message that carries media from earlier channel
-// messages, so the model does not take that media for part of the newest message.
-const earlierMediaHeader = "[Images and GIFs from recent messages in this channel, oldest first, each after the message it was posted with. They belong to the conversation below. The newest message is about them only when it says so.]"
+// earlierMediaHeader and earlierMediaDescribedHeader open the message that
+// carries media from earlier channel messages, so the model does not take that
+// media for part of the newest message.
+const (
+	earlierMediaHeader          = "[Images and GIFs from recent messages in this channel, oldest first, each after the message it was posted with. They belong to the conversation below; look at them when the conversation refers to them.]"
+	earlierMediaDescribedHeader = "[What the images and GIFs in recent messages of this channel show. They belong to the conversation below; use this when the conversation refers to them.]"
+)
 
 // earlierMediaParts returns the images and GIFs in msgs, the channel messages
 // before the current one, newest first as Discord returns them. Videos are left
@@ -411,7 +415,7 @@ func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, que
 	if desc == "" {
 		return nil
 	}
-	return &llm.Message{Role: "user", Content: earlierMediaHeader + "\n[What they show: " + desc + "]"}
+	return &llm.Message{Role: "user", Content: earlierMediaDescribedHeader + "\n" + desc}
 }
 
 // describesMedia reports whether the vision model describes media in text.
@@ -798,9 +802,9 @@ func capHistory(history []llm.Message, limit int) []llm.Message {
 	return sanitizeHistory(history)
 }
 
-// observe records messages the bot does not answer (response mode none, or
-// mention without a mention), so a later turn knows what was said in between.
-// It makes no LLM or Discord call.
+// observe records messages nobody addressed to the bot in a mention channel,
+// so a later turn knows what was said in between. It makes no LLM or Discord
+// call.
 func (a *ChannelAgent) observe(cfg *config.Config, botID, botName string, msgs ...*discordgo.MessageCreate) {
 	for _, m := range msgs {
 		if messageBody(m.Message, botID, botName) == "" {
@@ -812,8 +816,9 @@ func (a *ChannelAgent) observe(cfg *config.Config, botID, botName string, msgs .
 }
 
 // ensureBackfill loads, once per agent, the channel messages from before the
-// first message this agent received and puts them in front of history. Without
-// such a message it loads the messages before beforeID ("" for the latest).
+// first message this agent recorded or answered and puts them in front of
+// history. Without such a message it loads the messages before beforeID ("" for
+// the latest).
 func (a *ChannelAgent) ensureBackfill(ctx context.Context, cfg *config.Config, beforeID string) {
 	if a.backfilled {
 		return
@@ -1034,11 +1039,14 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	botID := a.resources.Session.State.User.ID
 	botName := a.resources.Session.State.User.Username
 	addressed := isAddressedToBot(msg, botID, botName)
+
+	if mode == config.ModeNone {
+		return
+	}
 	if a.firstMessageID == "" {
 		a.firstMessageID = msg.ID
 	}
-
-	if mode == config.ModeNone || (mode == config.ModeMention && !addressed) {
+	if mode == config.ModeMention && !addressed {
 		a.observe(cfg, botID, botName, msg)
 		return
 	}
@@ -1265,10 +1273,6 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	lastMsg := msgs[len(msgs)-1]
 	mode := cfg.ResolveResponseMode(a.serverID, lastMsg.ChannelID, a.parentID)
 
-	if a.firstMessageID == "" {
-		a.firstMessageID = msgs[0].ID
-	}
-
 	var anyAddressed bool
 	var addressedAuthorID string
 	for _, m := range msgs {
@@ -1280,7 +1284,13 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		}
 	}
 
-	if mode == config.ModeNone || (mode == config.ModeMention && !anyAddressed) {
+	if mode == config.ModeNone {
+		return
+	}
+	if a.firstMessageID == "" {
+		a.firstMessageID = msgs[0].ID
+	}
+	if mode == config.ModeMention && !anyAddressed {
 		a.observe(cfg, botID, botName, msgs...)
 		return
 	}
@@ -1618,7 +1628,7 @@ const channelContextPrompt = `
 
 ## Reading the channel
 
-The messages before the last one are this channel's recent conversation, oldest first. Each starts with the time it was sent. People wrote most of them to each other, not to you. The assistant messages are yours.
+The messages before the last one are this channel's recent conversation, oldest first. People's messages start with the time they were sent. People wrote most of them to each other, not to you. The assistant messages are yours.
 
 The last message is the one you answer. Read it as the next line of that conversation. A short or vague message ("how much?", "and why?", "explain it to him") continues what people were just talking about, so work out from the messages before it what it refers to, including messages written by other people, and answer that. When someone repeats or passes on another person's question to you, answer that question. Ask what someone means only when the conversation gives no clue.
 
@@ -1853,7 +1863,8 @@ func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tool
 // processTurn runs the tool-call loop, applies content suppression, logs the
 // conversation, sends the reply, and updates history. Both handleMessage and
 // handleMessages delegate here after preparing their inputs. It returns the
-// text the bot sent, "" when it sent none.
+// text the bot sent, "" when it sent none; a reply sent before the turn failed
+// counts.
 func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp turnParams) string {
 	chatOpts := a.chatOptions()
 
@@ -1869,7 +1880,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	for iter := 0; ; iter++ {
 		if iter >= maxIter {
 			a.logger.Warn("tool loop exhausted; staying silent", append([]any{"max_iterations", maxIter}, lastChoice.LogAttrs()...)...)
-			return ""
+			return tp.reg.ReplyText
 		}
 
 		request := buildMessages(tp.systemPrompt, tp.llmMsgs)
@@ -1883,7 +1894,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 				effectiveModel = chatOpts.Model
 			}
 			a.logger.Error("llm chat error", "error", err, "model", effectiveModel)
-			return ""
+			return tp.reg.ReplyText
 		}
 		lastChoice = choice
 

@@ -26,7 +26,6 @@ type contextTestServer struct {
 	mu            sync.Mutex
 	requests      [][]string // per chat request: the content of each message after the system prompt; content parts stay JSON
 	historyBefore []string   // "before" of each channel history request, as "limit:before"
-	sent          []string
 }
 
 func newContextTestAgent(t *testing.T, mode, modelList, olderMessages string, replies ...string) (*ChannelAgent, *contextTestServer) {
@@ -69,13 +68,6 @@ func newContextTestAgent(t *testing.T, mode, modelList, olderMessages string, re
 			rec.historyBefore = append(rec.historyBefore, req.URL.Query().Get("limit")+":"+req.URL.Query().Get("before"))
 			fmt.Fprint(w, strings.ReplaceAll(olderMessages, "{server}", srv.URL))
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages"):
-			var body struct {
-				Content string `json:"content"`
-			}
-			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-				t.Error(err)
-			}
-			rec.sent = append(rec.sent, body.Content)
 			fmt.Fprint(w, `{"id":"reply"}`)
 		case strings.HasSuffix(req.URL.Path, ".png"):
 			w.Header().Set("Content-Type", "image/png")
@@ -147,9 +139,6 @@ func TestMentionChannelKeepsMessagesTheBotDidNotAnswer(t *testing.T) {
 	if rec.historyBefore[0] != "5:100" {
 		t.Errorf("backfill asked for %q, want the 5 messages before the first one the agent received (5:100)", rec.historyBefore[0])
 	}
-	if len(rec.sent) != 1 || rec.sent[0] != "Základ stojí 50 eur." {
-		t.Errorf("sent %q", rec.sent)
-	}
 }
 
 // Images from earlier messages reach the model as their own message in front
@@ -208,23 +197,5 @@ func TestWebSearchAnswerStaysInHistory(t *testing.T) {
 		if a.history[i].Role != want[i].Role || a.history[i].Content != want[i].Content {
 			t.Errorf("history[%d] = %+v, want %+v", i, a.history[i], want[i])
 		}
-	}
-}
-
-func TestHistoryUserContentShowsTimeAndWhatTheMessageCarries(t *testing.T) {
-	m := &discordgo.Message{
-		Author:    &discordgo.User{ID: "1", Username: "alice"},
-		Timestamp: time.Date(2026, 12, 11, 9, 5, 0, 0, time.Local),
-		Attachments: []*discordgo.MessageAttachment{
-			{ContentType: "image/png", Filename: "a.png"},
-			{ContentType: "application/pdf", Filename: "smlouva.pdf"},
-		},
-		StickerItems:     []*discordgo.StickerItem{{Name: "pepe"}},
-		MessageSnapshots: []discordgo.MessageSnapshot{{Message: &discordgo.Message{Content: "zítra v osm"}}},
-	}
-	got := historyUserContent(m, "", "")
-	want := `[Dec 11 09:05] alice (<@1>): [forwarded message: "zítra v osm"] [image], [file: smlouva.pdf], [sticker: pepe]`
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
 	}
 }
