@@ -137,7 +137,7 @@ func TestMentionChannelKeepsMessagesTheBotDidNotAnswer(t *testing.T) {
 		}
 	}
 	if rec.historyBefore[0] != "5:100" {
-		t.Errorf("backfill asked for %q, want the 5 messages before the first one the agent received (5:100)", rec.historyBefore[0])
+		t.Errorf("backfill asked for %q, want the 5 messages before the first one the agent recorded (5:100)", rec.historyBefore[0])
 	}
 }
 

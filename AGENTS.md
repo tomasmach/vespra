@@ -80,7 +80,7 @@ go test -tags sqlite_fts5 ./...
 - One goroutine per active Discord channel; idle timeout after `IdleTimeoutMinutes`
 - Scheduled tasks persist in `schedule.db`, run on the channel agent goroutine, and use local time; recurring tasks skip missed runs after restart. A task runs even in a channel with response mode `none`. Its turn gets `search_messages` (server channels), `list_tasks` and `cancel_task`, but not `schedule_task`.
 - Conversation history is in-memory only (not persisted across restarts)
-- In a `mention` channel a running channel agent still records every message it does not answer as a line of history, without an LLM or Discord call, so the next turn knows what people said in between. Before its first turn the agent loads the channel messages from before the first message it recorded. A `none` channel is not recorded
+- In a `mention` channel a running channel agent still records every message it does not answer as a line of history, without an LLM or Discord call, so the next turn knows what people said in between. Before its first turn the agent loads the channel messages from before the first message it recorded. Messages that arrive in a `none` channel are not recorded
 - History lines start with the local time the message was sent (`[Dec 11 15:36]`) and name what a message carries besides text: `[image]`, `[video]`, `[gif]`, `[file: name]`, `[sticker: name]` and the text of a forwarded message
 - The answer the bot sends after a web search stays in history; the raw search results do not
 - Reactions from people on the bot's own messages are added to a running channel agent's history as a `[reaction]` user note, so the next turn sees them. A reaction never wakes an agent, calls the LLM or triggers a reply
