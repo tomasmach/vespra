@@ -770,11 +770,12 @@ func newerID(id, than string) bool {
 // costs nothing for a message nobody addressed to the bot and gives the text as
 // it stands now, without messages deleted since. The bot's own messages are
 // taken only on the first load; later ones are in history from the turns that
-// sent them. It returns the messages before lastID, newest first, for
-// earlierMedia.
-func (a *ChannelAgent) catchUp(ctx context.Context, cfg *config.Config, firstID, lastID string) []*discordgo.Message {
+// sent them. inTurn is how many messages of the turn precede lastID; the fetch
+// is that much larger so they do not use up the limit. It returns the messages
+// before lastID, newest first, for earlierMedia.
+func (a *ChannelAgent) catchUp(ctx context.Context, cfg *config.Config, firstID, lastID string, inTurn int) []*discordgo.Message {
 	backfill := min(max(cfg.Agent.HistoryBackfillLimit, 0), 100) // Discord API max
-	msgs, err := a.resources.Session.ChannelMessages(a.channelID, max(backfill, earlierMediaLookback), lastID, "", "", discordgo.WithContext(ctx))
+	msgs, err := a.resources.Session.ChannelMessages(a.channelID, min(max(backfill, earlierMediaLookback)+inTurn, 100), lastID, "", "", discordgo.WithContext(ctx))
 	if err != nil {
 		a.logger.Warn("failed to fetch channel messages", "error", err)
 		return nil
@@ -1055,7 +1056,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	}
 	defer stopTyping()
 
-	recent := a.catchUp(ctx, cfg, msg.ID, msg.ID)
+	recent := a.catchUp(ctx, cfg, msg.ID, msg.ID, 0)
 
 	var userID string
 	if msg.Author != nil {
@@ -1309,7 +1310,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 
 	// Fetching back from the last message also covers media posted between the
 	// batch messages that never reached the agent, such as other bots'.
-	recent := a.catchUp(ctx, cfg, msgs[0].ID, lastMsg.ID)
+	recent := a.catchUp(ctx, cfg, msgs[0].ID, lastMsg.ID, len(msgs)-1)
 
 	recallParts := make([]string, 0, len(msgs))
 	for _, m := range msgs {
@@ -1411,7 +1412,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	// A none channel is loaded once; later tasks there read it with
 	// search_messages, so its messages do not keep flowing into history.
 	if mode != config.ModeNone || len(a.history) == 0 {
-		a.catchUp(ctx, cfg, "", "")
+		a.catchUp(ctx, cfg, "", "", 0)
 	}
 	botName := a.resources.Session.State.User.Username
 	when := task.NextRun.Format("2006-01-02 15:04 MST (UTC-07:00)")
