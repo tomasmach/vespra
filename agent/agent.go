@@ -114,6 +114,9 @@ type ChannelAgent struct {
 	imageWg           sync.WaitGroup // tracks in-flight image generation goroutines
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
 
+	firstMessageID string // first message this agent received; backfill loads what came before it
+	backfilled     bool   // channel history from before this agent started is loaded
+
 	ctx        context.Context               // agent's own context; set at the start of run()
 	msgCh      chan *discordgo.MessageCreate // buffered 100
 	taskCh     chan schedule.Task
@@ -184,38 +187,81 @@ func formatMessageContent(content, botID, botName string) string {
 	return content
 }
 
-// historyUserContent formats the text content for a user message in history,
-// annotating reply-to context when the message is a Discord reply and
-// sanitizing bot mentions into readable form.
-func historyUserContent(m *discordgo.Message, botID, botName string) string {
-	content := tools.ResolveMentions(formatMessageContent(m.Content, botID, botName), m.Mentions)
+// messageNotes names what a message carries besides its text, so a message
+// without text still tells the model what was posted.
+func messageNotes(m *discordgo.Message) []string {
+	var notes []string
+	if hasImageAttachments(m) {
+		notes = append(notes, "[image]")
+	}
+	if hasVideoAttachments(m) {
+		notes = append(notes, "[video]")
+	}
+	if hasGifEmbeds(m) {
+		notes = append(notes, "[gif]")
+	}
+	for _, a := range m.Attachments {
+		if !strings.HasPrefix(a.ContentType, "image/") && !strings.HasPrefix(a.ContentType, "video/") {
+			notes = append(notes, "[file: "+a.Filename+"]")
+		}
+	}
+	for _, s := range m.StickerItems {
+		notes = append(notes, "[sticker: "+s.Name+"]")
+	}
+	return notes
+}
+
+const maxQuotedRunes = 200
+
+func truncateRunes(s string, limit int) string {
+	if runes := []rune(s); len(runes) > limit {
+		return string(runes[:limit]) + "..."
+	}
+	return s
+}
+
+// messageBody is the message text with bot mentions made readable, followed by
+// the text of a forwarded message and by notes for attachments and stickers.
+func messageBody(m *discordgo.Message, botID, botName string) string {
+	var parts []string
+	if text := tools.ResolveMentions(formatMessageContent(m.Content, botID, botName), m.Mentions); text != "" {
+		parts = append(parts, text)
+	}
+	for _, s := range m.MessageSnapshots {
+		if s.Message != nil && s.Message.Content != "" {
+			parts = append(parts, fmt.Sprintf("[forwarded message: %q]", truncateRunes(s.Message.Content, maxQuotedRunes)))
+		}
+	}
+	if notes := messageNotes(m); len(notes) > 0 {
+		parts = append(parts, strings.Join(notes, ", "))
+	}
+	return strings.Join(parts, " ")
+}
+
+// messageLine formats a message as "author: text", naming the message it
+// replies to when it is a Discord reply.
+func messageLine(m *discordgo.Message, botID, botName string) string {
+	body := messageBody(m, botID, botName)
 	if m.ReferencedMessage != nil && m.ReferencedMessage.Author != nil {
-		refContent := tools.ResolveMentions(formatMessageContent(m.ReferencedMessage.Content, botID, botName), m.ReferencedMessage.Mentions)
-		if len(refContent) > 200 {
-			refContent = refContent[:200] + "..."
-		}
-		if refContent == "" {
-			var labels []string
-			if hasImageAttachments(m.ReferencedMessage) {
-				labels = append(labels, "[image]")
-			}
-			if hasVideoAttachments(m.ReferencedMessage) {
-				labels = append(labels, "[video]")
-			}
-			if hasGifEmbeds(m.ReferencedMessage) {
-				labels = append(labels, "[gif]")
-			}
-			if len(labels) > 0 {
-				refContent = strings.Join(labels, ", ")
-			}
-		}
 		return fmt.Sprintf("%s (replying to %s: %q): %s",
 			authorLabel(m),
 			authorLabel(m.ReferencedMessage),
-			refContent,
-			content)
+			truncateRunes(messageBody(m.ReferencedMessage, botID, botName), maxQuotedRunes),
+			body)
 	}
-	return fmt.Sprintf("%s: %s", authorLabel(m), content)
+	return fmt.Sprintf("%s: %s", authorLabel(m), body)
+}
+
+const messageTimeLayout = "Jan 2 15:04"
+
+// historyUserContent is messageLine with the local time the message was sent
+// in front, so the model can tell a pause of minutes from one of hours.
+func historyUserContent(m *discordgo.Message, botID, botName string) string {
+	line := messageLine(m, botID, botName)
+	if m.Timestamp.IsZero() {
+		return line
+	}
+	return "[" + m.Timestamp.Local().Format(messageTimeLayout) + "] " + line
 }
 
 const maxVideoBytes = 50 * 1024 * 1024 // 50 MB
@@ -311,11 +357,15 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, withVideos
 
 const earlierMediaLookback = 30
 
+// earlierMediaHeader opens the message that carries media from earlier channel
+// messages, so the model does not take that media for part of the newest message.
+const earlierMediaHeader = "[Images and GIFs from recent messages in this channel, oldest first, each after the message it was posted with. They belong to the conversation below. The newest message is about them only when it says so.]"
+
 // earlierMediaParts returns the images and GIFs in msgs, the channel messages
 // before the current one, newest first as Discord returns them. Videos are left
 // out because a few of them push a request past OpenRouter's 30 MB media limit.
 // Messages in attached are skipped because the user message already has their media.
-// Each message's media follows a text part with its author and text, and
+// Each message's media follows a text part with its time, author and text, and
 // messages are in chronological order.
 func earlierMediaParts(ctx context.Context, httpClient *http.Client, msgs, attached []*discordgo.Message, botID, botName string) []llm.ContentPart {
 	var parts []llm.ContentPart
@@ -327,30 +377,46 @@ func earlierMediaParts(ctx context.Context, httpClient *http.Client, msgs, attac
 		if len(media) == 0 {
 			continue
 		}
-		parts = append(parts, llm.ContentPart{Type: "text", Text: "[Earlier message in the channel] " + historyUserContent(m, botID, botName)})
+		parts = append(parts, llm.ContentPart{Type: "text", Text: historyUserContent(m, botID, botName)})
 		parts = append(parts, media...)
 	}
 	return parts
 }
 
-// withEarlierMedia adds the images from the earlierMediaLookback messages before
-// beforeID to userMsg, so the bot sees every recent image in the channel.
-// attached are the messages whose media userMsg already has.
-func (a *ChannelAgent) withEarlierMedia(ctx context.Context, userMsg llm.Message, beforeID, botID, botName string, attached ...*discordgo.Message) llm.Message {
+// earlierMedia returns a message with the images from the earlierMediaLookback
+// messages before beforeID, so the bot sees every recent image in the channel.
+// It goes to the model in front of the conversation and is left out of history:
+// the next turn looks the images up again. attached are the messages whose media
+// the user message already has. A main model that sees images gets them as they
+// are; a text-only one gets the vision model's description, written with
+// question, the user message, in view. The result is nil when there is nothing
+// to show.
+func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, question, beforeID, botID, botName string, attached ...*discordgo.Message) *llm.Message {
 	msgs, err := a.resources.Session.ChannelMessages(a.channelID, earlierMediaLookback, beforeID, "", "", discordgo.WithContext(ctx))
 	if err != nil {
 		a.logger.Warn("failed to fetch earlier messages for media", "error", err)
-		return userMsg
+		return nil
 	}
-	media := earlierMediaParts(ctx, a.httpClient, msgs, attached, botID, botName)
-	if len(media) == 0 {
-		return userMsg
+	parts := earlierMediaParts(ctx, a.httpClient, msgs, attached, botID, botName)
+	if len(parts) == 0 {
+		return nil
 	}
-	if len(userMsg.ContentParts) == 0 {
-		return userMessageWithMedia(userMsg.Content, media)
+	if a.llm.SeesImages(ctx, a.chatOptions()) {
+		return &llm.Message{Role: "user", ContentParts: append([]llm.ContentPart{{Type: "text", Text: earlierMediaHeader}}, parts...)}
 	}
-	userMsg.ContentParts = append(userMsg.ContentParts, media...)
-	return userMsg
+	if !describesMedia(cfg) {
+		return nil
+	}
+	desc := a.describeMedia(ctx, cfg, append([]llm.ContentPart{{Type: "text", Text: question}}, parts...))
+	if desc == "" {
+		return nil
+	}
+	return &llm.Message{Role: "user", Content: earlierMediaHeader + "\n[What they show: " + desc + "]"}
+}
+
+// describesMedia reports whether the vision model describes media in text.
+func describesMedia(cfg *config.Config) bool {
+	return cfg.LLM.VisionModel != "" && (cfg.LLM.MediaDescriptions == nil || *cfg.LLM.MediaDescriptions)
 }
 
 // downloadURLAsDataURL fetches url and returns it encoded as a base64 data URL.
@@ -711,16 +777,55 @@ func (a *ChannelAgent) backfillHistory(ctx context.Context, beforeID string) []l
 	history := make([]llm.Message, 0, len(msgs))
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
-		if m.Author == nil || m.Content == "" {
-			continue
-		}
-		if m.Author.ID == botID {
-			history = append(history, llm.Message{Role: "assistant", Content: m.Content})
-		} else if !m.Author.Bot {
+		switch {
+		case m.Author == nil:
+		case m.Author.ID == botID:
+			if m.Content != "" {
+				history = append(history, llm.Message{Role: "assistant", Content: m.Content})
+			}
+		case !m.Author.Bot && messageBody(m, botID, botName) != "":
 			history = append(history, llm.Message{Role: "user", Content: historyUserContent(m, botID, botName)})
 		}
 	}
 	return history
+}
+
+// capHistory keeps the newest limit messages and repairs what the cut left behind.
+func capHistory(history []llm.Message, limit int) []llm.Message {
+	if limit > 0 && len(history) > limit {
+		history = history[len(history)-limit:]
+	}
+	return sanitizeHistory(history)
+}
+
+// observe records messages the bot does not answer (response mode none, or
+// mention without a mention), so a later turn knows what was said in between.
+// It makes no LLM or Discord call.
+func (a *ChannelAgent) observe(cfg *config.Config, botID, botName string, msgs ...*discordgo.MessageCreate) {
+	for _, m := range msgs {
+		if messageBody(m.Message, botID, botName) == "" {
+			continue
+		}
+		a.history = append(a.history, llm.Message{Role: "user", Content: historyUserContent(m.Message, botID, botName)})
+	}
+	a.history = capHistory(a.history, cfg.Agent.HistoryLimit)
+}
+
+// ensureBackfill loads, once per agent, the channel messages from before the
+// first message this agent received and puts them in front of history. Without
+// such a message it loads the messages before beforeID ("" for the latest).
+func (a *ChannelAgent) ensureBackfill(ctx context.Context, cfg *config.Config, beforeID string) {
+	if a.backfilled {
+		return
+	}
+	a.backfilled = true
+	if a.firstMessageID != "" {
+		beforeID = a.firstMessageID
+	}
+	if len(a.history) >= cfg.Agent.HistoryLimit {
+		return
+	}
+	a.history = capHistory(append(a.backfillHistory(ctx, beforeID), a.history...), cfg.Agent.HistoryLimit)
 }
 
 // recordPendingReactions records queued reactions before a turn. select picks
@@ -748,24 +853,18 @@ const reactionNotePrefix = "[reaction] "
 
 // recordReaction adds a reaction to history as a user note, so the next turn
 // sees how people reacted without the reaction causing a reply. Reactions to
-// the same message in a row share one note. An empty history stays empty,
-// because a note would stop the next message from backfilling channel history.
+// the same message in a row share one note.
 func recordReaction(history []llm.Message, note reactionNote, limit int) []llm.Message {
-	if len(history) == 0 {
-		return history
-	}
 	entry := note.userLabel + " reacted " + note.emoji
 	target := " to your message: \"" + note.snippet + "\""
-	if last := &history[len(history)-1]; last.Role == "user" && len(last.ContentParts) == 0 &&
-		strings.HasPrefix(last.Content, reactionNotePrefix) && strings.HasSuffix(last.Content, target) {
-		last.Content = strings.TrimSuffix(last.Content, target) + ", " + entry + target
-		return history
+	if len(history) > 0 {
+		if last := &history[len(history)-1]; last.Role == "user" && len(last.ContentParts) == 0 &&
+			strings.HasPrefix(last.Content, reactionNotePrefix) && strings.HasSuffix(last.Content, target) {
+			last.Content = strings.TrimSuffix(last.Content, target) + ", " + entry + target
+			return history
+		}
 	}
-	history = append(history, llm.Message{Role: "user", Content: reactionNotePrefix + entry + target})
-	if limit > 0 && len(history) > limit {
-		history = history[len(history)-limit:]
-	}
-	return sanitizeHistory(history)
+	return capHistory(append(history, llm.Message{Role: "user", Content: reactionNotePrefix + entry + target}), limit)
 }
 
 // reactionEmoji names a custom emoji, since the model cannot see its image.
@@ -921,6 +1020,10 @@ type turnParams struct {
 	// mediaDescription waits for the vision model's description of media the
 	// main model saw directly; nil when there is none. See prepareMedia.
 	mediaDescription func() string
+	// earlierMedia goes to the model in front of llmMsgs and never enters
+	// history; nil when there is none. Next to the newest message it drew a
+	// text-only model away from that message.
+	earlierMedia *llm.Message
 }
 
 func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.MessageCreate) {
@@ -931,14 +1034,13 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	botID := a.resources.Session.State.User.ID
 	botName := a.resources.Session.State.User.Username
 	addressed := isAddressedToBot(msg, botID, botName)
+	if a.firstMessageID == "" {
+		a.firstMessageID = msg.ID
+	}
 
-	switch mode {
-	case config.ModeNone:
+	if mode == config.ModeNone || (mode == config.ModeMention && !addressed) {
+		a.observe(cfg, botID, botName, msg)
 		return
-	case config.ModeMention:
-		if !addressed {
-			return
-		}
 	}
 
 	directedAtOther := !addressed && mode == "smart" && isDirectedAtOther(msg, botID, botName)
@@ -949,13 +1051,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	}
 	defer stopTyping()
 
-	if len(a.history) == 0 {
-		a.history = a.backfillHistory(ctx, msg.ID)
-		if len(a.history) > cfg.Agent.HistoryLimit {
-			a.history = a.history[len(a.history)-cfg.Agent.HistoryLimit:]
-		}
-		a.history = sanitizeHistory(a.history)
-	}
+	a.ensureBackfill(ctx, cfg, msg.ID)
 
 	var userID string
 	if msg.Author != nil {
@@ -982,7 +1078,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	}
 
 	userMsg := buildUserMessage(ctx, a.httpClient, msg, botID, botName)
-	userMsg = a.withEarlierMedia(ctx, userMsg, msg.ID, botID, botName, msg.ReferencedMessage)
+	earlierMedia := a.earlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), msg.ID, botID, botName, msg.ReferencedMessage)
 	mediaDescription := a.prepareMedia(ctx, cfg, &userMsg)
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
 	copy(llmMsgs, a.history)
@@ -994,7 +1090,8 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 		sendFn:           sendFn,
 		reg:              reg,
 		llmMsgs:          llmMsgs,
-		userMsgText:      historyUserContent(msg.Message, botID, botName),
+		earlierMedia:     earlierMedia,
+		userMsgText:      messageLine(msg.Message, botID, botName),
 		addressed:        addressed,
 		directedAtOther:  directedAtOther,
 		mediaDescription: mediaDescription,
@@ -1012,7 +1109,7 @@ func (a *ChannelAgent) prepareMedia(ctx context.Context, cfg *config.Config, msg
 	if !hasMediaParts(msg.ContentParts) {
 		return nil
 	}
-	describe := cfg.LLM.VisionModel != "" && (cfg.LLM.MediaDescriptions == nil || *cfg.LLM.MediaDescriptions)
+	describe := describesMedia(cfg)
 	seesImages := a.llm.SeesImages(ctx, a.chatOptions())
 	if seesImages && !hasVideoParts(msg.ContentParts) {
 		if !describe {
@@ -1168,6 +1265,10 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	lastMsg := msgs[len(msgs)-1]
 	mode := cfg.ResolveResponseMode(a.serverID, lastMsg.ChannelID, a.parentID)
 
+	if a.firstMessageID == "" {
+		a.firstMessageID = msgs[0].ID
+	}
+
 	var anyAddressed bool
 	var addressedAuthorID string
 	for _, m := range msgs {
@@ -1179,13 +1280,9 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		}
 	}
 
-	switch mode {
-	case config.ModeNone:
+	if mode == config.ModeNone || (mode == config.ModeMention && !anyAddressed) {
+		a.observe(cfg, botID, botName, msgs...)
 		return
-	case config.ModeMention:
-		if !anyAddressed {
-			return
-		}
 	}
 
 	var allDirectedAtOther bool
@@ -1205,12 +1302,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	defer stopTyping()
 
-	if len(a.history) == 0 {
-		a.history = a.backfillHistory(ctx, msgs[0].ID)
-		if len(a.history) > cfg.Agent.HistoryLimit {
-			a.history = a.history[len(a.history)-cfg.Agent.HistoryLimit:]
-		}
-	}
+	a.ensureBackfill(ctx, cfg, msgs[0].ID)
 
 	recallParts := make([]string, 0, len(msgs))
 	for _, m := range msgs {
@@ -1259,7 +1351,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	for _, m := range msgs {
 		attached = append(attached, m.Message, m.ReferencedMessage)
 	}
-	combinedUserMsg = a.withEarlierMedia(ctx, combinedUserMsg, lastMsg.ID, botID, botName, attached...)
+	earlierMedia := a.earlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), lastMsg.ID, botID, botName, attached...)
 	mediaDescription := a.prepareMedia(ctx, cfg, &combinedUserMsg)
 
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
@@ -1268,7 +1360,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 
 	userLogLines := make([]string, 0, len(msgs))
 	for _, m := range msgs {
-		userLogLines = append(userLogLines, historyUserContent(m.Message, botID, botName))
+		userLogLines = append(userLogLines, messageLine(m.Message, botID, botName))
 	}
 
 	a.processTurn(ctx, cfg, turnParams{
@@ -1277,6 +1369,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		sendFn:           sendFn,
 		reg:              reg,
 		llmMsgs:          llmMsgs,
+		earlierMedia:     earlierMedia,
 		userMsgText:      strings.Join(userLogLines, "\n"),
 		addressed:        anyAddressed,
 		directedAtOther:  allDirectedAtOther,
@@ -1309,9 +1402,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	mode := cfg.ResolveResponseMode(a.serverID, a.channelID, a.parentID)
 	stopTyping := a.startTyping(ctx)
 	defer stopTyping()
-	if len(a.history) == 0 {
-		a.history = sanitizeHistory(a.backfillHistory(ctx, ""))
-	}
+	a.ensureBackfill(ctx, cfg, "")
 	botName := a.resources.Session.State.User.Username
 	when := task.NextRun.Format("2006-01-02 15:04 MST (UTC-07:00)")
 	if task.At != "" {
@@ -1355,7 +1446,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 
 // handleInternalMessage processes a system-generated message (e.g., web search results)
 // through the normal agent turn loop. Web search is NOT registered to prevent loops.
-// The search result turn is not persisted in history after processTurn returns.
+// Of this turn only the answer the bot sent stays in history.
 func (a *ChannelAgent) handleInternalMessage(ctx context.Context, content string) {
 	a.lastActive.Store(time.Now().UnixNano())
 
@@ -1388,10 +1479,10 @@ func (a *ChannelAgent) handleInternalMessage(ctx context.Context, content string
 	copy(llmMsgs, a.history)
 	llmMsgs = append(llmMsgs, userMsg)
 
-	// Save history length before the turn so we can restore it after. The search
-	// result is a transient system turn and must not pollute the persistent history.
-	historyLen := len(a.history)
-	a.processTurn(ctx, cfg, turnParams{
+	// The search results are a transient system message and must not stay in
+	// history. The answer does, so a follow-up question finds what the bot said.
+	history := a.history
+	answer := a.processTurn(ctx, cfg, turnParams{
 		mode:         mode,
 		systemPrompt: sb.String(),
 		sendFn:       sendFn,
@@ -1401,10 +1492,9 @@ func (a *ChannelAgent) handleInternalMessage(ctx context.Context, content string
 		internal:     true,
 		maxIter:      internalTurnMaxIter,
 	})
-	// Trim back to the pre-turn history length, preserving any assistant reply that
-	// processTurn appended, but dropping the injected system message entry.
-	if len(a.history) > historyLen {
-		a.history = a.history[:historyLen]
+	a.history = history
+	if answer != "" {
+		a.history = capHistory(append(a.history, llm.Message{Role: "assistant", Content: answer}), cfg.Agent.HistoryLimit)
 	}
 }
 
@@ -1507,7 +1597,7 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID)))
 	}
 	if !strings.HasPrefix(a.serverID, "DM:") {
-		sb.WriteString("\n\nThe earlier messages in this conversation are recent channel history, and most of them were not addressed to you. Reply only to the latest message. Do not answer, revisit, or correct earlier messages unless the latest message asks about them.")
+		sb.WriteString(channelContextPrompt)
 	}
 	if mode == config.ModeSmart {
 		if addressed {
@@ -1520,6 +1610,19 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 	}
 	return sb.String()
 }
+
+// channelContextPrompt tells the model how to read a server channel: the
+// history is other people's conversation, and the last message is answered in
+// the light of it.
+const channelContextPrompt = `
+
+## Reading the channel
+
+The messages before the last one are this channel's recent conversation, oldest first. Each starts with the time it was sent. People wrote most of them to each other, not to you. The assistant messages are yours.
+
+The last message is the one you answer. Read it as the next line of that conversation. A short or vague message ("how much?", "and why?", "explain it to him") continues what people were just talking about, so work out from the messages before it what it refers to, including messages written by other people, and answer that. When someone repeats or passes on another person's question to you, answer that question. Ask what someone means only when the conversation gives no clue.
+
+Answer only the last message. Do not reply to, revisit, or correct older messages on your own. A long gap before the last message usually means the older topic is over.`
 
 const (
 	maxPromptEmoji       = 50
@@ -1749,8 +1852,9 @@ func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tool
 
 // processTurn runs the tool-call loop, applies content suppression, logs the
 // conversation, sends the reply, and updates history. Both handleMessage and
-// handleMessages delegate here after preparing their inputs.
-func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp turnParams) {
+// handleMessages delegate here after preparing their inputs. It returns the
+// text the bot sent, "" when it sent none.
+func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp turnParams) string {
 	chatOpts := a.chatOptions()
 
 	maxIter := cfg.Agent.MaxToolIterations
@@ -1765,17 +1869,21 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	for iter := 0; ; iter++ {
 		if iter >= maxIter {
 			a.logger.Warn("tool loop exhausted; staying silent", append([]any{"max_iterations", maxIter}, lastChoice.LogAttrs()...)...)
-			return
+			return ""
 		}
 
-		choice, err := a.llm.Chat(ctx, buildMessages(tp.systemPrompt, tp.llmMsgs), tp.reg.Definitions(), chatOpts)
+		request := buildMessages(tp.systemPrompt, tp.llmMsgs)
+		if tp.earlierMedia != nil {
+			request = slices.Insert(request, 1, *tp.earlierMedia) // after the system prompt
+		}
+		choice, err := a.llm.Chat(ctx, request, tp.reg.Definitions(), chatOpts)
 		if err != nil {
 			effectiveModel := cfg.LLM.Model
 			if chatOpts != nil && chatOpts.Model != "" {
 				effectiveModel = chatOpts.Model
 			}
 			a.logger.Error("llm chat error", "error", err, "model", effectiveModel)
-			return
+			return ""
 		}
 		lastChoice = choice
 
@@ -1933,6 +2041,10 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			a.runMemoryExtraction(ctx, a.history)
 		}
 	}
+	if tp.reg.Replied {
+		return tp.reg.ReplyText
+	}
+	return assistantContent
 }
 
 // shouldSuppressSmartMode reports whether plain-text content from the LLM should
