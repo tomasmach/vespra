@@ -105,12 +105,13 @@ func TestBuildUserMessageWithImage(t *testing.T) {
 	}
 }
 
-func TestBuildUserMessageNonImageAttachmentIgnored(t *testing.T) {
-	m := buildUserMessage(context.Background(), nil, msg("file", attachment("application/pdf", "https://cdn.example.com/doc.pdf")), "", "")
+func TestBuildUserMessageNamesNonImageAttachment(t *testing.T) {
+	pdf := &discordgo.MessageAttachment{ContentType: "application/pdf", URL: "https://cdn.example.com/doc.pdf", Filename: "doc.pdf"}
+	m := buildUserMessage(context.Background(), nil, msg("file", pdf), "", "")
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for non-image, got %d", len(m.ContentParts))
 	}
-	if m.Content != "alice (<@1>): file" {
+	if m.Content != "alice (<@1>): file [file: doc.pdf]" {
 		t.Errorf("unexpected content: %q", m.Content)
 	}
 }
@@ -138,7 +139,7 @@ func TestBuildUserMessageImageDownloadFails(t *testing.T) {
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts when download fails, got %d", len(m.ContentParts))
 	}
-	if m.Content != "alice (<@1>): look" {
+	if m.Content != "alice (<@1>): look [image]" {
 		t.Errorf("unexpected content: %q", m.Content)
 	}
 }
@@ -152,8 +153,8 @@ func TestBuildUserMessageEmptyText(t *testing.T) {
 	if len(m.ContentParts) != 2 {
 		t.Fatalf("expected 2 parts, got %d", len(m.ContentParts))
 	}
-	// text part should still carry the author prefix even with empty content
-	if m.ContentParts[0].Text != "alice (<@1>): " {
+	// the text part names the author and what the message carries
+	if m.ContentParts[0].Text != "alice (<@1>): [image]" {
 		t.Errorf("unexpected text part: %q", m.ContentParts[0].Text)
 	}
 	if !strings.HasPrefix(m.ContentParts[1].ImageURL.URL, "data:image/gif;base64,") {
@@ -361,14 +362,11 @@ func TestBuildCombinedContentMessageLines(t *testing.T) {
 	if lines[1] != "" {
 		t.Errorf("expected blank separator line, got %q", lines[1])
 	}
-	if lines[2] != "alice (<@alice>): hello" {
-		t.Errorf("expected %q, got %q", "alice (<@alice>): hello", lines[2])
-	}
-	if lines[3] != "bob (<@bob>): world" {
-		t.Errorf("expected %q, got %q", "bob (<@bob>): world", lines[3])
-	}
-	if lines[4] != "alice (<@alice>): again" {
-		t.Errorf("expected %q, got %q", "alice (<@alice>): again", lines[4])
+	sent := "[" + now.Format(messageTimeLayout) + "] "
+	for i, want := range []string{"alice (<@alice>): hello", "bob (<@bob>): world", "alice (<@alice>): again"} {
+		if lines[i+2] != sent+want {
+			t.Errorf("expected %q, got %q", sent+want, lines[i+2])
+		}
 	}
 }
 
@@ -518,7 +516,7 @@ func TestBuildUserMessageVideoSkippedWhenTooLarge(t *testing.T) {
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for oversized video, got %d", len(m.ContentParts))
 	}
-	if m.Content != "alice (<@1>): big video" {
+	if m.Content != "alice (<@1>): big video [video]" {
 		t.Errorf("unexpected content: %q", m.Content)
 	}
 }
@@ -1272,7 +1270,7 @@ func TestBuildSystemPromptSmartAddressedOverridesDirectedAtOther(t *testing.T) {
 }
 
 func TestBuildSystemPromptServerChannelAnswersLatestMessage(t *testing.T) {
-	const rule = "Reply only to the latest message."
+	const rule = "Answer only the last message."
 	for _, tc := range []struct {
 		serverID string
 		want     bool
@@ -1738,9 +1736,9 @@ func TestEarlierMediaPartsIncludesAllRecentMedia(t *testing.T) {
 	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), msgs, []*discordgo.Message{nil, replied}, "bot", "Machmonstrum"))
 
 	want := []string{
-		"text:[Earlier message in the channel] imagebot (<@b2>): ", "image:/other-bot.png", "image:/other-bot-2.png",
-		"text:[Earlier message in the channel] roytak (<@u1>): ani na sekundu neverim", "image:/manpage.png",
-		"text:[Earlier message in the channel] Mylan (<@u3>): ", "image:/tesla.png",
+		"text:imagebot (<@b2>): [image]", "image:/other-bot.png", "image:/other-bot-2.png",
+		"text:roytak (<@u1>): ani na sekundu neverim [image]", "image:/manpage.png",
+		"text:Mylan (<@u3>): [image]", "image:/tesla.png",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("parts = %q, want %q", got, want)
@@ -1766,7 +1764,7 @@ func TestEarlierMediaPartsSkipsVideos(t *testing.T) {
 
 	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), msgs, nil, "bot", "Machmonstrum"))
 
-	want := []string{"text:[Earlier message in the channel] roytak (<@u1>): photo and clip", "image:/photo.png"}
+	want := []string{"text:roytak (<@u1>): photo and clip [image], [video]", "image:/photo.png"}
 	if !slices.Equal(got, want) {
 		t.Errorf("parts = %q, want %q", got, want)
 	}
