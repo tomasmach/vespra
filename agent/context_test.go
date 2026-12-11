@@ -20,16 +20,17 @@ import (
 	"github.com/tomasmach/vespra/memory"
 )
 
-// contextTestServer is the gateway and Discord in one. It serves olderMessages
-// (a Discord message list, newest first) to every channel history request and
-// answers each chat request with the next of replies, then with empty content.
+// contextTestServer is the gateway and Discord in one. It serves those of
+// channelMessages (Discord messages as JSON, newest first) whose ID is below a
+// history request's "before", and answers each chat request with the next of
+// replies, then with empty content.
 type contextTestServer struct {
-	mu            sync.Mutex
-	requests      [][]string // per chat request: the content of each message after the system prompt; content parts stay JSON
-	historyBefore []string   // "before" of each channel history request, as "limit:before"
+	mu              sync.Mutex
+	requests        [][]string // per chat request: the content of each message after the system prompt; content parts stay JSON
+	historyRequests int
 }
 
-func newContextTestAgent(t *testing.T, mode, modelList, olderMessages string, replies ...string) (*ChannelAgent, *contextTestServer) {
+func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages []string, replies ...string) (*ChannelAgent, *contextTestServer) {
 	t.Helper()
 	rec := &contextTestServer{}
 	var srv *httptest.Server
@@ -66,8 +67,20 @@ func newContextTestAgent(t *testing.T, mode, modelList, olderMessages string, re
 			}
 			fmt.Fprintf(w, `{"choices":[{"message":%s}]}`, reply)
 		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/messages"):
-			rec.historyBefore = append(rec.historyBefore, req.URL.Query().Get("limit")+":"+req.URL.Query().Get("before"))
-			fmt.Fprint(w, strings.ReplaceAll(olderMessages, "{server}", srv.URL))
+			rec.historyRequests++
+			var older []string
+			for _, m := range channelMessages {
+				var id struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal([]byte(m), &id); err != nil {
+					t.Error(err)
+				}
+				if newerID(req.URL.Query().Get("before"), id.ID) {
+					older = append(older, strings.ReplaceAll(m, "{server}", srv.URL))
+				}
+			}
+			fmt.Fprint(w, "["+strings.Join(older, ",")+"]")
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages"):
 			fmt.Fprint(w, `{"id":"reply"}`)
 		case strings.HasSuffix(req.URL.Path, ".png"):
@@ -106,45 +119,34 @@ func guildMsg(id, userID, username, content string, sent time.Time) *discordgo.M
 	}}
 }
 
-// A question nobody put to the bot, followed by a short message that passes it
-// on to the bot: the bot can answer only when it read the question.
+// The reported case: after the bot's own turn someone asks a question nobody
+// put to the bot, and a short message then passes it on to the bot. The bot
+// can answer only when it reads what was written since its last turn.
 func TestMentionChannelReadsMessagesSinceTheLastTurn(t *testing.T) {
 	at := func(minute int) time.Time { return time.Date(2026, 12, 11, 15, minute, 0, 0, time.Local) }
 	channelMsg := func(id, userID, username, content string, minute int) string {
 		return fmt.Sprintf(`{"id":%q,"content":%q,"author":{"id":%q,"username":%q},"timestamp":%q}`, id, content, userID, username, at(minute).Format(time.RFC3339))
 	}
 	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`,
-		"["+channelMsg("100", "u1", "retard", "kolik je midnight", 35)+","+channelMsg("090", "u9", "roytak", "kup si midnight", 34)+"]",
-		`{"role":"assistant","content":"Základ stojí 50 eur."}`, `{"role":"assistant","content":"Epic 90."}`)
+		[]string{channelMsg("105", "u1", "retard", "kolik je midnight", 35), channelMsg("090", "u9", "roytak", "kup si midnight", 30)},
+		`{"role":"assistant","content":"Ahoj."}`, `{"role":"assistant","content":"Základ stojí 50 eur."}`)
 
-	a.handleMessage(context.Background(), guildMsg("100", "u1", "retard", "kolik je midnight", at(35)))
-	if len(rec.requests) != 0 || len(rec.historyBefore) != 0 {
-		t.Fatalf("a message not addressed to the bot caused %d chat and %d Discord requests", len(rec.requests), len(rec.historyBefore))
+	a.handleMessage(context.Background(), guildMsg("100", "u2", "jacky32", "<@bot> ahoj", at(31)))
+	a.handleMessage(context.Background(), guildMsg("105", "u1", "retard", "kolik je midnight", at(35)))
+	if len(rec.requests) != 1 || rec.historyRequests != 1 {
+		t.Fatalf("a message not addressed to the bot caused a request: %d chat, %d Discord, want 1 and 1 from the turn before", len(rec.requests), rec.historyRequests)
 	}
-	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> kolik", at(36)))
-	a.handleMessage(context.Background(), guildMsg("102", "u2", "jacky32", "<@bot> a epic?", at(37)))
+	a.handleMessage(context.Background(), guildMsg("110", "u2", "jacky32", "<@bot> kolik", at(36)))
 
-	want := [][]string{
-		{
-			"[Dec 11 15:34] roytak (<@u9>): kup si midnight",
-			"[Dec 11 15:35] retard (<@u1>): kolik je midnight",
-			"[Dec 11 15:36] jacky32 (<@u2>): @Vespra kolik",
-		},
-		{
-			"[Dec 11 15:34] roytak (<@u9>): kup si midnight",
-			"[Dec 11 15:35] retard (<@u1>): kolik je midnight",
-			"[Dec 11 15:36] jacky32 (<@u2>): @Vespra kolik",
-			"Základ stojí 50 eur.",
-			"[Dec 11 15:37] jacky32 (<@u2>): @Vespra a epic?",
-		},
+	want := []string{
+		"[Dec 11 15:30] roytak (<@u9>): kup si midnight",
+		"[Dec 11 15:31] jacky32 (<@u2>): @Vespra ahoj",
+		"Ahoj.",
+		"[Dec 11 15:35] retard (<@u1>): kolik je midnight",
+		"[Dec 11 15:36] jacky32 (<@u2>): @Vespra kolik",
 	}
-	if len(rec.requests) != len(want) {
-		t.Fatalf("%d chat requests, want %d", len(rec.requests), len(want))
-	}
-	for i := range want {
-		if !slices.Equal(rec.requests[i], want[i]) {
-			t.Errorf("turn %d: model got %q, want %q", i+1, rec.requests[i], want[i])
-		}
+	if len(rec.requests) != 2 || !slices.Equal(rec.requests[1], want) {
+		t.Fatalf("model got %q, want %q", rec.requests, want)
 	}
 }
 
@@ -153,7 +155,7 @@ func TestMentionChannelReadsMessagesSinceTheLastTurn(t *testing.T) {
 func TestEarlierMediaStaysOutOfTheNewMessageAndHistory(t *testing.T) {
 	a, rec := newContextTestAgent(t, config.ModeMention,
 		`{"data":[{"id":"main-model","architecture":{"input_modalities":["image","text"]}}]}`,
-		`[{"id":"90","content":"koukej","author":{"id":"u9","username":"roytak"},"attachments":[{"id":"a1","filename":"menza.png","content_type":"image/png","url":"{server}/menza.png"}]}]`,
+		[]string{`{"id":"090","content":"koukej","author":{"id":"u9","username":"roytak"},"attachments":[{"id":"a1","filename":"menza.png","content_type":"image/png","url":"{server}/menza.png"}]}`},
 		`{"role":"assistant","content":"Mám se dobře."}`)
 
 	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> jak se máš", time.Time{}))
@@ -184,7 +186,7 @@ func TestEarlierMediaStaysOutOfTheNewMessageAndHistory(t *testing.T) {
 // The answer to a web search stays in history so a follow-up question finds
 // it; the raw search results do not.
 func TestWebSearchAnswerStaysInHistory(t *testing.T) {
-	a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, `[]`,
+	a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
 		`{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Midnight stojí 50 eur.\"}"}}]}`)
 	a.history = []llm.Message{
 		{Role: "user", Content: "jacky32 (<@u2>): @Vespra kolik stojí midnight"},

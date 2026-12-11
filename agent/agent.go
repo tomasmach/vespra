@@ -782,13 +782,20 @@ func (a *ChannelAgent) catchUp(ctx context.Context, cfg *config.Config, firstID,
 	botID := a.resources.Session.State.User.ID
 	botName := a.resources.Session.State.User.Username
 	firstLoad := a.lastSeenID == ""
-	seen := a.lastSeenID
-	// msgs is newest-first; reverse to chronological order
-	for _, m := range slices.Backward(msgs[:min(len(msgs), backfill)]) {
-		if !newerID(m.ID, a.lastSeenID) || (firstID != "" && !newerID(firstID, m.ID)) {
-			continue
+	var unseen []*discordgo.Message
+	for _, m := range msgs {
+		if len(unseen) == backfill {
+			break
 		}
-		seen = m.ID
+		if newerID(m.ID, a.lastSeenID) && (firstID == "" || newerID(firstID, m.ID)) {
+			unseen = append(unseen, m)
+		}
+	}
+	if len(unseen) > 0 {
+		a.lastSeenID = unseen[0].ID
+	}
+	// unseen is newest-first; reverse to chronological order
+	for _, m := range slices.Backward(unseen) {
 		switch {
 		case m.Author == nil:
 		case m.Author.ID == botID:
@@ -799,7 +806,6 @@ func (a *ChannelAgent) catchUp(ctx context.Context, cfg *config.Config, firstID,
 			a.history = append(a.history, llm.Message{Role: "user", Content: historyUserContent(m, botID, botName)})
 		}
 	}
-	a.lastSeenID = seen
 	a.history = capHistory(a.history, cfg.Agent.HistoryLimit)
 	return msgs
 }
@@ -1404,7 +1410,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	defer stopTyping()
 	// A none channel is loaded once; later tasks there read it with
 	// search_messages, so its messages do not keep flowing into history.
-	if mode != config.ModeNone || a.lastSeenID == "" {
+	if mode != config.ModeNone || len(a.history) == 0 {
 		a.catchUp(ctx, cfg, "", "")
 	}
 	botName := a.resources.Session.State.User.Username
@@ -2040,7 +2046,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	}
 	tp.llmMsgs = sanitizeHistory(tp.llmMsgs)
 	a.history = tp.llmMsgs
-	if tp.lastMessageID != "" {
+	// Discord can deliver two messages out of order; an older one must not
+	// move lastSeenID back.
+	if newerID(tp.lastMessageID, a.lastSeenID) {
 		a.lastSeenID = tp.lastMessageID
 	}
 	if assistantContent != "" || tp.reg.Replied || tp.reg.Polled {
