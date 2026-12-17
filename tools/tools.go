@@ -19,6 +19,7 @@ import (
 
 // Tool name constants used across packages to avoid stringly-typed checks.
 const (
+	ToolNameReply              = "reply"
 	ToolNameWebSearch          = "web_search"
 	ToolNameWebFetch           = "web_fetch"
 	ToolNameSearchMessages     = "search_messages"
@@ -236,7 +237,7 @@ type replyTool struct {
 	maxReplyParts int
 }
 
-func (t *replyTool) Name() string { return "reply" }
+func (t *replyTool) Name() string { return ToolNameReply }
 func (t *replyTool) Description() string {
 	return "Send a text reply to the Discord channel."
 }

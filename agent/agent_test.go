@@ -2053,3 +2053,76 @@ func TestReactionSnippet(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+type endlessSearchTool struct{ calls *int }
+
+func (endlessSearchTool) Name() string                { return tools.ToolNameSearchMessages }
+func (endlessSearchTool) Description() string         { return "Search the channel history." }
+func (endlessSearchTool) Parameters() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (t endlessSearchTool) Call(context.Context, json.RawMessage) (string, error) {
+	*t.calls++
+	return "25 more messages match.", nil
+}
+
+// A model that keeps searching as long as it may still answers once its tool
+// rounds are used up, and the turn stays in history.
+func TestTurnAnswersWhenToolRoundsRunOut(t *testing.T) {
+	var round int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body struct {
+			Tools []llm.ToolDefinition `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		round++
+		if len(body.Tools) == 1 && body.Tools[0].Function.Name == tools.ToolNameReply {
+			fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"r%d","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Tohle jsem stihl najít.\"}"}}]}}]}`, round)
+			return
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"s%d","type":"function","function":{"name":"search_messages","arguments":"{}"}}]}}]}`, round)
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		LLM:   config.LLMConfig{BaseURL: srv.URL, Model: "main-model", RequestTimeoutSeconds: 5},
+		Agent: config.TurnConfig{HistoryLimit: 50, MaxToolIterations: 3, MaxReplyParts: 2},
+	}
+	store := config.NewStoreFromConfig(cfg)
+	client := llm.New(store)
+	mem, err := memory.New(&config.MemoryConfig{DBPath: filepath.Join(t.TempDir(), "memory.db")}, client)
+	if err != nil {
+		t.Fatalf("memory.New: %v", err)
+	}
+	a := &ChannelAgent{channelID: "c1", serverID: "s1", cfgStore: store, llm: client, resources: &AgentResources{Memory: mem}, logger: slog.Default()}
+
+	var sent []string
+	send := func(s string) error {
+		sent = append(sent, s)
+		return nil
+	}
+	searches := 0
+	reg := tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts)
+	reg.Register(endlessSearchTool{calls: &searches})
+	request := llm.Message{Role: "user", Content: "mach (<@1>): <@bot> sepiš celou story"}
+	a.processTurn(context.Background(), cfg, turnParams{
+		mode:         config.ModeMention,
+		systemPrompt: "system",
+		sendFn:       send,
+		reg:          reg,
+		llmMsgs:      []llm.Message{request},
+		userMsgText:  request.Content,
+		addressed:    true,
+	})
+
+	if !slices.Equal(sent, []string{"Tohle jsem stihl najít."}) {
+		t.Errorf("sent %q, want the answer once", sent)
+	}
+	if searches != 3 {
+		t.Errorf("searched %d times, want 3", searches)
+	}
+	if len(a.history) == 0 || a.history[0].Content != request.Content {
+		t.Errorf("history does not keep the turn: %+v", a.history)
+	}
+}

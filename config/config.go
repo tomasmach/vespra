@@ -225,7 +225,7 @@ func Load(path string) (*Config, error) {
 		cfg.Agent.IdleTimeoutMinutes = 10
 	}
 	if cfg.Agent.MaxToolIterations <= 0 {
-		cfg.Agent.MaxToolIterations = 10
+		cfg.Agent.MaxToolIterations = 15
 	}
 	if cfg.Agent.HistoryBackfillLimit <= 0 {
 		cfg.Agent.HistoryBackfillLimit = 50
