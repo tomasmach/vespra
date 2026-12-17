@@ -2053,3 +2053,96 @@ func TestReactionSnippet(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+type endlessSearchTool struct{ calls *int }
+
+func (endlessSearchTool) Name() string                { return tools.ToolNameSearchMessages }
+func (endlessSearchTool) Description() string         { return "Search the channel history." }
+func (endlessSearchTool) Parameters() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (t endlessSearchTool) Call(context.Context, json.RawMessage) (string, error) {
+	*t.calls++
+	return "25 more messages match.", nil
+}
+
+// A model that keeps searching as long as it may answers in plain text once its
+// tool rounds are used up, as the production models do, also after a status
+// reply, and history keeps the request and the answer although the turn is
+// longer than the history limit.
+func TestTurnAnswersWhenToolRoundsRunOut(t *testing.T) {
+	const answer = "Tohle jsem stihl najít."
+	for _, tc := range []struct {
+		name   string
+		status bool
+		want   []string
+	}{
+		{name: "without status reply", want: []string{answer}},
+		{name: "after status reply", status: true, want: []string{"Moment, hledám.", answer}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var round int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				var body struct {
+					Tools []llm.ToolDefinition `json:"tools"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode request: %v", err)
+				}
+				round++
+				switch {
+				case len(body.Tools) == 1 && body.Tools[0].Function.Name == tools.ToolNameReply:
+					fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q}}]}`, answer)
+				case round == 1 && tc.status:
+					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Moment, hledám.\"}"}},{"id":"s1","type":"function","function":{"name":"search_messages","arguments":"{}"}}]}}]}`)
+				default:
+					fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"s%d","type":"function","function":{"name":"search_messages","arguments":"{}"}}]}}]}`, round)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := &config.Config{
+				LLM:   config.LLMConfig{BaseURL: srv.URL, Model: "main-model", RequestTimeoutSeconds: 5},
+				Agent: config.TurnConfig{HistoryLimit: 20, MaxToolIterations: 10, MaxReplyParts: 2},
+			}
+			store := config.NewStoreFromConfig(cfg)
+			client := llm.New(store)
+			mem, err := memory.New(&config.MemoryConfig{DBPath: filepath.Join(t.TempDir(), "memory.db")}, client)
+			if err != nil {
+				t.Fatalf("memory.New: %v", err)
+			}
+			a := &ChannelAgent{channelID: "c1", serverID: "s1", cfgStore: store, llm: client, resources: &AgentResources{Memory: mem}, logger: slog.Default()}
+
+			var sent []string
+			send := func(s string) error {
+				sent = append(sent, s)
+				return nil
+			}
+			searches := 0
+			reg := tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts)
+			reg.Register(endlessSearchTool{calls: &searches})
+			request := llm.Message{Role: "user", Content: "mach (<@1>): <@bot> sepiš celou story"}
+			a.processTurn(context.Background(), cfg, turnParams{
+				mode:         config.ModeMention,
+				systemPrompt: "system",
+				sendFn:       send,
+				reg:          reg,
+				llmMsgs:      []llm.Message{request},
+				userMsgText:  request.Content,
+				addressed:    true,
+			})
+
+			if !slices.Equal(sent, tc.want) {
+				t.Errorf("sent %q, want %q", sent, tc.want)
+			}
+			if searches != 10 {
+				t.Errorf("searched %d times, want 10", searches)
+			}
+			want := []llm.Message{request, {Role: "assistant", Content: answer}}
+			if !slices.EqualFunc(a.history, want, func(got, want llm.Message) bool {
+				return got.Role == want.Role && got.Content == want.Content
+			}) {
+				t.Errorf("history = %+v, want the request and the answer", a.history)
+			}
+		})
+	}
+}

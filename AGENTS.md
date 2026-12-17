@@ -86,7 +86,8 @@ go test -tags sqlite_fts5 ./...
 - Reactions from people on the bot's own messages are added to a running channel agent's history as a `[reaction]` user note, so the next turn sees them. A reaction never wakes an agent, calls the LLM or triggers a reply
 - Embeddings stored as little-endian float32 blobs in SQLite
 - Soft-delete only for memories (`forgotten=1` flag)
-- Tool-call loop repeats until LLM produces plain text (no tool calls)
+- Tool-call loop repeats until the LLM produces plain text (no tool calls), for at most `max_tool_iterations` rounds (default 15). A turn that uses them all without answering gets one more step that offers only the `reply` tool, so the bot answers from what it found instead of staying silent. A plain-text answer in that step is sent even after a status reply
+- When one turn is longer than `history_limit`, history keeps the messages it answered and the answer it sent, without its tool calls and results
 - Discord messages split at the 2000-char limit, after a line break or space so words stay whole. Discord has no tables, so the prompt forbids them and any markdown table outside a code block is sent as a list
 - Bot messages may ping users but never @everyone, @here or roles. In a server channel the first part of an answer is a Discord reply to the triggering message only when other messages arrived after it; later parts, scheduled tasks and search results are plain messages
 - Threads are treated as independent channels; a thread without its own override inherits its parent channel's response mode (forum posts are threads too)

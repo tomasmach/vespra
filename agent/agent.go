@@ -275,6 +275,8 @@ const internalTurnMaxIter = 3
 // a reply and the step after it, even when max_tool_iterations is set lower.
 const scheduledTaskMinIter = 4
 
+const toolLimitNote = "[SYSTEM:tool_limit] You have used every tool round of this turn. Answer now with the reply tool from what you already found; no other tool is available. If you could not find everything, say what you found and what is missing."
+
 // classifyAttachments partitions attachments into images and videos,
 // skipping videos that exceed maxVideoBytes.
 func classifyAttachments(attachments []*discordgo.MessageAttachment) (images, videos []*discordgo.MessageAttachment) {
@@ -1873,40 +1875,63 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	if tp.maxIter > 0 {
 		maxIter = tp.maxIter
 	}
+	turnStart := len(tp.llmMsgs)
 
 	var toolCalls []toolCallRecord
 	var assistantContent string
 	var lastChoice llm.Choice // most recent LLM response, kept for diagnostics
 	postReplyIter := -1       // iteration at which the reply tool first fired
 	for iter := 0; ; iter++ {
-		if iter >= maxIter {
-			a.logger.Warn("tool loop exhausted; staying silent", append([]any{"max_iterations", maxIter}, lastChoice.LogAttrs()...)...)
-			return tp.reg.ReplyText
+		answerRound := iter == maxIter
+		if answerRound && tp.reg.Replied && !tp.reg.WebFetchCalled {
+			break
 		}
 
 		request := buildMessages(tp.systemPrompt, tp.llmMsgs)
 		if tp.earlierMedia != nil {
 			request = slices.Insert(request, 1, *tp.earlierMedia) // after the system prompt
 		}
-		choice, err := a.llm.Chat(ctx, request, tp.reg.Definitions(), chatOpts)
+		defs := tp.reg.Definitions()
+		if answerRound {
+			a.logger.Warn("tool rounds used up; asking for an answer", append([]any{"max_iterations", maxIter}, lastChoice.LogAttrs()...)...)
+			request = append(request, llm.Message{Role: "user", Content: toolLimitNote})
+			defs = slices.DeleteFunc(defs, func(d llm.ToolDefinition) bool { return d.Function.Name != tools.ToolNameReply })
+		}
+		choice, err := a.llm.Chat(ctx, request, defs, chatOpts)
 		if err != nil {
 			effectiveModel := cfg.LLM.Model
 			if chatOpts != nil && chatOpts.Model != "" {
 				effectiveModel = chatOpts.Model
 			}
 			a.logger.Error("llm chat error", "error", err, "model", effectiveModel)
-			return tp.reg.ReplyText
+			if !answerRound || ctx.Err() != nil {
+				return tp.reg.ReplyText
+			}
+			break
 		}
 		lastChoice = choice
 
 		if len(choice.Message.ToolCalls) == 0 {
 			assistantContent = choice.Message.Content
+			if answerRound && tp.reg.Replied && assistantContent != "" {
+				repliesBefore := tp.reg.ReplyCount
+				if !looksLikeToolCall(assistantContent, tp.reg.Definitions()) {
+					a.replyAfterStatus(ctx, tp.reg, assistantContent)
+				}
+				if tp.reg.ReplyCount == repliesBefore {
+					assistantContent = ""
+				}
+			}
 			break
 		}
 
 		tp.llmMsgs = append(tp.llmMsgs, choice.Message)
 		var hasFetchTool, readsContent bool
 		for _, tc := range choice.Message.ToolCalls {
+			if answerRound && tc.Function.Name != tools.ToolNameReply {
+				tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "tool", Content: "Not run: no tool rounds left in this turn.", ToolCallID: tc.ID})
+				continue
+			}
 			switch tc.Function.Name {
 			case tools.ToolNameWebFetch, tools.ToolNameSearchMessages:
 				readsContent, hasFetchTool = true, true
@@ -1931,6 +1956,13 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		// the call order, so the answer that follows the fetched content may still be sent.
 		if readsContent && tp.reg.Replied {
 			tp.reg.WebFetchCalled = true
+		}
+
+		if answerRound {
+			if !tp.reg.Replied {
+				assistantContent = choice.Message.Content
+			}
+			break
 		}
 
 		// If the LLM produced multi-line content alongside only side-effect tool calls
@@ -2041,6 +2073,17 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	if assistantContent != "" {
 		tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "assistant", Content: assistantContent})
 	}
+	trimCutsTurnRequest := len(tp.llmMsgs)-cfg.Agent.HistoryLimit >= turnStart
+	if trimCutsTurnRequest {
+		tp.llmMsgs = tp.llmMsgs[:turnStart]
+		answer := assistantContent
+		if tp.reg.Replied {
+			answer = tp.reg.ReplyText
+		}
+		if answer != "" {
+			tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "assistant", Content: answer})
+		}
+	}
 	forgetMedia(tp.llmMsgs, tp.mediaDescription)
 	if len(tp.llmMsgs) > cfg.Agent.HistoryLimit {
 		tp.llmMsgs = tp.llmMsgs[len(tp.llmMsgs)-cfg.Agent.HistoryLimit:]
@@ -2092,6 +2135,16 @@ func shouldSuppressSmartMode(mode string, hasContent bool, reg *tools.Registry, 
 // content.
 func producedNoOutput(internal bool, reg *tools.Registry, hasContent, addressed bool) bool {
 	return !internal && !reg.Replied && !reg.ImageGenCalled && !reg.WebSearchCalled && !reg.Reacted && !reg.Polled && !hasContent && addressed
+}
+
+func (a *ChannelAgent) replyAfterStatus(ctx context.Context, reg *tools.Registry, content string) {
+	args, err := json.Marshal(map[string]string{"content": content})
+	if err == nil {
+		_, err = reg.Dispatch(ctx, tools.ToolNameReply, args)
+	}
+	if err != nil {
+		a.logger.Error("send answer after status reply", "error", err)
+	}
 }
 
 // runMemoryExtraction launches a background goroutine that reviews recent history
