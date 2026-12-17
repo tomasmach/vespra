@@ -186,7 +186,7 @@ db_path = "~/.local/share/vespra/vespra.db"  # default DB; agents can override
 [agent]
 history_limit = 20          # messages kept in-memory per channel
 idle_timeout_minutes = 10   # goroutine shuts down after this idle period
-max_tool_iterations = 15    # max tool-call cycles per turn; one more step with only the reply tool follows
+max_tool_iterations = 15    # max tool-call cycles per turn; a turn that has not answered by then gets one more step with only the reply tool
 
 [response]
 default_mode = "smart"      # smart | mention | all | none

@@ -1875,6 +1875,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	if tp.maxIter > 0 {
 		maxIter = tp.maxIter
 	}
+	turnStart := len(tp.llmMsgs)
 
 	var toolCalls []toolCallRecord
 	var assistantContent string
@@ -1903,12 +1904,24 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 				effectiveModel = chatOpts.Model
 			}
 			a.logger.Error("llm chat error", "error", err, "model", effectiveModel)
-			return tp.reg.ReplyText
+			if !answerRound || ctx.Err() != nil {
+				return tp.reg.ReplyText
+			}
+			break
 		}
 		lastChoice = choice
 
 		if len(choice.Message.ToolCalls) == 0 {
 			assistantContent = choice.Message.Content
+			if answerRound && tp.reg.Replied && assistantContent != "" {
+				repliesBefore := tp.reg.ReplyCount
+				if !looksLikeToolCall(assistantContent, tp.reg.Definitions()) {
+					a.replyAfterStatus(ctx, tp.reg, assistantContent)
+				}
+				if tp.reg.ReplyCount == repliesBefore {
+					assistantContent = ""
+				}
+			}
 			break
 		}
 
@@ -2060,6 +2073,17 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	if assistantContent != "" {
 		tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "assistant", Content: assistantContent})
 	}
+	trimCutsTurnRequest := len(tp.llmMsgs)-cfg.Agent.HistoryLimit >= turnStart
+	if trimCutsTurnRequest {
+		tp.llmMsgs = tp.llmMsgs[:turnStart]
+		answer := assistantContent
+		if tp.reg.Replied {
+			answer = tp.reg.ReplyText
+		}
+		if answer != "" {
+			tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "assistant", Content: answer})
+		}
+	}
 	forgetMedia(tp.llmMsgs, tp.mediaDescription)
 	if len(tp.llmMsgs) > cfg.Agent.HistoryLimit {
 		tp.llmMsgs = tp.llmMsgs[len(tp.llmMsgs)-cfg.Agent.HistoryLimit:]
@@ -2111,6 +2135,16 @@ func shouldSuppressSmartMode(mode string, hasContent bool, reg *tools.Registry, 
 // content.
 func producedNoOutput(internal bool, reg *tools.Registry, hasContent, addressed bool) bool {
 	return !internal && !reg.Replied && !reg.ImageGenCalled && !reg.WebSearchCalled && !reg.Reacted && !reg.Polled && !hasContent && addressed
+}
+
+func (a *ChannelAgent) replyAfterStatus(ctx context.Context, reg *tools.Registry, content string) {
+	args, err := json.Marshal(map[string]string{"content": content})
+	if err == nil {
+		_, err = reg.Dispatch(ctx, tools.ToolNameReply, args)
+	}
+	if err != nil {
+		a.logger.Error("send answer after status reply", "error", err)
+	}
 }
 
 // runMemoryExtraction launches a background goroutine that reviews recent history
