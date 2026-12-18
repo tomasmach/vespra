@@ -71,7 +71,7 @@ func TestBotMessagesSuppressLinkPreviewsButKeepImages(t *testing.T) {
 	}
 }
 
-func TestBotMessagesRenderServerEmojiShortcodes(t *testing.T) {
+func TestBotMessagesFixServerEmojiTags(t *testing.T) {
 	var contents []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var sent struct {
@@ -91,21 +91,21 @@ func TestBotMessagesRenderServerEmojiShortcodes(t *testing.T) {
 	}
 	session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}, Timeout: 2 * time.Second}
 	if err := session.State.GuildAdd(&discordgo.Guild{ID: "g1", Emojis: []*discordgo.Emoji{
-		{ID: "111", Name: "MatoHups", Available: true},
 		{ID: "222", Name: "MatoHups", Animated: true, Available: true},
+		{ID: "333", Name: "COPIUM", Available: true},
 	}}); err != nil {
 		t.Fatal(err)
 	}
 	a := &ChannelAgent{serverID: "g1", resources: &AgentResources{Session: session}}
 
-	long := strings.Repeat("a", 1990) + " :MatoHups:"
-	for _, content := range []string{"hehe :MatoHups: a <a:MatoHups:222> v 12:30:45 :unknown:", long} {
+	long := "x" + strings.Repeat("😀", 992) + "<:MatoHups:222>"
+	for _, content := range []string{"hehe <:MatoHups:222> <a:COPIUM:333> <:COPIUM:333> <:other:999>", long} {
 		if err := a.sendText("channel1", content, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	want := []string{"hehe <:MatoHups:111> a <a:MatoHups:222> v 12:30:45 :unknown:", long}
+	want := []string{"hehe <a:MatoHups:222> <:COPIUM:333> <:COPIUM:333> <:other:999>", long}
 	if !slices.Equal(contents, want) {
 		t.Errorf("sent %q, want %q", contents, want)
 	}
