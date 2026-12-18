@@ -72,6 +72,7 @@ func TestBotMessagesSuppressLinkPreviewsButKeepImages(t *testing.T) {
 }
 
 func TestBotMessagesFixServerEmojiTags(t *testing.T) {
+	var mu sync.Mutex
 	var contents []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var sent struct {
@@ -80,7 +81,9 @@ func TestBotMessagesFixServerEmojiTags(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
 			t.Error(err)
 		}
+		mu.Lock()
 		contents = append(contents, sent.Content)
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"id":"sent"}`)
 	}))
@@ -99,7 +102,7 @@ func TestBotMessagesFixServerEmojiTags(t *testing.T) {
 	a := &ChannelAgent{serverID: "g1", resources: &AgentResources{Session: session}}
 
 	long := "x" + strings.Repeat("😀", 992) + "<:MatoHups:222>"
-	for _, content := range []string{"hehe <:MatoHups:222> <a:COPIUM:333> <:COPIUM:333> <:other:999>", long} {
+	for _, content := range []string{"hehe <:MatoHups:222> <a:copium:333> <:COPIUM:333> <:other:999>", long} {
 		if err := a.sendText("channel1", content, nil); err != nil {
 			t.Fatal(err)
 		}

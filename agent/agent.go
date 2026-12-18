@@ -1704,7 +1704,7 @@ func (a *ChannelAgent) withServerEmoji(content string) string {
 	}
 	tags := make(map[string]string)
 	for _, e := range a.resources.guildEmojis(a.serverID) {
-		if e != nil && e.ID != "" && e.Name != "" {
+		if e != nil && e.Name != "" {
 			tags[e.ID] = e.MessageFormat()
 		}
 	}
