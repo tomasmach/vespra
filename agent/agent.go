@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 
 	"github.com/bwmarrin/discordgo"
 	"golang.org/x/text/unicode/norm"
@@ -1691,6 +1692,34 @@ func formatServerEmoji(emojis []*discordgo.Emoji) string {
 	return "\n\n## Server emoji\nThis server has its own custom emoji. To use one, write its tag exactly as listed, for example " + tags[0] + ". The react tool accepts the same tags. Use them now and then where a member of this server would, not in every message.\n" + strings.Join(tags, " ")
 }
 
+var emojiTagRe = regexp.MustCompile(`<a?:\w+:(\d+)>`)
+
+// withServerEmoji rewrites each tag of a server emoji to that emoji's own tag.
+// Discord replaces a tag whose animated flag does not match the emoji, such as
+// <:name:id> for an animated one, with plain ":name:" text. Content the fixed
+// tags would push over Discord's 2000-character limit is left as it is.
+func (a *ChannelAgent) withServerEmoji(content string) string {
+	if a.serverID == "" || strings.HasPrefix(a.serverID, "DM:") || !emojiTagRe.MatchString(content) {
+		return content
+	}
+	tags := make(map[string]string)
+	for _, e := range a.resources.guildEmojis(a.serverID) {
+		if e != nil && e.Name != "" {
+			tags[e.ID] = e.MessageFormat()
+		}
+	}
+	fixed := emojiTagRe.ReplaceAllStringFunc(content, func(tag string) string {
+		if own, ok := tags[emojiTagRe.FindStringSubmatch(tag)[1]]; ok {
+			return own
+		}
+		return tag
+	})
+	if len(utf16.Encode([]rune(fixed))) > 2000 {
+		return content
+	}
+	return fixed
+}
+
 func (a *ChannelAgent) buildCombinedUserMessage(ctx context.Context, msgs []*discordgo.MessageCreate, botID, botName string) llm.Message {
 	sources := make([]*discordgo.Message, 0, 2*len(msgs))
 	for _, m := range msgs {
@@ -1780,7 +1809,7 @@ func (a *ChannelAgent) webSearchDeps() *tools.WebSearchDeps {
 func (a *ChannelAgent) makeSendImageFn(channelID string) tools.SendImageFunc {
 	return func(filename string, data io.Reader, caption string) error {
 		_, err := a.resources.Session.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
-			Content:         caption,
+			Content:         a.withServerEmoji(caption),
 			Files:           []*discordgo.File{{Name: filename, Reader: data}},
 			Flags:           discordgo.MessageFlagsSuppressEmbeds,
 			AllowedMentions: safeMentions(),
@@ -1792,7 +1821,7 @@ func (a *ChannelAgent) makeSendImageFn(channelID string) tools.SendImageFunc {
 // sendText suppresses link previews so links stay plain text. Attachments are not embeds, so they still show.
 func (a *ChannelAgent) sendText(channelID, content string, ref *discordgo.MessageReference) error {
 	_, err := a.resources.Session.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
-		Content:         content,
+		Content:         a.withServerEmoji(content),
 		Reference:       ref,
 		Flags:           discordgo.MessageFlagsSuppressEmbeds,
 		AllowedMentions: safeMentions(),
