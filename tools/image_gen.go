@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -195,10 +197,41 @@ type falRequest struct {
 
 type falResponse struct {
 	Images []struct {
-		URL string `json:"url"`
+		URL         string `json:"url"`
+		ContentType string `json:"content_type"`
 	} `json:"images"`
 	HasNSFWConcepts []bool `json:"has_nsfw_concepts"`
 }
+
+// Google's Nano Banana models refuse prompts about copyrighted franchises
+// such as Star Wars, even at the lowest safety tolerance; Seedream draws them.
+const (
+	contentPolicyFallbackModel     = "fal-ai/bytedance/seedream/v4.5/text-to-image"
+	contentPolicyFallbackEditModel = "fal-ai/bytedance/seedream/v4.5/edit"
+)
+
+type seedreamRequest struct {
+	Prompt              string   `json:"prompt"`
+	NumImages           int      `json:"num_images"`
+	ImageSize           any      `json:"image_size"`
+	ImageURLs           []string `json:"image_urls,omitempty"`
+	EnableSafetyChecker bool     `json:"enable_safety_checker"`
+}
+
+type falHTTPError struct {
+	status int
+	body   string
+}
+
+func (e *falHTTPError) Error() string {
+	return fmt.Sprintf("fal API returned HTTP %d: %s", e.status, e.body)
+}
+
+func (e *falHTTPError) contentPolicyRefusal() bool {
+	return e.status == http.StatusUnprocessableEntity && strings.Contains(e.body, "content_policy_violation")
+}
+
+var errFalResponseDecode = errors.New("could not parse response")
 
 func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImageURLs []string) {
 	defer t.deps.ImageWg.Done()
@@ -231,55 +264,36 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 	if t.deps.SafetyChecker {
 		reqBody.SafetyTolerance = "4"
 	}
-	bodyBytes, err := json.Marshal(reqBody)
+
+	falResp, err := t.requestImage(ctx, model, reqBody)
+	var httpErr *falHTTPError
+	if errors.As(err, &httpErr) && httpErr.contentPolicyRefusal() && !t.deps.SafetyChecker {
+		fallback := seedreamRequest{
+			Prompt:    prompt,
+			NumImages: 1,
+			ImageSize: seedreamImageSize(aspectRatio),
+		}
+		fallbackModel := contentPolicyFallbackModel
+		if mode == "edit" {
+			fallbackModel = contentPolicyFallbackEditModel
+			fallback.ImageURLs = sourceImageURLs
+		}
+		slog.Info("image gen refused by content policy, retrying with fallback model", "model", model, "fallback_model", fallbackModel, "prompt", prompt)
+		falResp, err = t.requestImage(ctx, fallbackModel, fallback)
+	}
 	if err != nil {
-		slog.Error("image gen marshal error", "error", err)
-		if err := t.deps.SendText(fmt.Sprintf("Failed to generate image: %s", err)); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
+		slog.Error("image gen failed", "error", err, "prompt", prompt)
+		message := fmt.Sprintf("Failed to generate image: %s", err)
+		if errors.As(err, &httpErr) {
+			message = fmt.Sprintf("Failed to generate image (HTTP %d).", httpErr.status)
+			if httpErr.contentPolicyRefusal() {
+				message = "Failed to generate image: the image generator refused this prompt because of its content policy."
+			}
 		}
-		return
-	}
-
-	baseURL := t.deps.BaseURL
-	if baseURL == "" {
-		baseURL = "https://fal.run"
-	}
-	url := fmt.Sprintf("%s/%s", baseURL, model)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
-	if err != nil {
-		slog.Error("image gen request creation error", "error", err)
-		if err := t.deps.SendText(fmt.Sprintf("Failed to generate image: %s", err)); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
+		if errors.Is(err, errFalResponseDecode) {
+			message = "Failed to generate image: could not parse response."
 		}
-		return
-	}
-	req.Header.Set("Authorization", "Key "+t.deps.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	slog.Debug("image gen calling fal API", "url", url)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		slog.Error("image gen API call failed", "error", err, "prompt", prompt)
-		if err := t.deps.SendText(fmt.Sprintf("Failed to generate image: %s", err)); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
-		}
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		slog.Error("image gen API error", "status", resp.StatusCode, "body", string(body), "prompt", prompt)
-		if err := t.deps.SendText(fmt.Sprintf("Failed to generate image (HTTP %d).", resp.StatusCode)); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
-		}
-		return
-	}
-
-	var falResp falResponse
-	if err := json.NewDecoder(resp.Body).Decode(&falResp); err != nil {
-		slog.Error("image gen response decode error", "error", err)
-		if err := t.deps.SendText("Failed to generate image: could not parse response."); err != nil {
+		if err := t.deps.SendText(message); err != nil {
 			slog.Warn("image gen notify failed", "error", err)
 		}
 		return
@@ -348,10 +362,12 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 		return
 	}
 
-	// When safety checker is disabled, send NSFW images as spoilers.
 	filename := "generated.png"
+	if falResp.Images[0].ContentType == "image/jpeg" {
+		filename = "generated.jpg"
+	}
 	if !t.deps.SafetyChecker && len(falResp.HasNSFWConcepts) > 0 && falResp.HasNSFWConcepts[0] {
-		filename = "SPOILER_generated.png"
+		filename = "SPOILER_" + filename
 	}
 	slog.Debug("image gen sending to Discord", "filename", filename, "size", len(imgData))
 	if err := t.deps.SendImage(filename, bytes.NewReader(imgData), ""); err != nil {
@@ -362,4 +378,49 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 	} else {
 		slog.Info("image gen completed successfully", "prompt", prompt, "size", len(imgData))
 	}
+}
+
+func (t *imageGenTool) requestImage(ctx context.Context, model string, body any) (falResponse, error) {
+	bodyBytes, err := json.Marshal(body)
+	if err != nil {
+		return falResponse{}, err
+	}
+	baseURL := t.deps.BaseURL
+	if baseURL == "" {
+		baseURL = "https://fal.run"
+	}
+	url := fmt.Sprintf("%s/%s", baseURL, model)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return falResponse{}, err
+	}
+	req.Header.Set("Authorization", "Key "+t.deps.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	slog.Debug("image gen calling fal API", "url", url)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return falResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return falResponse{}, &falHTTPError{status: resp.StatusCode, body: string(respBody)}
+	}
+	var falResp falResponse
+	if err := json.NewDecoder(resp.Body).Decode(&falResp); err != nil {
+		return falResponse{}, fmt.Errorf("%w: %w", errFalResponseDecode, err)
+	}
+	return falResp, nil
+}
+
+func seedreamImageSize(aspectRatio string) any {
+	var w, h float64
+	if _, err := fmt.Sscanf(aspectRatio, "%g:%g", &w, &h); err != nil || w <= 0 || h <= 0 {
+		return "auto_2K"
+	}
+	const pixels = 2048 * 2048
+	width := math.Sqrt(pixels * w / h)
+	return map[string]int{"width": int(width), "height": int(pixels / width)}
 }

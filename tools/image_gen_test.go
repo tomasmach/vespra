@@ -858,3 +858,139 @@ func TestImageGenEditModeWithoutSourceImagesReturnsError(t *testing.T) {
 		t.Error("ImageRunning should not be set when edit mode has no source images")
 	}
 }
+
+const contentPolicyRefusal = `{"detail":[{"loc":["body"],"msg":"The content could not be processed because it contained material flagged by a content checker.","type":"content_policy_violation","url":"https://docs.fal.ai/errors#content_policy_violation","input":"","categories":["model_moderated"]}]}`
+
+func TestImageGenContentPolicyRefusalRetriesWithSeedream(t *testing.T) {
+	imageData := []byte("seedream-image-data")
+	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Write(imageData)
+	}))
+	defer imgServer.Close()
+
+	var requestPaths []string
+	var fallbackBody map[string]any
+	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestPaths = append(requestPaths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/fal-ai/nano-banana-2" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			fmt.Fprint(w, contentPolicyRefusal)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&fallbackBody); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"images":[{"url":"%s/image.jpg","content_type":"image/jpeg"}],"seed":1}`, imgServer.URL)
+	}))
+	defer falServer.Close()
+
+	var imageRunning atomic.Bool
+	var wg sync.WaitGroup
+	var receivedFilename string
+	var receivedData []byte
+	var sentText []string
+	deps := &tools.ImageGenDeps{
+		SendImage: func(filename string, data io.Reader, caption string) error {
+			receivedFilename = filename
+			var err error
+			receivedData, err = io.ReadAll(data)
+			return err
+		},
+		SendText: func(content string) error {
+			sentText = append(sentText, content)
+			return nil
+		},
+		ImageWg:        &wg,
+		ImageRunning:   &imageRunning,
+		Ctx:            context.Background(),
+		APIKey:         "test-key",
+		Model:          "fal-ai/nano-banana-2",
+		SafetyChecker:  false,
+		TimeoutSeconds: 5,
+		BaseURL:        falServer.URL,
+	}
+
+	send := func(string) error { return nil }
+	react := func(string) error { return nil }
+	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
+
+	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"Star Wars game cover parody","aspect_ratio":"16:9"}`))
+	if err != nil {
+		t.Fatalf("Dispatch() error: %v", err)
+	}
+	wg.Wait()
+
+	wantPaths := []string{"/fal-ai/nano-banana-2", "/fal-ai/bytedance/seedream/v4.5/text-to-image"}
+	if strings.Join(requestPaths, ",") != strings.Join(wantPaths, ",") {
+		t.Fatalf("request paths = %v, want %v", requestPaths, wantPaths)
+	}
+	if fallbackBody["prompt"] != "Star Wars game cover parody" {
+		t.Errorf("fallback prompt = %#v", fallbackBody["prompt"])
+	}
+	size, ok := fallbackBody["image_size"].(map[string]any)
+	if !ok || size["width"].(float64) <= size["height"].(float64) {
+		t.Errorf("fallback image_size = %#v, want a landscape width and height", fallbackBody["image_size"])
+	}
+	if len(sentText) != 0 {
+		t.Errorf("expected no error message, got %q", sentText)
+	}
+	if receivedFilename != "generated.jpg" {
+		t.Errorf("filename = %q, want generated.jpg", receivedFilename)
+	}
+	if string(receivedData) != string(imageData) {
+		t.Errorf("image data = %q, want %q", receivedData, imageData)
+	}
+}
+
+func TestImageGenContentPolicyRefusalWithSafetyCheckerSaysWhy(t *testing.T) {
+	var requestPaths []string
+	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestPaths = append(requestPaths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		fmt.Fprint(w, contentPolicyRefusal)
+	}))
+	defer falServer.Close()
+
+	var imageRunning atomic.Bool
+	var wg sync.WaitGroup
+	var sentText string
+	deps := &tools.ImageGenDeps{
+		SendImage: func(string, io.Reader, string) error {
+			t.Error("SendImage should not be called for a refused prompt")
+			return nil
+		},
+		SendText: func(content string) error {
+			sentText = content
+			return nil
+		},
+		ImageWg:        &wg,
+		ImageRunning:   &imageRunning,
+		Ctx:            context.Background(),
+		APIKey:         "test-key",
+		Model:          "fal-ai/nano-banana-2",
+		SafetyChecker:  true,
+		TimeoutSeconds: 5,
+		BaseURL:        falServer.URL,
+	}
+
+	send := func(string) error { return nil }
+	react := func(string) error { return nil }
+	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
+
+	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"Star Wars game cover parody"}`))
+	if err != nil {
+		t.Fatalf("Dispatch() error: %v", err)
+	}
+	wg.Wait()
+
+	if len(requestPaths) != 1 {
+		t.Errorf("expected no fallback request with the safety checker on, got paths %v", requestPaths)
+	}
+	if !strings.Contains(sentText, "refused this prompt because of its content policy") {
+		t.Errorf("expected content policy message, got %q", sentText)
+	}
+}
