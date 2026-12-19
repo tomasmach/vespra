@@ -227,8 +227,11 @@ func (e *falHTTPError) Error() string {
 	return fmt.Sprintf("fal API returned HTTP %d: %s", e.status, e.body)
 }
 
-func (e *falHTTPError) contentPolicyRefusal() bool {
-	return e.status == http.StatusUnprocessableEntity && strings.Contains(e.body, "content_policy_violation")
+// Nano Banana reports a prompt it will not draw either as content_policy_violation
+// or as no_media_generated.
+func (e *falHTTPError) promptRefused() bool {
+	return e.status == http.StatusUnprocessableEntity &&
+		(strings.Contains(e.body, "content_policy_violation") || strings.Contains(e.body, "no_media_generated"))
 }
 
 var errFalResponseDecode = errors.New("could not parse response")
@@ -267,7 +270,7 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 
 	falResp, err := t.requestImage(ctx, model, reqBody)
 	var httpErr *falHTTPError
-	if errors.As(err, &httpErr) && httpErr.contentPolicyRefusal() && !t.deps.SafetyChecker {
+	if errors.As(err, &httpErr) && httpErr.promptRefused() && !t.deps.SafetyChecker {
 		fallback := seedreamRequest{
 			Prompt:    prompt,
 			NumImages: 1,
@@ -278,7 +281,7 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 			fallbackModel = contentPolicyFallbackEditModel
 			fallback.ImageURLs = sourceImageURLs
 		}
-		slog.Info("image gen refused by content policy, retrying with fallback model", "model", model, "fallback_model", fallbackModel, "prompt", prompt)
+		slog.Info("image gen prompt refused, retrying with fallback model", "model", model, "fallback_model", fallbackModel, "prompt", prompt)
 		falResp, err = t.requestImage(ctx, fallbackModel, fallback)
 	}
 	if err != nil {
@@ -286,8 +289,8 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 		message := fmt.Sprintf("Failed to generate image: %s", err)
 		if errors.As(err, &httpErr) {
 			message = fmt.Sprintf("Failed to generate image (HTTP %d).", httpErr.status)
-			if httpErr.contentPolicyRefusal() {
-				message = "Failed to generate image: the image generator refused this prompt because of its content policy."
+			if httpErr.promptRefused() {
+				message = "Failed to generate image: the image generator refused this prompt."
 			}
 		}
 		if errors.Is(err, errFalResponseDecode) {
