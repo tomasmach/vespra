@@ -23,8 +23,8 @@ Read [GO_CODE_STYLE.md](./GO_CODE_STYLE.md) before writing any code. It covers n
 **Build and test:**
 
 ```bash
-go build -o vespra .
-go test ./...
+go build -tags sqlite_fts5 -o vespra .
+go test -tags sqlite_fts5 ./...
 ```
 
 ---
@@ -51,7 +51,7 @@ Write tests for critical user paths and high-risk logic. Prioritize integration 
 **Skip:** trivial getters, TOML parsing, config file loading, experimental code.
 
 ```bash
-go test ./...
+go test -tags sqlite_fts5 ./...
 ```
 
 ---

@@ -186,7 +186,7 @@ No automatic deduplication in code. The system prompt instructs the AI to check 
 Hybrid search combining two signals:
 
 1. **Semantic** — cosine similarity between query embedding and stored embeddings
-2. **Keyword** — SQLite `LIKE` match on `content`
+2. **Keyword** — SQLite FTS5 search on `content` (`LIKE` when FTS5 is unavailable)
 
 Results from both sources are merged using **Reciprocal Rank Fusion (RRF)** with `k=60`: each source contributes `1/(60+rank)` per result; scores are summed when a memory appears in both. Results are sorted by fused score descending and top-N returned (default 10). Forgotten memories are excluded from all searches.
 
@@ -251,7 +251,7 @@ Single binary, no external services required beyond Discord and the Experiential
 
 ```
 # Build
-go build -o vespra .
+go build -tags sqlite_fts5 -o vespra .
 
 # Run
 VESPRA_CONFIG=./config.toml ./vespra
@@ -266,8 +266,8 @@ Config is loaded once at startup. Changes to `config.toml` or `soul.md` files re
 Structured logging via Go's stdlib `log/slog`. Text handler by default, JSON via `--log-format=json`. Log level via `--log-level` flag (default `info`; options: `debug`, `info`, `warn`, `error`).
 
 ### Config path resolution order:
-1. `VESPRA_CONFIG` environment variable
-2. `--config` CLI flag
+1. `--config` CLI flag
+2. `VESPRA_CONFIG` environment variable
 3. `~/.config/vespra/config.toml`
 
 ---
