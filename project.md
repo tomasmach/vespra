@@ -251,7 +251,7 @@ Single binary, no external services required beyond Discord and the Experiential
 
 ```
 # Build
-go build -o vespra .
+go build -tags sqlite_fts5 -o vespra .
 
 # Run
 VESPRA_CONFIG=./config.toml ./vespra
@@ -266,8 +266,8 @@ Config is loaded once at startup. Changes to `config.toml` or `soul.md` files re
 Structured logging via Go's stdlib `log/slog`. Text handler by default, JSON via `--log-format=json`. Log level via `--log-level` flag (default `info`; options: `debug`, `info`, `warn`, `error`).
 
 ### Config path resolution order:
-1. `VESPRA_CONFIG` environment variable
-2. `--config` CLI flag
+1. `--config` CLI flag
+2. `VESPRA_CONFIG` environment variable
 3. `~/.config/vespra/config.toml`
 
 ---

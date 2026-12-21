@@ -1,6 +1,6 @@
 # Vespra
 
-Vespra is a Discord AI companion with persistent memory and a web management UI, written in Go. `README.md` describes the packages, configuration, memory and tools; `GO_CODE_STYLE.md` has the code conventions. This file has the commands and the behavior you would not guess from the code. `CLAUDE.md` only imports it.
+Vespra is a Discord AI companion with persistent memory and a web management UI, written in Go. `README.md` describes the main packages, configuration, memory and tools (`schedule/`, `logstore/` and the full tool list are only in the code); `GO_CODE_STYLE.md` has the code conventions. This file has the commands and the behavior you would not guess from the code. `CLAUDE.md` only imports it.
 
 ## Build and run
 
@@ -9,7 +9,7 @@ go build -tags sqlite_fts5 -o vespra .
 ./vespra --config ./config.toml --log-level debug
 ```
 
-Always pass `-tags sqlite_fts5`: without it memory search falls back to `LIKE` and only logs a warning. The build uses CGO (`go-sqlite3`), so it needs a C compiler. The config path comes from `VESPRA_CONFIG`, then `--config`, then `~/.config/vespra/config.toml`.
+Always pass `-tags sqlite_fts5`: without it memory search falls back to `LIKE` and only logs a warning. The build uses CGO (`go-sqlite3`), so it needs a C compiler. The config path is `--config` when given, otherwise `VESPRA_CONFIG`, otherwise `~/.config/vespra/config.toml`.
 
 ## Testing
 
