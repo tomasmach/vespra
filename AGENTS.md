@@ -9,7 +9,7 @@ go build -tags sqlite_fts5 -o vespra .
 ./vespra --config ./config.toml --log-level debug
 ```
 
-Always pass `-tags sqlite_fts5`: without it memory search falls back to `LIKE` and only logs a warning. The build uses CGO (`go-sqlite3`), so it needs a C compiler. The config path is `--config` when given, otherwise `VESPRA_CONFIG`, otherwise `~/.config/vespra/config.toml`.
+Always pass `-tags sqlite_fts5`: without it a new database falls back to `LIKE` search with only a warning, and a database already opened by a build with the tag fails to open (`no such module: fts5`), so the bot does not start. The build uses CGO (`go-sqlite3`), so it needs a C compiler. The config path is `--config` when given, otherwise `VESPRA_CONFIG`, otherwise `~/.config/vespra/config.toml`.
 
 ## Testing
 

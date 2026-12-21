@@ -186,7 +186,7 @@ No automatic deduplication in code. The system prompt instructs the AI to check 
 Hybrid search combining two signals:
 
 1. **Semantic** — cosine similarity between query embedding and stored embeddings
-2. **Keyword** — SQLite `LIKE` match on `content`
+2. **Keyword** — SQLite FTS5 search on `content` (`LIKE` when FTS5 is unavailable)
 
 Results from both sources are merged using **Reciprocal Rank Fusion (RRF)** with `k=60`: each source contributes `1/(60+rank)` per result; scores are summed when a memory appears in both. Results are sorted by fused score descending and top-N returned (default 10). Forgotten memories are excluded from all searches.
 
