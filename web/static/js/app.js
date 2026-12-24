@@ -110,8 +110,8 @@ function setBreadcrumb(parts) {
 }
 
 async function handleView(view, params) {
-  const content = document.getElementById('content');
-  content.innerHTML = '';
+  const page = el('div');
+  document.getElementById('content').replaceChildren(page);
 
   renderSidebar();
 
@@ -129,7 +129,7 @@ async function handleView(view, params) {
   setBreadcrumb(breadcrumb);
 
   const mod = await import(`./views/${file}.js`);
-  await mod.render(content, params);
+  await mod.render(page, params);
 }
 
 function setupMonitor() {
