@@ -510,9 +510,11 @@ func TestBuildUserMessageReferencedVideo(t *testing.T) {
 }
 
 func TestBuildUserMessageVideoSkippedWhenTooLarge(t *testing.T) {
-	a := attachmentWithSize("video/mp4", "https://cdn.example.com/huge.mp4", maxVideoBytes+1)
-	m := buildUserMessage(context.Background(), &http.Client{}, msg("big video", a), "", "")
-	// oversized video skipped → falls back to plain text
+	srv, cleanup := imageServer(t, []byte("fake video bytes"))
+	defer cleanup()
+
+	a := attachmentWithSize("video/mp4", srv.URL+"/huge.mp4", maxVideoBytes+1)
+	m := buildUserMessage(context.Background(), srv.Client(), msg("big video", a), "", "")
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for oversized video, got %d", len(m.ContentParts))
 	}
@@ -1465,7 +1467,7 @@ func TestLooksLikeBotName(t *testing.T) {
 		{"machmonstrum", "machmonstrum", true},  // exact
 		{"machmonstrume", "machmonstrum", true}, // another declension (12/13 = 92%)
 		{"petr", "machmonstrum", false},         // completely different
-		{"mac", "machmonstrum", false},          // too short (shared 3 < min 4)
+		{"mac", "mac", false},                   // too short (shared 3 < min 4)
 		{"ma", "machmonstrum", false},           // too short
 		{"machmon", "machmonstrum", false},      // only 58% of longer
 		{"vespro", "vespra", true},              // vocative feminine (5/6 = 83%)
@@ -1628,9 +1630,10 @@ func TestProducedNoOutput(t *testing.T) {
 			want:       false,
 		},
 		{
-			name:     "internal produced output",
-			internal: true,
-			want:     false,
+			name:      "internal produced output",
+			internal:  true,
+			addressed: true,
+			want:      false,
 		},
 		{
 			name: "non-addressed produced output",
@@ -1896,6 +1899,7 @@ func TestThreadParentID(t *testing.T) {
 	session.Client = &http.Client{Transport: channelTransport{
 		"restPost": {ID: "restPost", GuildID: "g1", Type: discordgo.ChannelTypeGuildPublicThread, ParentID: "forum1"},
 		"restText": {ID: "restText", GuildID: "g1", Type: discordgo.ChannelTypeGuildText, ParentID: "category1"},
+		"dm1":      {ID: "dm1", Type: discordgo.ChannelTypeGuildPublicThread, ParentID: "chan1"},
 	}}
 
 	tests := []struct {

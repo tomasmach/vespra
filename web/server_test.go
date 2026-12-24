@@ -614,9 +614,13 @@ func TestUpdateAgentMode(t *testing.T) {
 	t.Run("mode value is set correctly", func(t *testing.T) {
 		for _, mode := range []string{"smart", "mention", "all", "none"} {
 			mode := mode
+			before := "all"
+			if mode == before {
+				before = "none"
+			}
 			t.Run(mode, func(t *testing.T) {
 				srv := newTestWebServer(t)
-				if err := srv.UpsertAgent(config.AgentConfig{ID: "a", ServerID: "300"}); err != nil {
+				if err := srv.UpsertAgent(config.AgentConfig{ID: "a", ServerID: "300", ResponseMode: before}); err != nil {
 					t.Fatalf("setup: %v", err)
 				}
 				if err := srv.UpdateAgentMode("300", mode); err != nil {
