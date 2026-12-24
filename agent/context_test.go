@@ -20,6 +20,7 @@ import (
 	"github.com/tomasmach/vespra/config"
 	"github.com/tomasmach/vespra/llm"
 	"github.com/tomasmach/vespra/memory"
+	"github.com/tomasmach/vespra/schedule"
 )
 
 // contextTestServer is the gateway and Discord in one. It serves those of
@@ -378,5 +379,113 @@ func TestNextTurnWaitsForDescriptionOfImageItCannotSee(t *testing.T) {
 	want := "jacky32 (<@u2>): @Vespra koukej [image]\n" + mediaDescriptionLabel + "Guláš v menze.]"
 	if len(rec.requests) != 2 || rec.requests[1][0] != want {
 		t.Errorf("model got %q, want the second turn to start with %q", rec.requests, want)
+	}
+}
+
+func addBotMember(t *testing.T, a *ChannelAgent) {
+	t.Helper()
+	member := &discordgo.Member{GuildID: "server", User: a.resources.Session.State.User, Nick: "Strejda Karel", Roles: []string{"r1"}}
+	if err := a.resources.Session.State.GuildAdd(&discordgo.Guild{ID: "server", Members: []*discordgo.Member{member}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSmartModeSkipsMessagesToOthers(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeSmart, `{"data":[]}`,
+		[]string{`{"id":"100","content":"<@u3> jdeš na pivo?","author":{"id":"u1","username":"roytak"},"mentions":[{"id":"u3","username":"mylan"}]}`},
+		`{"role":"assistant","content":"Jo, ptal se roytak."}`)
+	toMylan := func(id string) *discordgo.MessageCreate {
+		m := guildMsg(id, "u1", "roytak", "<@u3> jdeš na pivo?", time.Time{})
+		m.Mentions = []*discordgo.User{{ID: "u3", Username: "mylan"}}
+		return m
+	}
+
+	addBotMember(t, a)
+	a.awaitsAnswer.Store(false)
+	a.handleMessage(context.Background(), toMylan("100"))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{toMylan("100"), toMylan("101")})
+	if len(rec.requests) != 0 || rec.historyRequests != 0 {
+		t.Fatalf("%d chat and %d Discord requests for messages to someone else, want none", len(rec.requests), rec.historyRequests)
+	}
+
+	a.handleMessage(context.Background(), guildMsg("110", "u2", "jacky32", "<@bot> ptal se někdo?", time.Time{}))
+	if len(rec.requests) != 1 || !strings.Contains(strings.Join(rec.requests[0], "\n"), "jdeš na pivo?") {
+		t.Errorf("model got %q, want the skipped message in it", rec.requests)
+	}
+}
+
+func TestSmartModeStillReadsMessagesForTheBot(t *testing.T) {
+	mylan := &discordgo.User{ID: "u3", Username: "mylan"}
+	bot := &discordgo.User{ID: "bot", Username: "Vespra"}
+	toBoth := func(content string, change func(*discordgo.MessageCreate)) *discordgo.MessageCreate {
+		m := guildMsg("100", "u1", "roytak", content, time.Time{})
+		m.Mentions = []*discordgo.User{mylan}
+		if change != nil {
+			change(m)
+		}
+		return m
+	}
+	toMylan := toBoth("<@u3> jdeš na pivo?", nil)
+	for _, tc := range []struct {
+		name string
+		msgs []*discordgo.MessageCreate
+	}{
+		{"mention of the bot", []*discordgo.MessageCreate{toBoth("<@bot> <@u3> kdo má pravdu?", func(m *discordgo.MessageCreate) { m.Mentions = append(m.Mentions, bot) })}},
+		{"reply to the bot", []*discordgo.MessageCreate{toBoth("<@u3> taky", func(m *discordgo.MessageCreate) {
+			m.MessageReference = &discordgo.MessageReference{MessageID: "99"}
+			m.ReferencedMessage = &discordgo.Message{ID: "99", Author: bot, Content: "Kdo jde?"}
+		})}},
+		{"name of the bot", []*discordgo.MessageCreate{toBoth("vespro, jde <@u3>?", nil)}},
+		{"nickname of the bot", []*discordgo.MessageCreate{toBoth("Strejdo Karle, jde <@u3>?", nil)}},
+		{"role of the bot", []*discordgo.MessageCreate{toBoth("<@&r1> jde <@u3>?", func(m *discordgo.MessageCreate) { m.MentionRoles = []string{"r1"} })}},
+		{"batch with a message for everyone", []*discordgo.MessageCreate{toMylan, guildMsg("101", "u1", "roytak", "kdo další?", time.Time{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeSmart, `{"data":[]}`, nil)
+			addBotMember(t, a)
+			a.awaitsAnswer.Store(false)
+			a.handleMessages(context.Background(), tc.msgs)
+			if len(rec.requests) != 1 {
+				t.Errorf("%d chat requests, want 1", len(rec.requests))
+			}
+		})
+	}
+}
+
+func TestSmartModeReadsTheMessageAfterTheBotSpoke(t *testing.T) {
+	toMylan := guildMsg("110", "u1", "roytak", "<@u3>", time.Time{})
+	toMylan.Mentions = []*discordgo.User{{ID: "u3", Username: "mylan"}}
+	later := *toMylan
+	for _, tc := range []struct {
+		name  string
+		speak func(a *ChannelAgent)
+	}{
+		{"new agent", func(*ChannelAgent) {}},
+		{"answer with a reaction to it", func(a *ChannelAgent) {
+			a.handleMessage(context.Background(), guildMsg("100", "u1", "roytak", "<@bot> pozvi někoho", time.Time{}))
+			a.history = recordReaction(a.history, reactionNote{userLabel: "mylan", emoji: "👍", snippet: "Koho?"}, 20)
+		}},
+		{"scheduled task", func(a *ChannelAgent) {
+			a.handleScheduledTask(context.Background(), schedule.Task{UserID: "u1", Prompt: "zeptej se, kdo jde"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeSmart, `{"data":[]}`, nil, `{"role":"assistant","content":"Koho?"}`)
+			addBotMember(t, a)
+			tc.speak(a)
+			before := len(rec.requests)
+
+			a.handleMessage(context.Background(), toMylan)
+			if n := len(rec.requests) - before; n != 1 {
+				t.Errorf("%d chat requests for a possible answer to the bot, want 1", n)
+			}
+			if before == 0 {
+				return
+			}
+			a.handleMessage(context.Background(), &later)
+			if n := len(rec.requests) - before; n != 1 {
+				t.Errorf("%d chat requests after the next message to someone else, want still 1", n)
+			}
+		})
 	}
 }

@@ -224,7 +224,7 @@ token = "..."               # custom bot token (requires restart to apply)
 
 | Mode | Behavior |
 |------|----------|
-| `smart` | AI decides whether the message warrants a response |
+| `smart` | AI decides whether the message warrants a response; messages for another person are skipped |
 | `mention` | Only responds when @mentioned or in a DM |
 | `all` | Responds to every message |
 | `none` | Bot is silent (useful for temporarily disabling) |

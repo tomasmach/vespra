@@ -1045,17 +1045,16 @@ func TestSanitizeHistory(t *testing.T) {
 
 func TestShouldSuppressSmartMode(t *testing.T) {
 	tests := []struct {
-		name            string
-		mode            string
-		hasContent      bool
-		replied         bool
-		reacted         bool
-		addressed       bool
-		internal        bool
-		webSearch       bool
-		imageGen        bool
-		directedAtOther bool
-		want            bool
+		name       string
+		mode       string
+		hasContent bool
+		replied    bool
+		reacted    bool
+		addressed  bool
+		internal   bool
+		webSearch  bool
+		imageGen   bool
+		want       bool
 	}{
 		{
 			name:       "normal suppression: smart, non-addressed, no flags",
@@ -1119,30 +1118,6 @@ func TestShouldSuppressSmartMode(t *testing.T) {
 			mode: "smart",
 			want: false,
 		},
-		{
-			name:            "directed at other suppresses even with web search",
-			mode:            "smart",
-			hasContent:      true,
-			webSearch:       true,
-			directedAtOther: true,
-			want:            true,
-		},
-		{
-			name:            "directed at other suppresses even with image gen",
-			mode:            "smart",
-			hasContent:      true,
-			imageGen:        true,
-			directedAtOther: true,
-			want:            true,
-		},
-		{
-			name:            "directed at other does not override addressed",
-			mode:            "smart",
-			hasContent:      true,
-			addressed:       true,
-			directedAtOther: true,
-			want:            false,
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1151,7 +1126,7 @@ func TestShouldSuppressSmartMode(t *testing.T) {
 			reg.Reacted = tt.reacted
 			reg.WebSearchCalled = tt.webSearch
 			reg.ImageGenCalled = tt.imageGen
-			got := shouldSuppressSmartMode(tt.mode, tt.hasContent, reg, tt.addressed, tt.internal, tt.directedAtOther)
+			got := shouldSuppressSmartMode(tt.mode, tt.hasContent, reg, tt.addressed, tt.internal)
 			if got != tt.want {
 				t.Errorf("shouldSuppressSmartMode() = %v, want %v", got, tt.want)
 			}
@@ -1210,7 +1185,7 @@ func TestSendAllowedWindowExpiry(t *testing.T) {
 func TestBuildSystemPromptSmartAddressed(t *testing.T) {
 	a := &ChannelAgent{soulText: "You are a test bot."}
 	cfg := &config.Config{}
-	got := a.buildSystemPrompt(cfg, "smart", "test-chan", nil, "TestBot", true, false)
+	got := a.buildSystemPrompt(cfg, "smart", "test-chan", nil, "TestBot", true)
 	if !strings.Contains(got, "MUST respond") {
 		t.Errorf("expected smart+addressed prompt to contain 'MUST respond', got:\n%s", got)
 	}
@@ -1219,7 +1194,7 @@ func TestBuildSystemPromptSmartAddressed(t *testing.T) {
 func TestBuildSystemPromptSmartNotAddressed(t *testing.T) {
 	a := &ChannelAgent{soulText: "You are a test bot."}
 	cfg := &config.Config{}
-	got := a.buildSystemPrompt(cfg, "smart", "test-chan", nil, "TestBot", false, false)
+	got := a.buildSystemPrompt(cfg, "smart", "test-chan", nil, "TestBot", false)
 	if !strings.Contains(got, "Decide whether to respond") {
 		t.Errorf("expected smart+not-addressed prompt to contain 'Decide whether to respond', got:\n%s", got)
 	}
@@ -1228,33 +1203,9 @@ func TestBuildSystemPromptSmartNotAddressed(t *testing.T) {
 func TestBuildSystemPromptNonSmart(t *testing.T) {
 	a := &ChannelAgent{soulText: "You are a test bot."}
 	cfg := &config.Config{}
-	got := a.buildSystemPrompt(cfg, "always", "test-chan", nil, "TestBot", false, false)
+	got := a.buildSystemPrompt(cfg, "always", "test-chan", nil, "TestBot", false)
 	if strings.Contains(got, "smart mode") {
 		t.Errorf("non-smart prompt should not contain 'smart mode', got:\n%s", got)
-	}
-}
-
-func TestBuildSystemPromptSmartDirectedAtOther(t *testing.T) {
-	a := &ChannelAgent{soulText: "You are a test bot."}
-	cfg := &config.Config{}
-	got := a.buildSystemPrompt(cfg, "smart", "test-chan", nil, "TestBot", false, true)
-	if !strings.Contains(got, "MUST stay silent") {
-		t.Errorf("expected directed-at-other prompt to contain 'MUST stay silent', got:\n%s", got)
-	}
-	if !strings.Contains(got, "directed at another") {
-		t.Errorf("expected directed-at-other prompt to contain 'directed at another', got:\n%s", got)
-	}
-}
-
-func TestBuildSystemPromptSmartAddressedOverridesDirectedAtOther(t *testing.T) {
-	a := &ChannelAgent{soulText: "You are a test bot."}
-	cfg := &config.Config{}
-	got := a.buildSystemPrompt(cfg, "smart", "test-chan", nil, "TestBot", true, true)
-	if !strings.Contains(got, "MUST respond") {
-		t.Errorf("addressed should override directedAtOther, expected 'MUST respond', got:\n%s", got)
-	}
-	if strings.Contains(got, "MUST stay silent") {
-		t.Errorf("addressed should override directedAtOther, should not contain 'MUST stay silent', got:\n%s", got)
 	}
 }
 
@@ -1268,7 +1219,7 @@ func TestBuildSystemPromptServerChannelAnswersLatestMessage(t *testing.T) {
 		{"DM:user1", false},
 	} {
 		a := &ChannelAgent{serverID: tc.serverID, soulText: "You are a test bot."}
-		got := a.buildSystemPrompt(&config.Config{}, "mention", "test-chan", nil, "TestBot", true, false)
+		got := a.buildSystemPrompt(&config.Config{}, "mention", "test-chan", nil, "TestBot", true)
 		if strings.Contains(got, rule) != tc.want {
 			t.Errorf("serverID %q: prompt contains %q = %v, want %v", tc.serverID, rule, !tc.want, tc.want)
 		}
@@ -1645,7 +1596,7 @@ func TestProducedNoOutput(t *testing.T) {
 func TestBuildSystemPromptAlwaysIncludesHumanizer(t *testing.T) {
 	a := &ChannelAgent{soulText: "You are a test bot."}
 	for _, mode := range []string{"always", "mention", "smart"} {
-		got := a.buildSystemPrompt(&config.Config{}, mode, "test-chan", nil, "TestBot", false, false)
+		got := a.buildSystemPrompt(&config.Config{}, mode, "test-chan", nil, "TestBot", false)
 		if !strings.Contains(got, soul.Humanizer) {
 			t.Errorf("mode %q: system prompt is missing the humanizer block", mode)
 		}
@@ -1956,12 +1907,12 @@ func TestBuildSystemPromptListsGuildEmojiFromState(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &ChannelAgent{serverID: "g1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := a.buildSystemPrompt(&config.Config{}, "always", "c1", nil, "Vespra", false, false); !strings.Contains(got, "<:kek:111>") {
+	if got := a.buildSystemPrompt(&config.Config{}, "always", "c1", nil, "Vespra", false); !strings.Contains(got, "<:kek:111>") {
 		t.Errorf("expected guild emoji in system prompt, got:\n%s", got)
 	}
 
 	dm := &ChannelAgent{serverID: "DM:u1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := dm.buildSystemPrompt(&config.Config{}, "always", "c1", nil, "Vespra", false, false); strings.Contains(got, "Server emoji") {
+	if got := dm.buildSystemPrompt(&config.Config{}, "always", "c1", nil, "Vespra", false); strings.Contains(got, "Server emoji") {
 		t.Errorf("DM prompt should not list server emoji, got:\n%s", got)
 	}
 }
