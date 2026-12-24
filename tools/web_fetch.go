@@ -132,7 +132,7 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Sprintf("Error: HTTP %d %s", resp.StatusCode, resp.Status), nil
+		return fmt.Sprintf("Error: HTTP %s", resp.Status), nil
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
