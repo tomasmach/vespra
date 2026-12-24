@@ -1970,10 +1970,9 @@ func (a *ChannelAgent) webSearchDeps() *tools.WebSearchDeps {
 		return nil
 	}
 
-	// Resolve the model: use the agent's configured model when available.
-	model := cfg.LLM.Model
-	if agentCfg := a.currentAgentConfig(); agentCfg != nil && agentCfg.Model != "" {
-		model = agentCfg.Model
+	var glmModel string // "" lets the LLM client pick one the GLM API knows
+	if agentCfg := a.currentAgentConfig(); agentCfg != nil && strings.HasPrefix(agentCfg.Model, "glm-") {
+		glmModel = agentCfg.Model
 	}
 
 	// Use Brave timeout if configured, otherwise use web timeout
@@ -1991,7 +1990,7 @@ func (a *ChannelAgent) webSearchDeps() *tools.WebSearchDeps {
 			}
 		},
 		LLM:            a.llm,
-		Model:          model,
+		Model:          glmModel,
 		Ctx:            a.ctx,
 		SearchWg:       &a.searchWg,
 		SearchRunning:  &a.searchRunning,
