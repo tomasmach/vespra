@@ -448,6 +448,15 @@ func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, que
 	return &llm.Message{Role: "user", Content: earlierMediaDescribedHeader + "\n" + desc}
 }
 
+// startEarlierMedia runs earlierMedia in the background, so a text-only main
+// model does not wait for two vision model calls in a row. The caller must
+// receive the result before the turn ends.
+func (a *ChannelAgent) startEarlierMedia(ctx context.Context, cfg *config.Config, question string, recent []*discordgo.Message, botID, botName string, attached ...*discordgo.Message) <-chan *llm.Message {
+	media := make(chan *llm.Message, 1)
+	go func() { media <- a.earlierMedia(ctx, cfg, question, recent, botID, botName, attached...) }()
+	return media
+}
+
 // describesMedia reports whether the vision model describes media in text.
 func describesMedia(cfg *config.Config) bool {
 	return cfg.LLM.VisionModel != "" && (cfg.LLM.MediaDescriptions == nil || *cfg.LLM.MediaDescriptions)
@@ -1133,7 +1142,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 		tools.RegisterPoll(reg, a.resources.Session, msg.ChannelID)
 	}
 
-	earlierMedia := a.earlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), recent, botID, botName, msg.ReferencedMessage)
+	earlierMedia := a.startEarlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), recent, botID, botName, msg.ReferencedMessage)
 	mediaDescription := a.prepareMedia(ctx, cfg, &userMsg)
 	systemPrompt := a.buildSystemPrompt(cfg, mode, msg.ChannelID, <-memories, botName, addressed, directedAtOther)
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
@@ -1146,7 +1155,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 		sendFn:           sendFn,
 		reg:              reg,
 		llmMsgs:          llmMsgs,
-		earlierMedia:     earlierMedia,
+		earlierMedia:     <-earlierMedia,
 		lastMessageID:    msg.ID,
 		userMsgText:      messageLine(msg.Message, botID, botName),
 		addressed:        addressed,
@@ -1406,7 +1415,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	for _, m := range msgs {
 		attached = append(attached, m.Message, m.ReferencedMessage)
 	}
-	earlierMedia := a.earlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
+	earlierMedia := a.startEarlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
 	mediaDescription := a.prepareMedia(ctx, cfg, &combinedUserMsg)
 	systemPrompt := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed, allDirectedAtOther)
 
@@ -1425,7 +1434,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		sendFn:           sendFn,
 		reg:              reg,
 		llmMsgs:          llmMsgs,
-		earlierMedia:     earlierMedia,
+		earlierMedia:     <-earlierMedia,
 		lastMessageID:    lastMsg.ID,
 		userMsgText:      strings.Join(userLogLines, "\n"),
 		addressed:        anyAddressed,
