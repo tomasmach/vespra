@@ -1694,16 +1694,31 @@ func mergeMemories(userMems, contentMems []memory.MemoryRow, limit int) []memory
 }
 
 // buildSystemPrompt assembles the system prompt from the soul text, memories,
-// language override, and response mode.
+// language override, and response mode. What changes between turns (the time,
+// memories and response mode) comes last, because providers cache a prompt only
+// up to the first difference.
 func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID string, memories []memory.MemoryRow, botName string, addressed bool) string {
 	var sb strings.Builder
 	if botName != "" {
 		fmt.Fprintf(&sb, "Your Discord username is %s.\n\n", botName)
 	}
-	now := time.Now()
-	fmt.Fprintf(&sb, "Current date and time: %s.\n\n", now.Format("Monday, January 2, 2006 15:04 MST (UTC-07:00)"))
 	sb.WriteString(a.soulText)
 	sb.WriteString("\n\nMessages name each person with their mention tag, like `Name (<@123>)`. Write a tag like `<@123>` only when you want to notify that person; otherwise use their name. A plain @Name notifies nobody.")
+	sb.WriteString("\n\n")
+	sb.WriteString(soul.Humanizer)
+	sb.WriteString("\n")
+	sb.WriteString(soul.DiscordFormatting)
+	if lang := cfg.ResolveLanguage(a.serverID, channelID); lang != "" {
+		fmt.Fprintf(&sb, "\n\nAlways respond in %s.", lang)
+	}
+	if a.serverID != "" && !strings.HasPrefix(a.serverID, "DM:") && a.resources != nil {
+		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID)))
+	}
+	if !strings.HasPrefix(a.serverID, "DM:") {
+		sb.WriteString(channelContextPrompt)
+	}
+	now := time.Now()
+	fmt.Fprintf(&sb, "\n\nCurrent date and time: %s.", now.Format("Monday, January 2, 2006 15:04 MST (UTC-07:00)"))
 	if len(memories) > 0 {
 		sb.WriteString("\n\n## Relevant Memories\n")
 		for _, m := range memories {
@@ -1733,19 +1748,6 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 			}
 			fmt.Fprintf(&sb, "- [%s] (importance: %.1f, %s) %s\n", m.ID, m.Importance, ageStr, m.Content)
 		}
-	}
-	sb.WriteString("\n\n")
-	sb.WriteString(soul.Humanizer)
-	sb.WriteString("\n")
-	sb.WriteString(soul.DiscordFormatting)
-	if lang := cfg.ResolveLanguage(a.serverID, channelID); lang != "" {
-		fmt.Fprintf(&sb, "\n\nAlways respond in %s.", lang)
-	}
-	if a.serverID != "" && !strings.HasPrefix(a.serverID, "DM:") && a.resources != nil {
-		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID)))
-	}
-	if !strings.HasPrefix(a.serverID, "DM:") {
-		sb.WriteString(channelContextPrompt)
 	}
 	if mode == config.ModeSmart {
 		if addressed {
