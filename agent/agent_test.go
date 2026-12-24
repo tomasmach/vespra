@@ -1715,7 +1715,13 @@ func partSummaries(t *testing.T, parts []llm.ContentPart) []string {
 }
 
 func TestEarlierMediaPartsIncludesAllRecentMedia(t *testing.T) {
-	srv := pathEchoServer(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/other-bot.png" {
+			time.Sleep(50 * time.Millisecond) // the oldest image arrives last and must still come first
+		}
+		fmt.Fprint(w, r.URL.Path)
+	}))
+	defer srv.Close()
 	img := func(name string) *discordgo.MessageAttachment { return attachment("image/png", srv.URL+"/"+name) }
 	bot := &discordgo.User{ID: "bot", Username: "Machmonstrum", Bot: true}
 	otherBot := &discordgo.User{ID: "b2", Username: "imagebot", Bot: true}
@@ -1733,7 +1739,7 @@ func TestEarlierMediaPartsIncludesAllRecentMedia(t *testing.T) {
 		replied,
 	}
 
-	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), msgs, []*discordgo.Message{nil, replied}, "bot", "Machmonstrum"))
+	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), messagesWithEarlierMedia(msgs, []*discordgo.Message{nil, replied}), "bot", "Machmonstrum"))
 
 	want := []string{
 		"text:imagebot (<@b2>): [image]", "image:/other-bot.png", "image:/other-bot-2.png",
@@ -1762,7 +1768,7 @@ func TestEarlierMediaPartsSkipsVideos(t *testing.T) {
 		channelMsg("1", roytak, "photo and clip", attachment("image/png", srv.URL+"/photo.png"), attachment("video/mp4", srv.URL+"/clip2.mp4")),
 	}
 
-	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), msgs, nil, "bot", "Machmonstrum"))
+	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), messagesWithEarlierMedia(msgs, nil), "bot", "Machmonstrum"))
 
 	want := []string{"text:roytak (<@u1>): photo and clip [image], [video]", "image:/photo.png"}
 	if !slices.Equal(got, want) {
