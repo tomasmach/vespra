@@ -175,11 +175,12 @@ export async function render(container, params) {
       if (searchQuery) params.q = searchQuery;
       if (searchUserId) params.user_id = searchUserId;
 
-      const data = await API.listMemories(params);
+      const [data, visualData] = await Promise.all([
+        API.listMemories(params),
+        API.listVisualMemories(params),
+      ]);
       memories = data.memories || [];
       total = data.total || 0;
-
-      const visualData = await API.listVisualMemories(params);
       visualMemories = visualData.visual_memories || [];
     } catch (err) {
       toast('Failed to load memories: ' + err.message, 'error');

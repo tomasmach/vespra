@@ -157,8 +157,8 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-async function init() {
-  await loadAgents();
+function init() {
+  loadAgents();
   connectSSE();
   window.addEventListener('pageshow', (e) => { if (e.persisted) connectSSE(); });
   setupMonitor();
