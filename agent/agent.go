@@ -137,10 +137,20 @@ func authorLabel(m *discordgo.Message) string {
 	return name + " (<@" + m.Author.ID + ">)"
 }
 
-// hasImageAttachments reports whether the message has at least one image attachment.
+// isModelImage reports whether models take images of contentType. One image of
+// another type makes the provider refuse the whole request.
+func isModelImage(contentType string) bool {
+	switch contentType {
+	case "image/png", "image/apng", "image/jpeg", "image/jpg", "image/gif", "image/webp":
+		return true
+	}
+	return false
+}
+
+// hasImageAttachments reports whether the message has at least one image attachment that models take.
 func hasImageAttachments(m *discordgo.Message) bool {
 	for _, a := range m.Attachments {
-		if strings.HasPrefix(a.ContentType, "image/") {
+		if isModelImage(a.ContentType) {
 			return true
 		}
 	}
@@ -203,7 +213,7 @@ func messageNotes(m *discordgo.Message) []string {
 		notes = append(notes, "[gif]")
 	}
 	for _, a := range m.Attachments {
-		if !strings.HasPrefix(a.ContentType, "image/") && !strings.HasPrefix(a.ContentType, "video/") {
+		if !isModelImage(a.ContentType) && !strings.HasPrefix(a.ContentType, "video/") {
 			notes = append(notes, "[file: "+a.Filename+"]")
 		}
 	}
@@ -280,11 +290,11 @@ const scheduledTaskMinIter = 4
 
 const toolLimitNote = "[SYSTEM:tool_limit] You have used every tool round of this turn. Answer now with the reply tool from what you already found; no other tool is available. If you could not find everything, say what you found and what is missing."
 
-// classifyAttachments partitions attachments into images and videos,
-// skipping videos that exceed maxVideoBytes.
+// classifyAttachments partitions attachments into images that models take and
+// videos, skipping videos that exceed maxVideoBytes.
 func classifyAttachments(attachments []*discordgo.MessageAttachment) (images, videos []*discordgo.MessageAttachment) {
 	for _, a := range attachments {
-		if strings.HasPrefix(a.ContentType, "image/") {
+		if isModelImage(a.ContentType) {
 			images = append(images, a)
 		} else if strings.HasPrefix(a.ContentType, "video/") {
 			if a.Size > maxVideoBytes {
@@ -333,6 +343,10 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, cache *ima
 			dataURL, err = downloadURLAsDataURL(ctx, httpClient, url, contentType)
 			if err != nil {
 				slog.Warn("failed to download media, skipping", "error", err, "url", url)
+				return
+			}
+			if detected := dataURLType(dataURL); partType == "image_url" && !isModelImage(detected) {
+				slog.Warn("image format not supported by models, skipping", "content_type", detected, "url", url)
 				return
 			}
 			if holdsImage(dataURL) {
@@ -509,6 +523,13 @@ func downloadURLAsDataURL(ctx context.Context, client *http.Client, url, content
 		}
 	}
 	return fmt.Sprintf("data:%s;base64,%s", contentType, base64.StdEncoding.EncodeToString(data)), nil
+}
+
+// dataURLType returns the content type that the bytes of a base64 data URL show.
+func dataURLType(dataURL string) string {
+	_, encoded, _ := strings.Cut(dataURL, ";base64,")
+	head, _ := io.ReadAll(io.LimitReader(base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)), 512))
+	return http.DetectContentType(head)
 }
 
 // downloadImageAsDataURL fetches an image attachment and returns it encoded as a base64 data URL.
