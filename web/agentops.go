@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/tomasmach/vespra/config"
 )
@@ -60,7 +61,12 @@ func (s *Server) updateServerAgent(serverID string, create bool, mutate func(*co
 			return fmt.Errorf("no agent configured for this server")
 		}
 		idx = len(agents)
-		agents = append(agents, config.AgentConfig{ID: serverID, ServerID: serverID, ResponseMode: config.ModeNone})
+		agents = append(agents, config.AgentConfig{
+			ID:           serverID,
+			ServerID:     serverID,
+			ResponseMode: config.ModeNone,
+			Provider:     defaultProvider(cfg.LLM),
+		})
 	}
 	mutate(&agents[idx])
 	if err := s.writeAgents(agents); err != nil {
@@ -70,6 +76,19 @@ func (s *Server) updateServerAgent(serverID string, create bool, mutate func(*co
 		s.router.UnloadAgent(serverID)
 	}
 	return nil
+}
+
+// defaultProvider returns the provider a new agent needs when no gateway is
+// configured, or "" to use the gateway.
+func defaultProvider(llm config.LLMConfig) string {
+	switch {
+	case llm.ExplabsKey != "" || llm.BaseURL != "":
+		return ""
+	case llm.FireworksKey != "" && (llm.GLMKey == "" || strings.Contains(llm.Model, "fireworks")):
+		return "fireworks"
+	default:
+		return "glm"
+	}
 }
 
 // UpdateAgentMode updates the response_mode for the agent matching serverID.
