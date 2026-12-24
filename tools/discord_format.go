@@ -43,18 +43,24 @@ func openBlock(s string, end int, block string) (string, int) {
 func ConvertTables(s string) string {
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
-	inCode := false
+	block := ""
 	for i := 0; i < len(lines); i++ {
-		if strings.HasPrefix(strings.TrimSpace(lines[i]), "```") {
-			inCode = !inCode
-		}
-		if inCode || !isTableStart(lines, i) {
+		blockBefore := block
+		block, _ = openBlock(lines[i], len(lines[i]), block)
+		if blockBefore != "" || block != "" || !isTableStart(lines, i) {
 			out = append(out, lines[i])
 			continue
 		}
 		header := tableCells(lines[i])
 		i += 2
-		for row := 0; i < len(lines) && strings.Contains(lines[i], "|"); i, row = i+1, row+1 {
+		if i >= len(lines) || !isTableRow(lines[i]) {
+			for _, c := range header {
+				if c != "" {
+					out = append(out, "- "+c)
+				}
+			}
+		}
+		for row := 0; i < len(lines) && isTableRow(lines[i]); i, row = i+1, row+1 {
 			if row > 0 && len(header) > 2 {
 				out = append(out, "")
 			}
@@ -72,13 +78,19 @@ func isTableStart(lines []string, i int) bool {
 		tableDelimiterRe.MatchString(lines[i+1])
 }
 
+func isTableRow(line string) bool {
+	block, _ := openBlock(line, len(line), "")
+	return block == "" && strings.Contains(line, "|")
+}
+
 func tableCells(line string) []string {
-	line = strings.TrimSpace(line)
+	const escapedPipe = "\x00"
+	line = strings.ReplaceAll(strings.TrimSpace(line), `\|`, escapedPipe)
 	line = strings.TrimPrefix(line, "|")
 	line = strings.TrimSuffix(line, "|")
 	cells := strings.Split(line, "|")
 	for i, c := range cells {
-		cells[i] = strings.TrimSpace(c)
+		cells[i] = strings.TrimSpace(strings.ReplaceAll(c, escapedPipe, "|"))
 	}
 	return cells
 }

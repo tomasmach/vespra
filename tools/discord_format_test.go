@@ -81,6 +81,31 @@ func TestConvertTables(t *testing.T) {
 			want: "```\n| a | b |\n|---|---|\n| 1 | 2 |\n```",
 		},
 		{
+			name: "table after a one-line code block",
+			in:   "```echo hi```\n| a | b |\n|---|---|\n| 1 | 2 |",
+			want: "```echo hi```\n- **1**: 2",
+		},
+		{
+			name: "table in a code block opened mid-line stays",
+			in:   "Takhle: ```\n| a | b |\n|---|---|\n| 1 | 2 |\n```\n| a | b |\n|---|---|\n| 3 | 4 |",
+			want: "Takhle: ```\n| a | b |\n|---|---|\n| 1 | 2 |\n```\n- **3**: 4",
+		},
+		{
+			name: "code block right after a table stays",
+			in:   "| a | b |\n|---|---|\n| 1 | 2 |\n```ls | wc\n```",
+			want: "- **1**: 2\n```ls | wc\n```",
+		},
+		{
+			name: "escaped pipe belongs to the cell",
+			in:   "| Zápis | Význam |\n|---|---|\n| `a \\| b` | nebo |",
+			want: "- **`a | b`**: nebo",
+		},
+		{
+			name: "table with only a header keeps its text",
+			in:   "| Model | Cena | |\n|---|---|---|\n\nZatím prázdná.",
+			want: "- Model\n- Cena\n\nZatím prázdná.",
+		},
+		{
 			name: "pipe in text without delimiter row stays",
 			in:   "ano | ne\n---\ndalší",
 			want: "ano | ne\n---\ndalší",
