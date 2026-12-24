@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/tomasmach/vespra/tools"
 )
@@ -36,93 +37,33 @@ func TestDefinitionsKeepOneOrder(t *testing.T) {
 	}
 }
 
-func TestSplitMessageRespects2000CharLimit(t *testing.T) {
-	long := strings.Repeat("a", 4500)
-	parts := tools.SplitMessage(long, 2000)
-	for i, p := range parts {
-		if len([]rune(p)) > 2000 {
-			t.Errorf("part %d has %d runes, exceeds 2000", i, len([]rune(p)))
-		}
-	}
-	// Reassembled content should equal original
-	got := strings.Join(parts, "")
-	if got != long {
-		t.Error("SplitMessage() lost content")
-	}
-}
-
-func TestSplitMessageShortString(t *testing.T) {
-	msg := "hello world"
-	parts := tools.SplitMessage(msg, 2000)
-	if len(parts) != 1 {
-		t.Errorf("expected 1 part for short string, got %d", len(parts))
-	}
-	if parts[0] != msg {
-		t.Errorf("expected %q, got %q", msg, parts[0])
-	}
-}
-
-func utf16Len(r rune) int {
-	if r >= 0x10000 {
-		return 2
-	}
-	return 1
-}
-
 func utf16Units(s string) int {
-	n := 0
-	for _, r := range s {
-		n += utf16Len(r)
-	}
-	return n
+	return len(utf16.Encode([]rune(s)))
 }
 
-func TestSplitMessageUnicode(t *testing.T) {
-	// Each emoji (U+1F600) is 1 rune but 2 UTF-16 code units.
-	// 2500 emoji = 5000 UTF-16 units, so limit of 2000 must split on UTF-16 boundaries.
-	emoji := "😀"
-	long := strings.Repeat(emoji, 2500)
-	parts := tools.SplitMessage(long, 2000)
-	for i, p := range parts {
-		units := utf16Units(p)
-		if units > 2000 {
-			t.Errorf("part %d has %d UTF-16 units, exceeds limit of 2000", i, units)
+func TestSplitMessageCountsUTF16Units(t *testing.T) {
+	for name, tt := range map[string]struct {
+		msg       string
+		wantParts int
+	}{
+		"short":           {"hello world", 1},
+		"exactly 2000":    {strings.Repeat("x", 2000), 1},
+		"ASCII":           {strings.Repeat("a", 4500), 3},
+		"emoji":           {strings.Repeat("😀", 2500), 3},
+		"ASCII and emoji": {strings.Repeat("a", 1500) + strings.Repeat("😀", 500), 2},
+	} {
+		parts := tools.SplitMessage(tt.msg, 2000)
+		if len(parts) != tt.wantParts {
+			t.Errorf("%s: got %d parts, want %d", name, len(parts), tt.wantParts)
 		}
-	}
-	got := strings.Join(parts, "")
-	if got != long {
-		t.Error("SplitMessage() lost content with unicode input")
-	}
-}
-
-func TestSplitMessageMixedASCIIAndEmoji(t *testing.T) {
-	// 1500 ASCII chars (1 UTF-16 unit each) + 500 emoji (2 UTF-16 units each)
-	// = 1500 + 1000 = 2500 UTF-16 units total, which exceeds the 2000 limit.
-	// The old rune-based code would wrongly count this as 2000 runes and not split.
-	ascii := strings.Repeat("a", 1500)
-	emoji := strings.Repeat("😀", 500)
-	combined := ascii + emoji
-	parts := tools.SplitMessage(combined, 2000)
-	if len(parts) < 2 {
-		t.Errorf("expected message to be split into at least 2 parts, got %d", len(parts))
-	}
-	for i, p := range parts {
-		units := utf16Units(p)
-		if units > 2000 {
-			t.Errorf("part %d has %d UTF-16 units, exceeds limit of 2000", i, units)
+		for i, p := range parts {
+			if utf16Units(p) > 2000 {
+				t.Errorf("%s: part %d has %d UTF-16 units, exceeds limit of 2000", name, i, utf16Units(p))
+			}
 		}
-	}
-	got := strings.Join(parts, "")
-	if got != combined {
-		t.Error("SplitMessage() lost content with mixed ASCII and emoji input")
-	}
-}
-
-func TestSplitMessageExactLimit(t *testing.T) {
-	msg := strings.Repeat("x", 2000)
-	parts := tools.SplitMessage(msg, 2000)
-	if len(parts) != 1 {
-		t.Errorf("string exactly at limit should be 1 part, got %d", len(parts))
+		if strings.Join(parts, "") != tt.msg {
+			t.Errorf("%s: SplitMessage() lost content", name)
+		}
 	}
 }
 
@@ -148,55 +89,58 @@ func TestReplyToolSplitMessageCap(t *testing.T) {
 	}
 }
 
-func TestReplyToolRateLimit(t *testing.T) {
-	sendCount := 0
-	send := func(content string) error {
-		sendCount++
-		return nil
+func TestReplyToolLimitsRepliesPerTurn(t *testing.T) {
+	type call struct {
+		fetchedBefore bool
+		content       string
+		wantResult    string
+		wantSent      int // messages sent so far in the turn
 	}
-	react := func(emoji string) error { return nil }
-
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, nil, 2)
-	ctx := context.Background()
-
-	// First call: should send.
-	result, err := r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"hello"}`))
-	if err != nil {
-		t.Fatalf("first Dispatch() returned unexpected error: %v", err)
-	}
-	if !r.Replied {
-		t.Error("Replied should be true after a reply")
-	}
-	if result != "Replied." {
-		t.Errorf("first call: expected %q, got %q", "Replied.", result)
-	}
-	if sendCount != 1 {
-		t.Errorf("first call: expected send count 1, got %d", sendCount)
-	}
-
-	// Second call after web_fetch: should also send (limit is 2).
-	r.WebFetchCalled = true
-	result, err = r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"the real answer"}`))
-	if err != nil {
-		t.Fatalf("second Dispatch() returned unexpected error: %v", err)
-	}
-	if result != "Replied." {
-		t.Errorf("second call: expected %q, got %q", "Replied.", result)
-	}
-	if sendCount != 2 {
-		t.Errorf("second call: expected send count 2, got %d", sendCount)
-	}
-
-	// Third call: should be blocked.
-	result, err = r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"too many"}`))
-	if err != nil {
-		t.Fatalf("third Dispatch() returned unexpected error: %v", err)
-	}
-	if result != "Reply limit reached for this turn." {
-		t.Errorf("third call: expected %q, got %q", "Reply limit reached for this turn.", result)
-	}
-	if sendCount != 2 {
-		t.Errorf("third call: expected send count still 2, got %d", sendCount)
+	const (
+		replied     = "Replied."
+		alreadySent = "Reply already sent in this turn. Do not send another reply."
+	)
+	for name, calls := range map[string][]call{
+		"third reply is over the limit": {
+			{false, "hello", replied, 1},
+			{true, "the real answer", replied, 2},
+			{false, "too many", "Reply limit reached for this turn.", 2},
+		},
+		"exact duplicate is not sent": {
+			{false, "weather is nice", replied, 1},
+			{false, "weather is nice", replied, 1},
+			{true, "something else", replied, 2},
+		},
+		"reworded second reply is blocked": {
+			{false, "The meniscus was treated in the same operation.", replied, 1},
+			{false, "They treated the meniscus in the same operation.", alreadySent, 1},
+		},
+		"web_fetch before the first reply does not unlock a second": {
+			{true, "The page says the shop opens at 9.", replied, 1},
+			{false, "According to the page, the shop opens at 9.", alreadySent, 1},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent := 0
+			send := func(string) error { sent++; return nil }
+			r := tools.NewDefaultRegistry(nil, "", 0, 0, send, func(string) error { return nil }, nil, nil, 2)
+			for _, c := range calls {
+				if c.fetchedBefore {
+					r.WebFetchCalled = true
+				}
+				args, _ := json.Marshal(map[string]string{"content": c.content})
+				result, err := r.Dispatch(context.Background(), "reply", args)
+				if err != nil {
+					t.Fatalf("reply %q: %v", c.content, err)
+				}
+				if result != c.wantResult || sent != c.wantSent {
+					t.Errorf("reply %q = %q with %d sent, want %q with %d sent", c.content, result, sent, c.wantResult, c.wantSent)
+				}
+			}
+			if !r.Replied {
+				t.Error("Replied should be true after a sent reply")
+			}
+		})
 	}
 }
 
@@ -222,155 +166,27 @@ func TestReplyToolSendsMentionOnlyRepliesButDropsStageDirections(t *testing.T) {
 	}
 }
 
-func TestReplyToolDuplicateSuppression(t *testing.T) {
-	sendCount := 0
-	send := func(content string) error {
-		sendCount++
-		return nil
-	}
-	react := func(emoji string) error { return nil }
-
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, nil, 2)
-	ctx := context.Background()
-
-	// First reply: should send.
-	result, err := r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"weather is nice"}`))
-	if err != nil {
-		t.Fatalf("first Dispatch() returned unexpected error: %v", err)
-	}
-	if result != "Replied." {
-		t.Errorf("first call: expected %q, got %q", "Replied.", result)
-	}
-	if sendCount != 1 {
-		t.Errorf("first call: expected send count 1, got %d", sendCount)
-	}
-
-	// Exact duplicate: should be suppressed (not sent to Discord).
-	result, err = r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"weather is nice"}`))
-	if err != nil {
-		t.Fatalf("duplicate Dispatch() returned unexpected error: %v", err)
-	}
-	if result != "Replied." {
-		t.Errorf("duplicate call: expected %q, got %q", "Replied.", result)
-	}
-	if sendCount != 1 {
-		t.Errorf("duplicate call: expected send count still 1, got %d", sendCount)
-	}
-
-	// Different content after web_fetch: should send.
-	r.WebFetchCalled = true
-	result, err = r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"something else"}`))
-	if err != nil {
-		t.Fatalf("third Dispatch() returned unexpected error: %v", err)
-	}
-	if result != "Replied." {
-		t.Errorf("third call: expected %q, got %q", "Replied.", result)
-	}
-	if sendCount != 2 {
-		t.Errorf("third call: expected send count 2, got %d", sendCount)
-	}
-}
-
-// TestReplyToolBlocksRewordedSecondReply covers the reported double message:
-// without web_fetch in between, a reworded second reply must not reach Discord.
-func TestReplyToolBlocksRewordedSecondReply(t *testing.T) {
-	var sent []string
-	send := func(content string) error {
-		sent = append(sent, content)
-		return nil
-	}
-	react := func(emoji string) error { return nil }
-
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, nil, 2)
-	ctx := context.Background()
-
-	if _, err := r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"The meniscus was treated in the same operation."}`)); err != nil {
-		t.Fatalf("first Dispatch() returned unexpected error: %v", err)
-	}
-	result, err := r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"They treated the meniscus in the same operation."}`))
-	if err != nil {
-		t.Fatalf("second Dispatch() returned unexpected error: %v", err)
-	}
-	if result != "Reply already sent in this turn. Do not send another reply." {
-		t.Errorf("second call: unexpected result %q", result)
-	}
-	if len(sent) != 1 {
-		t.Errorf("expected 1 message sent, got %d: %q", len(sent), sent)
-	}
-}
-
-// TestReplyToolFetchBeforeFirstReplyDoesNotUnlockSecond covers web_fetch on a
-// user-provided URL before the answer: a reworded copy must still be blocked.
-func TestReplyToolFetchBeforeFirstReplyDoesNotUnlockSecond(t *testing.T) {
-	sendCount := 0
-	send := func(content string) error {
-		sendCount++
-		return nil
-	}
-	react := func(emoji string) error { return nil }
-
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, nil, 2)
-	ctx := context.Background()
-
-	r.WebFetchCalled = true
-	if _, err := r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"The page says the shop opens at 9."}`)); err != nil {
-		t.Fatalf("first Dispatch() returned unexpected error: %v", err)
-	}
-	if _, err := r.Dispatch(ctx, "reply", json.RawMessage(`{"content":"According to the page, the shop opens at 9."}`)); err != nil {
-		t.Fatalf("second Dispatch() returned unexpected error: %v", err)
-	}
-	if sendCount != 1 {
-		t.Errorf("expected 1 message sent, got %d", sendCount)
-	}
-}
-
-// newSearchDeps creates a minimal WebSearchDeps suitable for unit tests.
-// deliverResult is called when the async search goroutine finishes; pass a no-op
-// if the test does not need to observe the delivered result.
-func newSearchDeps(searchRunning *atomic.Bool, wg *sync.WaitGroup, deliver func(string)) *tools.WebSearchDeps {
-	if deliver == nil {
-		deliver = func(string) {}
-	}
+func newSearchDeps(searchRunning *atomic.Bool) *tools.WebSearchDeps {
 	return &tools.WebSearchDeps{
-		DeliverResult:  deliver,
-		LLM:            nil, // not reached in CAS-failure path; tests guard against the goroutine path
-		Model:          "",
+		DeliverResult:  func(string) {},
 		Ctx:            context.Background(),
-		SearchWg:       wg,
+		SearchWg:       &sync.WaitGroup{},
 		SearchRunning:  searchRunning,
 		TimeoutSeconds: 5,
-		// SearchProvider left empty: falls through to the GLM path which we never reach
-		// because we only test the CAS guard and the early-return branch.
 	}
 }
 
-// TestWebSearchCalledFlagSetOnSuccessfulCAS verifies that the Registry.WebSearchCalled
-// field is set to true when web_search executes and the CompareAndSwap succeeds
-// (i.e., no concurrent search is already running).
 func TestWebSearchCalledFlagSetOnSuccessfulCAS(t *testing.T) {
 	var searchRunning atomic.Bool
-	var wg sync.WaitGroup
 
-	// Use a pre-cancelled context so the background goroutine's HTTP/LLM call
-	// fails immediately due to context cancellation rather than panicking on a
-	// nil LLM client. DeliverResult is always called by runSearch before it
-	// returns, so the WaitGroup will still complete.
+	// A cancelled context stops the Brave request before it reaches the network.
 	cancelledCtx, cancel := context.WithCancel(context.Background())
-	cancel() // cancel immediately
+	cancel()
 
-	deps := &tools.WebSearchDeps{
-		DeliverResult:  func(string) {}, // no-op; we only care about the CAS path
-		LLM:            nil,
-		Model:          "",
-		Ctx:            cancelledCtx,
-		SearchWg:       &wg,
-		SearchRunning:  &searchRunning,
-		TimeoutSeconds: 5,
-		SearchProvider: "brave",
-		SearchAPIKey:   "fake-key-to-enter-brave-path",
-		// Brave client will use the cancelled context and fail with a context error
-		// before making any real network call.
-	}
+	deps := newSearchDeps(&searchRunning)
+	deps.Ctx = cancelledCtx
+	deps.SearchProvider = "brave"
+	deps.SearchAPIKey = "test-key"
 
 	send := func(content string) error { return nil }
 	react := func(emoji string) error { return nil }
@@ -388,25 +204,21 @@ func TestWebSearchCalledFlagSetOnSuccessfulCAS(t *testing.T) {
 		t.Errorf("unexpected result from successful web_search: %q", result)
 	}
 
-	// Flag must be set immediately after the successful CAS, before the goroutine finishes.
+	if _, err := r.Dispatch(context.Background(), "reply", json.RawMessage(`{"content":"Searching..."}`)); err != nil {
+		t.Fatalf("reply Dispatch() error: %v", err)
+	}
 	if !r.WebSearchCalled {
-		t.Error("WebSearchCalled should be true after a successful web_search call")
+		t.Error("WebSearchCalled should stay true after a successful web_search call")
 	}
 
-	// Wait for the background goroutine to finish (it will exit quickly due to cancelled ctx).
-	wg.Wait()
+	deps.SearchWg.Wait()
 }
 
-// TestWebSearchCalledFlagNotSetWhenAlreadyRunning verifies that the Registry.WebSearchCalled
-// field remains false when web_search is called while another search is already running
-// (CompareAndSwap fails).
 func TestWebSearchCalledFlagNotSetWhenAlreadyRunning(t *testing.T) {
 	var searchRunning atomic.Bool
-	// Pre-set the flag to simulate a search already in progress.
 	searchRunning.Store(true)
 
-	var wg sync.WaitGroup
-	deps := newSearchDeps(&searchRunning, &wg, nil)
+	deps := newSearchDeps(&searchRunning)
 
 	send := func(content string) error { return nil }
 	react := func(emoji string) error { return nil }
@@ -420,23 +232,18 @@ func TestWebSearchCalledFlagNotSetWhenAlreadyRunning(t *testing.T) {
 		t.Errorf("expected 'already running' message, got %q", result)
 	}
 
-	// The CAS failed, so WebSearchCalled must remain false.
 	if r.WebSearchCalled {
 		t.Error("WebSearchCalled should be false when CAS fails (search already running)")
 	}
 
-	// No goroutine was launched, so SearchRunning should still be true (unchanged).
 	if !searchRunning.Load() {
 		t.Error("SearchRunning should still be true after CAS failure")
 	}
 }
 
-// TestWebSearchCalledFlagEmptyQueryReturnsEarly verifies that an empty query
-// returns an error message without touching the CAS or setting WebSearchCalled.
 func TestWebSearchCalledFlagEmptyQueryReturnsEarly(t *testing.T) {
 	var searchRunning atomic.Bool
-	var wg sync.WaitGroup
-	deps := newSearchDeps(&searchRunning, &wg, nil)
+	deps := newSearchDeps(&searchRunning)
 
 	send := func(content string) error { return nil }
 	react := func(emoji string) error { return nil }
@@ -454,25 +261,6 @@ func TestWebSearchCalledFlagEmptyQueryReturnsEarly(t *testing.T) {
 	}
 	if searchRunning.Load() {
 		t.Error("SearchRunning should not be set when query is empty")
-	}
-}
-
-// TestRegistryWebSearchCalledIsStickyLatch verifies that once set, WebSearchCalled
-// is never reset within a turn by the registry itself, matching the invariant
-// documented in processTurn ("sticky latches that are never reset within a turn").
-func TestRegistryWebSearchCalledIsStickyLatch(t *testing.T) {
-	r := tools.NewRegistry()
-
-	// Set the flag directly (as webSearchTool does after a successful CAS).
-	r.WebSearchCalled = true
-
-	// Nothing in the registry should reset it — a subsequent Dispatch of another tool
-	// must not affect WebSearchCalled.
-	r.Register(&noopTool{})
-	_, _ = r.Dispatch(context.Background(), "noop", json.RawMessage(`{}`))
-
-	if !r.WebSearchCalled {
-		t.Error("WebSearchCalled must remain true (sticky latch) after other tool calls")
 	}
 }
 
@@ -511,57 +299,21 @@ func TestReactToolDoesNotSetReactedOnError(t *testing.T) {
 	}
 }
 
-func TestReactToolSanitizesCustomEmoji(t *testing.T) {
-	var gotEmoji string
-	send := func(content string) error { return nil }
-	react := func(emoji string) error { gotEmoji = emoji; return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, nil, 2)
-
-	_, err := r.Dispatch(context.Background(), "react", json.RawMessage(`{"emoji":"<:fire:971088588706033684>"}`))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if gotEmoji != "fire:971088588706033684" {
-		t.Errorf("expected sanitized emoji %q, got %q", "fire:971088588706033684", gotEmoji)
-	}
-}
-
-func TestReactToolSanitizesAnimatedEmoji(t *testing.T) {
-	var gotEmoji string
-	send := func(content string) error { return nil }
-	react := func(emoji string) error { gotEmoji = emoji; return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, nil, 2)
-
-	_, err := r.Dispatch(context.Background(), "react", json.RawMessage(`{"emoji":"<a:wave:456>"}`))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if gotEmoji != "wave:456" {
-		t.Errorf("expected sanitized emoji %q, got %q", "wave:456", gotEmoji)
+func TestReactToolEmojiFormats(t *testing.T) {
+	for emoji, want := range map[string]string{
+		"<:fire:971088588706033684>": "fire:971088588706033684",
+		"<a:wave:456>":               "wave:456",
+		"👍":                          "👍",
+	} {
+		var got string
+		react := func(emoji string) error { got = emoji; return nil }
+		r := tools.NewDefaultRegistry(nil, "", 0, 0, func(string) error { return nil }, react, nil, nil, 2)
+		args, _ := json.Marshal(map[string]string{"emoji": emoji})
+		if _, err := r.Dispatch(context.Background(), "react", args); err != nil {
+			t.Fatalf("react %q: %v", emoji, err)
+		}
+		if got != want {
+			t.Errorf("react %q sent %q, want %q", emoji, got, want)
+		}
 	}
 }
-
-func TestReactToolPassesUnicodeEmojiThrough(t *testing.T) {
-	var gotEmoji string
-	send := func(content string) error { return nil }
-	react := func(emoji string) error { gotEmoji = emoji; return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, nil, 2)
-
-	_, err := r.Dispatch(context.Background(), "react", json.RawMessage(`{"emoji":"👍"}`))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if gotEmoji != "👍" {
-		t.Errorf("expected emoji %q to pass through unchanged, got %q", "👍", gotEmoji)
-	}
-}
-
-// noopTool is a minimal Tool implementation used in sticky-latch tests.
-type noopTool struct{}
-
-func (n *noopTool) Name() string        { return "noop" }
-func (n *noopTool) Description() string { return "does nothing" }
-func (n *noopTool) Parameters() json.RawMessage {
-	return json.RawMessage(`{"type":"object","properties":{}}`)
-}
-func (n *noopTool) Call(_ context.Context, _ json.RawMessage) (string, error) { return "ok", nil }

@@ -2,6 +2,7 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 
 	"github.com/tomasmach/vespra/llm"
 	"github.com/tomasmach/vespra/memory"
@@ -236,11 +238,8 @@ func (t *memoryForgetTool) Call(ctx context.Context, args json.RawMessage) (stri
 }
 
 type replyTool struct {
+	reg           *Registry
 	send          SendFunc
-	replied       *bool
-	replyText     *string
-	replyCount    *int
-	fetched       *bool
 	maxReplyParts int
 }
 
@@ -270,18 +269,18 @@ func (t *replyTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	}
 	// Guardrail: cap replies per turn to prevent runaway loops while still
 	// allowing a status message followed by the real answer (max 2).
-	if *t.replyCount >= 2 {
+	if t.reg.ReplyCount >= 2 {
 		return "Reply limit reached for this turn.", nil
 	}
 	// Suppress exact duplicate of the previous reply — the LLM sometimes
 	// re-emits the same content in the post-reply iteration.
-	if *t.replyCount > 0 && p.Content == *t.replyText {
+	if t.reg.ReplyCount > 0 && p.Content == t.reg.ReplyText {
 		return "Replied.", nil
 	}
 	// A second reply is only legitimate after web_fetch (status message, then
 	// the answer). Otherwise the model is re-sending a reworded copy of its
 	// first reply, which shows up as a near-duplicate Discord message.
-	if *t.replyCount > 0 && !*t.fetched {
+	if t.reg.ReplyCount > 0 && !t.reg.WebFetchCalled {
 		return "Reply already sent in this turn. Do not send another reply.", nil
 	}
 	parts := FormatForDiscord(p.Content, 2000, t.maxReplyParts)
@@ -290,10 +289,10 @@ func (t *replyTool) Call(ctx context.Context, args json.RawMessage) (string, err
 			return "", err
 		}
 	}
-	*t.replied = true
-	*t.replyCount++
-	*t.replyText = p.Content
-	*t.fetched = false // a further reply needs a new web_fetch
+	t.reg.Replied = true
+	t.reg.ReplyCount++
+	t.reg.ReplyText = p.Content
+	t.reg.WebFetchCalled = false // a further reply needs a new web_fetch
 	return "Replied.", nil
 }
 
@@ -308,14 +307,6 @@ func IsStageDirection(s string) bool {
 	return (strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")")) ||
 		(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) ||
 		(strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">") && !strings.ContainsAny(s, "@#:"))
-}
-
-// utf16Len returns the number of UTF-16 code units for a rune.
-func utf16Len(r rune) int {
-	if r >= 0x10000 {
-		return 2 // surrogate pair
-	}
-	return 1
 }
 
 // SplitMessage splits s into chunks of at most limit UTF-16 code units,
@@ -373,7 +364,7 @@ func hardParts(s string, limit int) int {
 func cutAt(s string, limit int) int {
 	units := 0
 	for i, r := range s {
-		units += utf16Len(r)
+		units += utf16.RuneLen(r)
 		if units > limit && i > 0 {
 			return i
 		}
@@ -390,8 +381,6 @@ func FormatForDiscord(s string, limit int, maxParts int) []string {
 	parts := splitMessage(s, limit, maxParts)
 	if len(parts) > maxParts {
 		parts = SplitMessage(s, limit-1)
-	}
-	if len(parts) > maxParts {
 		slog.Warn("truncated SplitMessage output", "original_parts", len(parts))
 		parts = parts[:maxParts]
 		parts[maxParts-1] = strings.TrimRight(parts[maxParts-1], " \n") + "…"
@@ -502,20 +491,20 @@ func (t *webSearchTool) runSearch(query string) {
 	ctx, cancel := context.WithTimeout(t.deps.Ctx, time.Duration(t.deps.TimeoutSeconds)*time.Second)
 	defer cancel()
 
-	// Use Brave Search if configured
-	if t.deps.SearchProvider == "brave" && t.deps.SearchAPIKey != "" {
-		client := newBraveClient(t.deps.SearchAPIKey)
-		result, err := client.searchToMarkdown(ctx, query, 10)
-		if err != nil {
-			slog.Error("brave search failed", "error", err, "query", query)
-			t.deps.DeliverResult(fmt.Sprintf("[SYSTEM:web_search_results]\nWeb search for %q failed: %s", query, err))
-			return
-		}
-		t.deps.DeliverResult(fmt.Sprintf("[SYSTEM:web_search_results]\nSearch results for %q:\n\n%s", query, result))
+	result, err := t.search(ctx, query)
+	if err != nil {
+		slog.Error("web search failed", "error", err, "query", query)
+		t.deps.DeliverResult(fmt.Sprintf("[SYSTEM:web_search_results]\nWeb search for %q failed: %s", query, err))
 		return
 	}
+	t.deps.DeliverResult(fmt.Sprintf("[SYSTEM:web_search_results]\nSearch results for %q:\n\n%s", query, result))
+}
 
-	// Fall back to GLM built-in web search
+func (t *webSearchTool) search(ctx context.Context, query string) (string, error) {
+	if t.deps.SearchProvider == "brave" && t.deps.SearchAPIKey != "" {
+		return newBraveClient(t.deps.SearchAPIKey).searchToMarkdown(ctx, query, 10)
+	}
+
 	messages := []llm.Message{
 		{Role: "user", Content: fmt.Sprintf("Search the web for: %s\n\nReturn comprehensive results with titles, URLs, and detailed content summaries.", query)},
 	}
@@ -529,16 +518,9 @@ func (t *webSearchTool) runSearch(query string) {
 
 	choice, err := t.deps.LLM.Chat(ctx, messages, nil, opts)
 	if err != nil {
-		slog.Error("web search background call failed", "error", err, "query", query)
-		t.deps.DeliverResult(fmt.Sprintf("[SYSTEM:web_search_results]\nWeb search for %q failed: %s", query, err))
-		return
+		return "", err
 	}
-
-	result := choice.Message.Content
-	if result == "" {
-		result = "No results found."
-	}
-	t.deps.DeliverResult(fmt.Sprintf("[SYSTEM:web_search_results]\nSearch results for %q:\n\n%s", query, result))
+	return cmp.Or(choice.Message.Content, "No results found."), nil
 }
 
 // NewReplyOnlyRegistry creates a minimal registry with only the reply and react tools.
@@ -546,7 +528,7 @@ func (t *webSearchTool) runSearch(query string) {
 // should just summarize and reply without calling memory or search tools.
 func NewReplyOnlyRegistry(send SendFunc, react ReactFunc, maxReplyParts int) *Registry {
 	r := NewRegistry()
-	r.Register(&replyTool{send: send, replied: &r.Replied, replyText: &r.ReplyText, replyCount: &r.ReplyCount, fetched: &r.WebFetchCalled, maxReplyParts: maxReplyParts})
+	r.Register(&replyTool{reg: r, send: send, maxReplyParts: maxReplyParts})
 	r.Register(&reactTool{react: react, reacted: &r.Reacted})
 	return r
 }
@@ -558,7 +540,7 @@ func NewDefaultRegistry(store *memory.Store, serverID string, dedupThreshold flo
 	r.Register(&memorySaveTool{store: store, serverID: serverID, dedupThreshold: dedupThreshold})
 	r.Register(&memoryRecallTool{store: store, serverID: serverID, defaultTopN: defaultRecallLimit})
 	r.Register(&memoryForgetTool{store: store, serverID: serverID})
-	r.Register(&replyTool{send: send, replied: &r.Replied, replyText: &r.ReplyText, replyCount: &r.ReplyCount, fetched: &r.WebFetchCalled, maxReplyParts: maxReplyParts})
+	r.Register(&replyTool{reg: r, send: send, maxReplyParts: maxReplyParts})
 	r.Register(&reactTool{react: react, reacted: &r.Reacted})
 	if searchDeps != nil {
 		r.Register(&webSearchTool{deps: searchDeps, searchCalled: &r.WebSearchCalled})
@@ -578,13 +560,6 @@ func NewDefaultRegistry(store *memory.Store, serverID string, dedupThreshold flo
 		}
 	}
 	return r
-}
-
-// RegisterWebFetch adds web_fetch to the registry without web_search.
-// Used in internal search-result turns where the LLM can follow up on URLs
-// but must not trigger new searches (which would cause infinite loops).
-func (r *Registry) RegisterWebFetch(timeoutSeconds int) {
-	r.Register(&webFetchTool{timeoutSeconds: timeoutSeconds})
 }
 
 // NewMemoryOnlyRegistry creates a registry with only memory_save and memory_recall.
