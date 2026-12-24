@@ -173,6 +173,25 @@ func TestWebFetchToolReadsPageInItsOwnCharset(t *testing.T) {
 	}
 }
 
+func TestWebFetchToolReadsOnlyText(t *testing.T) {
+	for name, file := range map[string]struct{ contentType, body, want string }{
+		"PDF":                       {"application/pdf", "%PDF-1.7\n\x9c\xed\xbd", "Error: the URL is a file without readable text (application/pdf)."},
+		"image":                     {"image/png", "\x89PNG\r\n\x1a\n\x00\x01", "Error: the URL is a file without readable text (image/png)."},
+		"JSON":                      {"application/json", `{"a":1}`, `{"a":1}`},
+		"text sent as octet-stream": {"application/octet-stream", "plain words", "plain words"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", file.contentType)
+				w.Write([]byte(file.body))
+			})
+			if result != file.want {
+				t.Errorf("result = %q, want %q", result, file.want)
+			}
+		})
+	}
+}
+
 func TestWebFetchToolTruncation(t *testing.T) {
 	result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("<html><body><p>" + strings.Repeat("word ", 3000) + "</p></body></html>"))
