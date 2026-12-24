@@ -241,6 +241,8 @@ type replyTool struct {
 	reg           *Registry
 	send          SendFunc
 	maxReplyParts int
+	unsentReply   string   // reply of which Discord accepted only the first parts
+	unsentParts   []string // the parts of unsentReply still to be sent
 }
 
 func (t *replyTool) Name() string { return ToolNameReply }
@@ -283,15 +285,23 @@ func (t *replyTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	if t.reg.ReplyCount > 0 && !t.reg.WebFetchCalled {
 		return "Reply already sent in this turn. Do not send another reply.", nil
 	}
-	parts := FormatForDiscord(p.Content, 2000, t.maxReplyParts)
-	for _, part := range parts {
+	content, parts := t.unsentReply, t.unsentParts
+	if len(parts) == 0 {
+		content, parts = p.Content, FormatForDiscord(p.Content, 2000, t.maxReplyParts)
+	}
+	for i, part := range parts {
 		if err := t.send(part); err != nil {
-			return "", err
+			if i == 0 && len(t.unsentParts) == 0 {
+				return "", err
+			}
+			t.unsentReply, t.unsentParts = content, parts[i:]
+			return "", fmt.Errorf("only the start of the reply was posted, call reply again to post the rest: %w", err)
 		}
 	}
+	t.unsentParts = nil
 	t.reg.Replied = true
 	t.reg.ReplyCount++
-	t.reg.ReplyText = p.Content
+	t.reg.ReplyText = content
 	t.reg.WebFetchCalled = false // a further reply needs a new web_fetch
 	return "Replied.", nil
 }

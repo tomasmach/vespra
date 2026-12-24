@@ -89,6 +89,38 @@ func TestReplyToolSplitMessageCap(t *testing.T) {
 	}
 }
 
+func TestReplyToolRetrySendsOnlyTheMissingParts(t *testing.T) {
+	content := strings.Repeat("a", 2000) + strings.Repeat("b", 2000) + strings.Repeat("c", 100)
+	for name, retry := range map[string]string{"same text": content, "reworded text": "Sorry, once more."} {
+		t.Run(name, func(t *testing.T) {
+			var sent []string
+			attempts := 0
+			send := func(part string) error {
+				attempts++
+				if attempts == 2 || attempts == 3 {
+					return fmt.Errorf("HTTP 500")
+				}
+				sent = append(sent, part)
+				return nil
+			}
+			r := tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, 3)
+			for i, text := range []string{content, retry, retry} {
+				args, _ := json.Marshal(map[string]string{"content": text})
+				_, err := r.Dispatch(context.Background(), "reply", args)
+				if failed := err != nil; failed != (i < 2) {
+					t.Fatalf("call %d: error = %v", i+1, err)
+				}
+			}
+			if len(sent) != 3 || strings.Join(sent, "") != content {
+				t.Errorf("posted %d messages with %d characters, want each of the 3 parts once", len(sent), len(strings.Join(sent, "")))
+			}
+			if r.ReplyText != content || r.ReplyCount != 1 {
+				t.Errorf("recorded reply has %d characters and count %d, want the whole posted reply once", len(r.ReplyText), r.ReplyCount)
+			}
+		})
+	}
+}
+
 func TestReplyToolLimitsRepliesPerTurn(t *testing.T) {
 	type call struct {
 		fetchedBefore bool
