@@ -109,7 +109,6 @@ var commandDefinitions = []*discordgo.ApplicationCommand{
 				Type:        discordgo.ApplicationCommandOptionString,
 				Name:        "language",
 				Description: "Language name or code (leave empty to clear)",
-				Required:    true,
 			},
 		},
 	},
@@ -256,7 +255,10 @@ func (b *Bot) handleChannel(s *discordgo.Session, i *discordgo.InteractionCreate
 }
 
 func (b *Bot) handleLanguage(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	language := i.ApplicationCommandData().Options[0].StringValue()
+	var language string
+	if opts := i.ApplicationCommandData().Options; len(opts) > 0 {
+		language = opts[0].StringValue()
+	}
 	if err := b.ops.UpdateAgentLanguage(i.GuildID, language); err != nil {
 		respondEphemeral(s, i, fmt.Sprintf("Failed to update language: %v", err))
 		return
