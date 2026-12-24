@@ -7,8 +7,11 @@ export async function render(container, params) {
   container.appendChild(loading());
 
   let agent;
+  let defaultMode;
   try {
-    agent = (await API.listAgents()).find(a => a.id === agentId || a.server_id === agentId);
+    const [agents, status] = await Promise.all([API.listAgents(), API.getStatus()]);
+    defaultMode = status.config.Response.DefaultMode;
+    agent = agents.find(a => a.id === agentId || a.server_id === agentId);
     if (!agent) throw new Error('Agent not found');
   } catch (err) {
     container.innerHTML = '';
@@ -21,7 +24,7 @@ export async function render(container, params) {
     container.innerHTML = '';
     const wrap = el('div', { className: 'fade-in' });
 
-    const agentMode = agent.response_mode || 'smart';
+    const agentMode = agent.response_mode || defaultMode;
     const modeInherited = !agent.response_mode ? 'inherited' : 'set';
     const infoCard = el('div', { className: 'card', style: { marginBottom: 'var(--sp-6)' } },
       el('div', { style: { fontSize: 'var(--text-sm)', color: 'var(--cream-muted)', lineHeight: '1.6' } },
