@@ -21,12 +21,17 @@ export async function render(container, params) {
 
   wrap.innerHTML = '';
 
-  let sseBadge;
-  if (sseConnected) {
-    sseBadge = el('span', { className: 'badge badge-success' }, 'connected');
-  } else {
-    sseBadge = el('span', { className: 'badge badge-danger' }, 'disconnected');
+  const sseBadge = el('span');
+  function showConnection() {
+    if (!wrap.isConnected) {
+      document.removeEventListener('vespra:connection', showConnection);
+      return;
+    }
+    sseBadge.className = sseConnected ? 'badge badge-success' : 'badge badge-danger';
+    sseBadge.textContent = sseConnected ? 'connected' : 'disconnected';
   }
+  showConnection();
+  document.addEventListener('vespra:connection', showConnection);
 
   const hero = el('div', { className: 'dashboard-hero' },
     el('h1', {}, 'Vespra'),
