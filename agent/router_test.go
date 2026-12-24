@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -114,6 +115,46 @@ func TestUnloadAgentNonExistent(t *testing.T) {
 	r := newTestRouter(t)
 	// Should not panic when unloading a server that was never loaded
 	r.UnloadAgent("nonexistent-server")
+}
+
+func TestReloadReusesStoreUntilItsFileIsReplaced(t *testing.T) {
+	r := newTestRouter(t)
+	dir := t.TempDir()
+	first, second := filepath.Join(dir, "first.db"), filepath.Join(dir, "second.db")
+	reload := func(path string) *memory.Store {
+		t.Helper()
+		cfg := *r.cfgStore.Get()
+		cfg.Agents = []config.AgentConfig{{ID: "agent1", ServerID: "srv1", DBPath: path}}
+		r.cfgStore = config.NewStoreFromConfig(&cfg)
+		r.UnloadAgent("srv1")
+		mem := r.MemoryForServer("srv1")
+		if mem == nil {
+			t.Fatal("agent has no memory store")
+		}
+		return mem
+	}
+
+	mem := reload(first)
+	if reload(first) != mem {
+		t.Error("reload opened a second store on the same database")
+	}
+	if reload(second) == mem {
+		t.Error("changed db_path kept the old store")
+	}
+	if reload(r.cfgStore.Get().Memory.DBPath) != r.dmMemory {
+		t.Error("agent on the default path does not share the DM store")
+	}
+	for _, name := range []string{first, first + "-wal", first + "-shm"} {
+		if err := os.Remove(name); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	if reload(first) == mem {
+		t.Error("reload kept writing to a deleted database file")
+	}
+	if _, err := os.Stat(first); err != nil {
+		t.Errorf("reload did not create the database again: %v", err)
+	}
 }
 
 func registerFakeAgent(t *testing.T, r *Router, serverID string, ignoreUsers []string) {

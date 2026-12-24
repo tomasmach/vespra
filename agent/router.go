@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -67,37 +68,73 @@ type Router struct {
 	customSessions   []customSession
 	scheduleStore    *schedule.Store
 	dmMemory         *memory.Store
-	images           *imageCache // shared by all channel agents
+	images           *imageCache          // shared by all channel agents
+	stores           map[string]openStore // open memory stores by database path
 	wg               sync.WaitGroup
 	spamMap          map[string]*spamRecord // key: "serverID:userID", protected by mu
+}
+
+type openStore struct {
+	mem  *memory.Store
+	file os.FileInfo
 }
 
 // NewRouter creates a new Router. Returns an error if the DM memory store cannot be opened,
 // since a nil DM store would silently discard all direct messages.
 func NewRouter(ctx context.Context, cfgStore *config.Store, llmClient *llm.Client, defaultSession *discordgo.Session, agentsByServerID map[string]*AgentResources) (*Router, error) {
 	cfg := cfgStore.Get()
-	dmMem, err := memory.New(&config.MemoryConfig{DBPath: config.ExpandPath(cfg.Memory.DBPath)}, llmClient)
-	if err != nil {
-		return nil, fmt.Errorf("open DM memory store: %w", err)
-	}
-	var customSessions []customSession
-	for serverID, res := range agentsByServerID {
-		if res.Config != nil && res.Config.Token != "" && res.Session != nil {
-			customSessions = append(customSessions, customSession{serverID: serverID, token: res.Config.Token, session: res.Session})
-		}
-	}
-	return &Router{
+	r := &Router{
 		agents:           make(map[string]*ChannelAgent),
 		ctx:              ctx,
 		cfgStore:         cfgStore,
 		llm:              llmClient,
 		defaultSession:   defaultSession,
 		agentsByServerID: agentsByServerID,
-		customSessions:   customSessions,
-		dmMemory:         dmMem,
 		images:           &imageCache{},
+		stores:           make(map[string]openStore),
 		spamMap:          make(map[string]*spamRecord),
-	}, nil
+	}
+	for serverID, res := range agentsByServerID {
+		if res.Config != nil && res.Config.Token != "" && res.Session != nil {
+			r.customSessions = append(r.customSessions, customSession{serverID: serverID, token: res.Config.Token, session: res.Session})
+		}
+		if res.Config != nil && res.Memory != nil {
+			r.keepStore(res.Config.ResolveDBPath(cfg.Memory.DBPath), res.Memory)
+		}
+	}
+	dmMem, err := r.memoryStore(config.ExpandPath(cfg.Memory.DBPath))
+	if err != nil {
+		return nil, fmt.Errorf("open DM memory store: %w", err)
+	}
+	r.dmMemory = dmMem
+	return r, nil
+}
+
+// memoryStore returns the store already open for the database at path, or opens
+// one when there is none or the file was deleted or replaced since. The store of
+// a replaced file stays open because running channel agents may still use it.
+// Must be called with r.mu held.
+func (r *Router) memoryStore(path string) (*memory.Store, error) {
+	if open, ok := r.stores[path]; ok {
+		if file, err := os.Stat(path); err == nil && os.SameFile(open.file, file) {
+			return open.mem, nil
+		}
+	}
+	mem, err := memory.New(&config.MemoryConfig{DBPath: path}, r.llm)
+	if err != nil {
+		return nil, err
+	}
+	r.keepStore(path, mem)
+	return mem, nil
+}
+
+func (r *Router) keepStore(path string, mem *memory.Store) {
+	file, err := os.Stat(path)
+	if err != nil {
+		slog.Warn("memory store will not be reused after a reload", "error", err)
+		return
+	}
+	r.stores[path] = openStore{mem: mem, file: file}
 }
 
 // Route delivers a message to the appropriate channel agent, spawning one if needed.
@@ -327,7 +364,7 @@ func (r *Router) tryHotLoad(serverID string) *AgentResources {
 			slog.Warn("agent has custom token and was added after startup; restart required", "agent", a.ID)
 			return nil
 		}
-		mem, err := memory.New(&config.MemoryConfig{DBPath: a.ResolveDBPath(cfg.Memory.DBPath)}, r.llm)
+		mem, err := r.memoryStore(a.ResolveDBPath(cfg.Memory.DBPath))
 		if err != nil {
 			slog.Error("failed to hot-load memory store for agent", "agent", a.ID, "error", err)
 			return nil
