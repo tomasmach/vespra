@@ -66,7 +66,13 @@ func (s *Store) similar(ctx context.Context, serverID string, vec []float32, thr
 	return results, nil
 }
 
+// Recall returns the memories that best match query by meaning or by keyword,
+// at most topN of them. A negative topN, which models send to ask for
+// everything, returns up to 50.
 func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, simThreshold float64) ([]MemoryRow, error) {
+	if topN < 0 {
+		topN = 50
+	}
 	var semanticIDs []string
 
 	vec, err := s.llm.Embed(ctx, query)
