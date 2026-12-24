@@ -39,122 +39,64 @@ func (s *Server) UpsertAgent(input config.AgentConfig) error {
 	return s.writeAgents(newAgents)
 }
 
-// newAutoAgent returns a default AgentConfig for auto-creation when a slash
-// command targets a server with no existing agent entry.
-func newAutoAgent(serverID string) config.AgentConfig {
-	return config.AgentConfig{
-		ID:           serverID,
-		ServerID:     serverID,
-		ResponseMode: config.ModeNone,
+// updateServerAgent applies mutate to the agent matching serverID and saves the config.
+// If the server has no agent, it adds one with response mode "none", or fails when create is false.
+func (s *Server) updateServerAgent(serverID string, create bool, mutate func(*config.AgentConfig)) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	agents := slices.Clone(s.cfgStore.Get().Agents)
+	idx := findAgentByServerID(agents, serverID)
+	isNew := idx == -1
+	if isNew {
+		if !create {
+			return fmt.Errorf("no agent configured for this server")
+		}
+		idx = len(agents)
+		agents = append(agents, config.AgentConfig{ID: serverID, ServerID: serverID, ResponseMode: config.ModeNone})
 	}
+	mutate(&agents[idx])
+	if err := s.writeAgents(agents); err != nil {
+		return err
+	}
+	if !isNew {
+		s.router.UnloadAgent(serverID)
+	}
+	return nil
 }
 
 // UpdateAgentMode updates the response_mode for the agent matching serverID.
 // Creates a new agent entry if none exists for the server (auto-upsert).
 func (s *Server) UpdateAgentMode(serverID, mode string) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	cfg := s.cfgStore.Get()
-	idx := findAgentByServerID(cfg.Agents, serverID)
-	if idx == -1 {
-		input := newAutoAgent(serverID)
-		input.ResponseMode = mode
-		newAgents := append(slices.Clone(cfg.Agents), input)
-		return s.writeAgents(newAgents)
-	}
-
-	newAgents := slices.Clone(cfg.Agents)
-	newAgents[idx].ResponseMode = mode
-	if err := s.writeAgents(newAgents); err != nil {
-		return err
-	}
-	s.router.UnloadAgent(serverID)
-	return nil
+	return s.updateServerAgent(serverID, true, func(a *config.AgentConfig) { a.ResponseMode = mode })
 }
 
 // UpdateAgentChannel adds or removes a per-channel response mode override.
 // If mode is empty, the channel override is removed. Otherwise it is set.
 // Creates a new agent entry if none exists for the server (auto-upsert).
 func (s *Server) UpdateAgentChannel(serverID, channelID, mode string) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	cfg := s.cfgStore.Get()
-	idx := findAgentByServerID(cfg.Agents, serverID)
-	if idx == -1 {
+	sameChannel := func(c config.ChannelConfig) bool { return c.ID == channelID }
+	return s.updateServerAgent(serverID, mode != "", func(a *config.AgentConfig) {
+		a.Channels = slices.Clone(a.Channels)
 		if mode == "" {
-			return fmt.Errorf("no agent configured for this server")
+			a.Channels = slices.DeleteFunc(a.Channels, sameChannel)
+		} else if i := slices.IndexFunc(a.Channels, sameChannel); i != -1 {
+			a.Channels[i].ResponseMode = mode
+		} else {
+			a.Channels = append(a.Channels, config.ChannelConfig{ID: channelID, ResponseMode: mode})
 		}
-		input := newAutoAgent(serverID)
-		input.Channels = []config.ChannelConfig{{ID: channelID, ResponseMode: mode}}
-		newAgents := append(slices.Clone(cfg.Agents), input)
-		return s.writeAgents(newAgents)
-	}
-
-	newAgents := slices.Clone(cfg.Agents)
-	channels := slices.Clone(newAgents[idx].Channels)
-
-	if mode == "" {
-		// Remove the channel override.
-		channels = slices.DeleteFunc(channels, func(c config.ChannelConfig) bool {
-			return c.ID == channelID
-		})
-	} else {
-		// Update or add the channel override.
-		found := false
-		for i, c := range channels {
-			if c.ID == channelID {
-				channels[i].ResponseMode = mode
-				found = true
-				break
-			}
-		}
-		if !found {
-			channels = append(channels, config.ChannelConfig{ID: channelID, ResponseMode: mode})
-		}
-	}
-
-	newAgents[idx].Channels = channels
-	if err := s.writeAgents(newAgents); err != nil {
-		return err
-	}
-	s.router.UnloadAgent(serverID)
-	return nil
+	})
 }
 
 // UpdateAgentLanguage updates the language for the agent matching serverID.
 // Creates a new agent entry if none exists for the server (auto-upsert).
 func (s *Server) UpdateAgentLanguage(serverID, language string) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	cfg := s.cfgStore.Get()
-	idx := findAgentByServerID(cfg.Agents, serverID)
-	if idx == -1 {
-		input := newAutoAgent(serverID)
-		input.Language = language
-		newAgents := append(slices.Clone(cfg.Agents), input)
-		return s.writeAgents(newAgents)
-	}
-
-	newAgents := slices.Clone(cfg.Agents)
-	newAgents[idx].Language = language
-	if err := s.writeAgents(newAgents); err != nil {
-		return err
-	}
-	s.router.UnloadAgent(serverID)
-	return nil
+	return s.updateServerAgent(serverID, true, func(a *config.AgentConfig) { a.Language = language })
 }
 
 // findAgentByServerID returns the index of the agent with the given server_id, or -1 if not found.
 func findAgentByServerID(agents []config.AgentConfig, serverID string) int {
-	for i, a := range agents {
-		if a.ServerID == serverID {
-			return i
-		}
-	}
-	return -1
+	return slices.IndexFunc(agents, func(a config.AgentConfig) bool { return a.ServerID == serverID })
 }
 
 // CfgStore returns the config store (used by bot slash commands for read-only access).

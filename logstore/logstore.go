@@ -110,10 +110,6 @@ func (s *Store) prune(ctx context.Context) {
 // List returns log rows for a server, optionally filtered by minimum level.
 // level may be "debug", "info", "warn", "error", or "" (no filter).
 func (s *Store) List(ctx context.Context, serverID, level string, limit, offset int) ([]LogRow, int, error) {
-	if limit == 0 {
-		limit = 100
-	}
-
 	where := "server_id = ?"
 	args := []any{serverID}
 
@@ -154,52 +150,45 @@ func (s *Store) List(ctx context.Context, serverID, level string, limit, offset 
 }
 
 // Handler is a slog.Handler that tees records to an inner handler and to a Store.
-// Attrs added via WithAttrs are accumulated so that server_id/channel_id are
-// available even when they were attached before the log call.
+// It keeps the server_id and channel_id attached via WithAttrs.
 type Handler struct {
-	inner    slog.Handler
-	store    *Store
-	preAttrs map[string]string // flat attrs accumulated via WithAttrs
+	slog.Handler
+	store     *Store
+	serverID  string
+	channelID string
 }
 
 // NewHandler wraps inner with a tee to store.
 func NewHandler(inner slog.Handler, store *Store) *Handler {
-	return &Handler{inner: inner, store: store, preAttrs: make(map[string]string)}
-}
-
-func (h *Handler) Enabled(ctx context.Context, l slog.Level) bool {
-	return h.inner.Enabled(ctx, l)
+	return &Handler{Handler: inner, store: store}
 }
 
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	child := &Handler{
-		inner:    h.inner.WithAttrs(attrs),
-		store:    h.store,
-		preAttrs: copyMap(h.preAttrs),
-	}
+	child := *h
+	child.Handler = h.Handler.WithAttrs(attrs)
 	for _, a := range attrs {
-		// Use Value.String() for all kinds so non-string values are still captured.
-		child.preAttrs[a.Key] = a.Value.String()
+		switch a.Key {
+		case "server_id":
+			child.serverID = a.Value.String()
+		case "channel_id":
+			child.channelID = a.Value.String()
+		}
 	}
-	return child
+	return &child
 }
 
 func (h *Handler) WithGroup(name string) slog.Handler {
-	return &Handler{
-		inner:    h.inner.WithGroup(name),
-		store:    h.store,
-		preAttrs: copyMap(h.preAttrs),
-	}
+	child := *h
+	child.Handler = h.Handler.WithGroup(name)
+	return &child
 }
 
 func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
-	if err := h.inner.Handle(ctx, r); err != nil {
+	if err := h.Handler.Handle(ctx, r); err != nil {
 		return err
 	}
 
-	serverID := h.preAttrs["server_id"]
-	channelID := h.preAttrs["channel_id"]
-
+	serverID, channelID := h.serverID, h.channelID
 	extra := make(map[string]any)
 	r.Attrs(func(a slog.Attr) bool {
 		switch a.Key {
@@ -232,12 +221,4 @@ func attrValue(v slog.Value) any {
 		}
 	}
 	return v.Any()
-}
-
-func copyMap(m map[string]string) map[string]string {
-	out := make(map[string]string, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
 }
