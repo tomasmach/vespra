@@ -195,21 +195,10 @@ func (s *Store) Finish(ctx context.Context, task Task, now time.Time) error {
 
 // Run fires due tasks until ctx is done. The next run is saved before a task
 // fires, so a failed write delays the task instead of repeating it every second.
-// fire returns false to drop the task.
+// Recurring runs missed before the start are skipped. fire returns false to drop
+// the task.
 func (s *Store) Run(ctx context.Context, fire func(context.Context, Task) bool) {
-	now := time.Now()
-	tasks, err := s.Due(ctx, now)
-	if err != nil {
-		slog.Warn("load overdue scheduled tasks", "error", err)
-		return
-	}
-	for _, task := range tasks {
-		if task.Cron != "" {
-			if err := s.Finish(ctx, task, now); err != nil {
-				slog.Warn("skip overdue recurring task", "error", err, "task_id", task.ID)
-			}
-		}
-	}
+	started := time.Now()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -223,6 +212,10 @@ func (s *Store) Run(ctx context.Context, fire func(context.Context, Task) bool) 
 		for _, task := range tasks {
 			if err := s.Finish(ctx, task, time.Now()); err != nil {
 				slog.Warn("postpone scheduled task until its next run can be saved", "error", err, "task_id", task.ID)
+				continue
+			}
+			missedBeforeStart := !task.NextRun.After(started)
+			if task.Cron != "" && missedBeforeStart {
 				continue
 			}
 			keep := fire(ctx, task)
