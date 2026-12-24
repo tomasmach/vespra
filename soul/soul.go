@@ -34,18 +34,13 @@ Discord renders your messages as markdown but has no tables: a table arrives as 
 // 2. Global soul file (cfg.Bot.SoulFile)
 // 3. Built-in default constant
 func Load(cfg *config.Config, serverID string) string {
-	// 1. Agent-specific soul file
-	for _, a := range cfg.Agents {
-		if a.ServerID == serverID && a.SoulFile != "" {
-			if content := readFile(a.SoulFile); content != "" {
-				return content
-			}
-			slog.Warn("configured soul file not readable, falling back", "path", a.SoulFile, "server_id", serverID)
-			break
+	if a := cfg.AgentByServerID(serverID); a != nil && a.SoulFile != "" {
+		if content := readFile(a.SoulFile); content != "" {
+			return content
 		}
+		slog.Warn("configured soul file not readable, falling back", "path", a.SoulFile, "server_id", serverID)
 	}
 
-	// 2. Global soul file
 	if cfg.Bot.SoulFile != "" {
 		if content := readFile(cfg.Bot.SoulFile); content != "" {
 			return content
@@ -53,7 +48,6 @@ func Load(cfg *config.Config, serverID string) string {
 		slog.Warn("configured global soul file not readable, falling back", "path", cfg.Bot.SoulFile)
 	}
 
-	// 3. Built-in default
 	return defaultSoul
 }
 

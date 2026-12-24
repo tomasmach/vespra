@@ -19,6 +19,7 @@ func TestResolveResponseMode(t *testing.T) {
 					{ID: "chan1", ResponseMode: "none"},
 					{ID: "thread1", ResponseMode: "mention"},
 					{ID: "forum1", ResponseMode: "smart"},
+					{ID: "chan5"},
 				},
 			},
 		},
@@ -33,6 +34,7 @@ func TestResolveResponseMode(t *testing.T) {
 	}{
 		{"channel override wins", "server1", "chan1", "", "none"},
 		{"agent-level default", "server1", "chan2", "", "all"},
+		{"channel entry without mode uses agent default", "server1", "chan5", "", "all"},
 		{"global default for unknown server", "server2", "chan3", "", "smart"},
 		{"global default when no agent config", "", "chan4", "", "smart"},
 		{"thread inherits parent override", "server1", "thread2", "chan1", "none"},
@@ -53,6 +55,19 @@ func TestResolveResponseMode(t *testing.T) {
 	}
 }
 
+func loadConfig(t *testing.T, content string) *config.Config {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	return cfg
+}
+
 func TestLoadVESPRA_DB_PATHEnvOverride(t *testing.T) {
 	const minimalTOML = `
 [bot]
@@ -64,27 +79,17 @@ explabs_key = "test-key"
 [memory]
 db_path = "/original/path/memory.db"
 `
-	dir := t.TempDir()
-	cfgFile := filepath.Join(dir, "config.toml")
-	if err := os.WriteFile(cfgFile, []byte(minimalTOML), 0o600); err != nil {
-		t.Fatalf("write temp config: %v", err)
-	}
-
 	wantDBPath := "/override/path/memory.db"
 	t.Setenv("VESPRA_DB_PATH", wantDBPath)
 
-	cfg, err := config.Load(cfgFile)
-	if err != nil {
-		t.Fatalf("Load() error: %v", err)
-	}
-
+	cfg := loadConfig(t, minimalTOML)
 	if cfg.Memory.DBPath != wantDBPath {
 		t.Errorf("Memory.DBPath = %q, want %q (VESPRA_DB_PATH override not applied)", cfg.Memory.DBPath, wantDBPath)
 	}
 }
 
 func TestLoadImageEditModelDefaultAndAgentOverride(t *testing.T) {
-	const minimalTOML = `
+	cfg := loadConfig(t, `
 [bot]
 token = "test-token"
 
@@ -97,23 +102,9 @@ server_id = "server-1"
 
 [agents.image]
 edit_model = "custom/edit-model"
-`
-	dir := t.TempDir()
-	cfgFile := filepath.Join(dir, "config.toml")
-	if err := os.WriteFile(cfgFile, []byte(minimalTOML), 0o600); err != nil {
-		t.Fatalf("write temp config: %v", err)
-	}
-
-	cfg, err := config.Load(cfgFile)
-	if err != nil {
-		t.Fatalf("Load() error: %v", err)
-	}
-
+`)
 	if cfg.Tools.Image.EditModel != "fal-ai/nano-banana-2/edit" {
 		t.Errorf("Tools.Image.EditModel = %q, want default fal-ai/nano-banana-2/edit", cfg.Tools.Image.EditModel)
-	}
-	if len(cfg.Agents) != 1 {
-		t.Fatalf("expected 1 agent, got %d", len(cfg.Agents))
 	}
 	if cfg.Agents[0].Image.EditModel != "custom/edit-model" {
 		t.Errorf("Agents[0].Image.EditModel = %q, want custom/edit-model", cfg.Agents[0].Image.EditModel)
@@ -155,30 +146,10 @@ func TestResolveLanguage(t *testing.T) {
 	}
 }
 
-func TestResolveResponseModeEmptyChannelOverride(t *testing.T) {
-	// Channel entry with no ResponseMode set should fall through to agent-level
-	cfg := &config.Config{
-		Response: config.ResponseConfig{DefaultMode: "smart"},
-		Agents: []config.AgentConfig{
-			{
-				ServerID:     "srv1",
-				ResponseMode: "mention",
-				Channels: []config.ChannelConfig{
-					{ID: "chan1", ResponseMode: ""},
-				},
-			},
-		},
-	}
-	got := cfg.ResolveResponseMode("srv1", "chan1", "")
-	if got != "mention" {
-		t.Errorf("expected agent-level 'mention' when channel override is empty, got %q", got)
-	}
-}
-
 // Configs saved before the move to the Experiential Labs gateway still carry
 // provider = "openrouter" and openrouter_key; the bot must keep starting.
 func TestLoadMapsOpenRouterProviderToGateway(t *testing.T) {
-	const savedTOML = `
+	cfg := loadConfig(t, `
 [bot]
 token = "test-token"
 
@@ -191,16 +162,7 @@ id = "agent-1"
 server_id = "server-1"
 provider = "openrouter"
 model = "claude-haiku-5.5"
-`
-	cfgFile := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(cfgFile, []byte(savedTOML), 0o600); err != nil {
-		t.Fatalf("write temp config: %v", err)
-	}
-
-	cfg, err := config.Load(cfgFile)
-	if err != nil {
-		t.Fatalf("Load() error: %v", err)
-	}
+`)
 	if cfg.Agents[0].Provider != "explabs" {
 		t.Errorf("Agents[0].Provider = %q, want explabs", cfg.Agents[0].Provider)
 	}
