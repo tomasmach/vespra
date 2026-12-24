@@ -143,6 +143,44 @@ func TestRequestLogsLeaveOutMedia(t *testing.T) {
 	}
 }
 
+func TestRequestLogsNameToolsUntilARequestFails(t *testing.T) {
+	const description = "Send a text reply to the Discord channel."
+	status := http.StatusOK
+	var sent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		sent = string(body)
+		w.WriteHeader(status)
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	var logged bytes.Buffer
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	client := clientWithBaseURL(t, srv.URL)
+	tools := []llm.ToolDefinition{{Type: "function", Function: llm.FunctionDef{Name: "reply", Description: description, Parameters: json.RawMessage(`{ "type": "object" }`)}}}
+	chat := func() string {
+		logged.Reset()
+		client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "ahoj"}}, tools, nil)
+		return logged.String()
+	}
+
+	if got := chat(); strings.Contains(got, description) || !strings.Contains(got, `\"tools\":[\"reply\"]`) || !strings.Contains(got, "ahoj") {
+		t.Errorf("log of a successful request = %s, want the message and only the tool's name", got)
+	}
+	if !strings.Contains(sent, description) {
+		t.Errorf("request lost the tool definition: %s", sent)
+	}
+	status = http.StatusBadRequest
+	if got := chat(); strings.Count(got, description) != 1 {
+		t.Errorf("log of a failed request = %s, want the full tool definition in the error record", got)
+	}
+}
+
 func clientWithVisionModel(t *testing.T, baseURL string) *llm.Client {
 	t.Helper()
 	cfg := &config.Config{

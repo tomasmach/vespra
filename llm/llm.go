@@ -498,7 +498,7 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
-		slog.Debug("llm request", "url", url, "body", bodyForLog(data))
+		slog.Debug("llm request", "url", url, "body", withToolNamesOnly(bodyForLog(data), body))
 	}
 
 	var lastErr error
@@ -575,6 +575,30 @@ func bodyForLog(body []byte) string {
 	}
 	sb.Write(body)
 	return sb.String()
+}
+
+// withToolNamesOnly replaces the tool definitions in logged, the JSON of body,
+// by the tools' names. The definitions are constants of the source and make up
+// much of the text of a request.
+func withToolNamesOnly(logged string, body any) string {
+	fields, _ := body.(map[string]any)
+	tools, _ := fields["tools"].([]ToolDefinition)
+	if len(tools) == 0 {
+		return logged
+	}
+	names := make([]string, len(tools))
+	for i, tool := range tools {
+		names[i] = tool.Function.Name
+	}
+	definitions, err := json.Marshal(tools)
+	if err != nil {
+		return logged
+	}
+	namesJSON, err := json.Marshal(names)
+	if err != nil {
+		return logged
+	}
+	return strings.Replace(logged, `"tools":`+string(definitions), `"tools":`+string(namesJSON), 1)
 }
 
 // messagesHaveImages reports whether any message contains image content parts.
