@@ -155,7 +155,7 @@ func registerFakeAgent(t *testing.T, r *Router, serverID string, ignoreUsers []s
 func TestRouteHandlesMessageOnceWithTwoBotsInServer(t *testing.T) {
 	r := newTestRouter(t)
 	custom, other := newTestDiscordSession("custom", "Custom"), newTestDiscordSession("default", "Vespra")
-	msgCh := make(chan *discordgo.MessageCreate, 100)
+	msgCh := make(chan queuedMessage, 100)
 	r.mu.Lock()
 	r.agentsByServerID["srv1"] = &AgentResources{Config: &config.AgentConfig{}, Session: custom}
 	r.agents["chan1"] = &ChannelAgent{channelID: "chan1", serverID: "srv1", msgCh: msgCh}
@@ -234,7 +234,7 @@ func TestRouteDoesNotSpamBlockUnaddressedGuildMessages(t *testing.T) {
 	r.agents["chan1"] = &ChannelAgent{
 		channelID: "chan1",
 		serverID:  "srv1",
-		msgCh:     make(chan *discordgo.MessageCreate, 100),
+		msgCh:     make(chan queuedMessage, 100),
 		cancel:    func() {},
 	}
 	r.mu.Unlock()
@@ -261,7 +261,7 @@ func TestRouteDoesNotSpamBlockInSilencedChannel(t *testing.T) {
 	session := newTestDiscordSession("bot1", "Vespra")
 	r.mu.Lock()
 	r.agentsByServerID["srv1"] = &AgentResources{Config: &config.AgentConfig{}, Session: session}
-	r.agents["chan1"] = &ChannelAgent{channelID: "chan1", serverID: "srv1", msgCh: make(chan *discordgo.MessageCreate, 100)}
+	r.agents["chan1"] = &ChannelAgent{channelID: "chan1", serverID: "srv1", msgCh: make(chan queuedMessage, 100)}
 	r.mu.Unlock()
 
 	for range spamThreshold {
@@ -276,7 +276,7 @@ func TestRouteDoesNotSpamBlockInSilencedChannel(t *testing.T) {
 func TestRouteDropsUnaddressedMessagesDuringSpamBlock(t *testing.T) {
 	r := newTestRouter(t)
 
-	msgCh := make(chan *discordgo.MessageCreate, 100)
+	msgCh := make(chan queuedMessage, 100)
 	r.mu.Lock()
 	r.agentsByServerID["srv1"] = &AgentResources{
 		Config:  &config.AgentConfig{},
@@ -308,8 +308,8 @@ func TestRestartAgentEvictsChannelAgents(t *testing.T) {
 	cancel2 := func() {}
 
 	r.mu.Lock()
-	r.agents["chan1"] = &ChannelAgent{channelID: "chan1", serverID: "srv1", msgCh: make(chan *discordgo.MessageCreate, 100), cancel: cancel1}
-	r.agents["chan2"] = &ChannelAgent{channelID: "chan2", serverID: "srv1", msgCh: make(chan *discordgo.MessageCreate, 100), cancel: cancel2}
+	r.agents["chan1"] = &ChannelAgent{channelID: "chan1", serverID: "srv1", msgCh: make(chan queuedMessage, 100), cancel: cancel1}
+	r.agents["chan2"] = &ChannelAgent{channelID: "chan2", serverID: "srv1", msgCh: make(chan queuedMessage, 100), cancel: cancel2}
 	r.mu.Unlock()
 
 	r.RestartAgent("srv1")
@@ -437,7 +437,7 @@ func TestSavedConfigAppliesToRunningChannels(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.mu.Lock()
-			running := &ChannelAgent{channelID: "chan1", serverID: "srv1", resources: r.loadAgent("srv1"), msgCh: make(chan *discordgo.MessageCreate, 100)}
+			running := &ChannelAgent{channelID: "chan1", serverID: "srv1", resources: r.loadAgent("srv1"), msgCh: make(chan queuedMessage, 100)}
 			r.agents["chan1"] = running
 			r.mu.Unlock()
 

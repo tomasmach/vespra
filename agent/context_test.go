@@ -153,6 +153,61 @@ func TestMentionChannelReadsMessagesSinceTheLastTurn(t *testing.T) {
 	}
 }
 
+// Messages that waited out the debounce behind a running turn are answered at
+// once and together, and an agent stopped in that moment does not lose them.
+func TestQueuedMessagesAreAnsweredTogetherWithoutAnotherWait(t *testing.T) {
+	for name, stopped := range map[string]bool{"running": false, "stopped": true} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, `{"role":"assistant","content":"Jasně."}`)
+			turnCfg := &a.cfgStore.Get().Agent
+			turnCfg.IdleTimeoutMinutes, turnCfg.CoalesceDebounceMs, turnCfg.CoalesceMaxWaitMs = 10, 60_000, 120_000
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var want []string
+			for i := range 12 {
+				text := fmt.Sprintf("<@bot> zpráva %d.", i)
+				want = append(want, strings.Replace(text, "<@bot>", "@Vespra", 1))
+				msg := guildMsg(fmt.Sprint(100+i), "u2", "jacky32", text, time.Time{})
+				a.msgCh <- queuedMessage{MessageCreate: msg, arrivedAt: time.Now().Add(-2 * time.Minute)}
+			}
+			answered := func() string {
+				rec.mu.Lock()
+				defer rec.mu.Unlock()
+				var all []string
+				for _, request := range rec.requests {
+					all = append(all, request[len(request)-1])
+				}
+				return strings.Join(all, "\n---\n")
+			}
+			if stopped {
+				cancel()
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				a.run(ctx, ctx)
+			}()
+			for deadline := time.Now().Add(5 * time.Second); answered() == "" && time.Now().Before(deadline); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			cancel()
+			<-done
+
+			got := answered()
+			if !stopped && strings.Contains(got, "\n---\n") {
+				t.Errorf("queued messages were split into several turns: %q", got)
+			}
+			for _, text := range want {
+				before, after, found := strings.Cut(got, text)
+				if !found {
+					t.Fatalf("%q is missing or out of order in the rest of the requests %q", text, before)
+				}
+				got = after
+			}
+		})
+	}
+}
+
 // Images from earlier messages reach the model as their own message in front
 // of the conversation, and history keeps no trace of them.
 func TestEarlierMediaStaysOutOfTheNewMessageAndHistory(t *testing.T) {
