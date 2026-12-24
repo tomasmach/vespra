@@ -39,7 +39,7 @@ Change one of these only when the task asks for it, and update the line here in 
 - The answer the bot sends after a web search stays in history; the raw search results do not
 - When one turn is longer than `history_limit`, history keeps the messages it answered and the answer it sent, without its tool calls and results
 - Reactions from people on the bot's own messages are added to a running channel agent's history as a `[reaction]` user note, so the next turn sees them. A reaction never wakes an agent, calls the LLM or triggers a reply
-- Tool-call loop repeats until the LLM produces plain text (no tool calls), for at most `max_tool_iterations` rounds (default 15). A turn that uses them all without answering gets one more step that offers only the `reply` tool, so the bot answers from what it found instead of staying silent. A plain-text answer in that step is sent even after a status reply
+- Tool-call loop repeats until the LLM produces plain text (no tool calls), for at most `max_tool_iterations` rounds (default 15). A turn that uses them all without answering gets one more step that offers only the `reply` tool, so the bot answers from what it found instead of staying silent. A plain-text answer is sent even after a status reply when the bot read a page or searched messages since that reply and has not sent two replies yet; other text that comes on its own after a reply is dropped and does not enter history or the conversation log
 
 ### Images and names
 
