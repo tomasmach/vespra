@@ -1,8 +1,11 @@
 package llm_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -109,6 +112,48 @@ func TestChatFailsFastOn4xx(t *testing.T) {
 	}
 	if callCount.Load() != 1 {
 		t.Errorf("expected 1 call (no retry on 4xx), got %d", callCount.Load())
+	}
+}
+
+func TestRequestLogsLeaveOutMedia(t *testing.T) {
+	const image, video, quoted = "SU1BR0U=", "VklERU8=", `napsal "url":"data:text/plain;base64,TEXT"`
+	var sent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		sent = string(body)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+	var logged bytes.Buffer
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	client := newTestClientWithConfig(t, &config.Config{LLM: config.LLMConfig{
+		Model: "test-model", VisionModel: "vision-model", BaseURL: srv.URL, RequestTimeoutSeconds: 5,
+	}})
+	if _, err := client.DescribeMedia(context.Background(), []llm.ContentPart{
+		{Type: "text", Text: quoted},
+		{Type: "image_url", ImageURL: &llm.ImageURL{URL: "data:image/png;base64," + image}},
+		{Type: "video_url", VideoURL: &llm.VideoURL{URL: "data:video/mp4;base64," + video}},
+	}); err == nil {
+		t.Fatal("expected an error on 400, got nil")
+	}
+
+	if !strings.Contains(sent, image) || !strings.Contains(sent, video) {
+		t.Errorf("request lost its media: %s", sent)
+	}
+	got := logged.String()
+	if strings.Contains(got, image) || strings.Contains(got, video) {
+		t.Errorf("log contains media: %s", got)
+	}
+	for want, times := range map[string]int{"data:image/png;base64,[8 bytes]": 2, "data:video/mp4;base64,[8 bytes]": 2, "base64,TEXT": 2, "vision-model": 2} {
+		if n := strings.Count(got, want); n < times {
+			t.Errorf("log has %q %d times, want it in the debug and the error record: %s", want, n, got)
+		}
 	}
 }
 

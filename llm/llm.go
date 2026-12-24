@@ -528,7 +528,9 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
-	slog.Debug("llm request", "url", url, "body", string(data))
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		slog.Debug("llm request", "url", url, "body", bodyForLog(data))
+	}
 
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -569,7 +571,7 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 			slog.Error("llm request failed",
 				"url", url,
 				"status", resp.StatusCode,
-				"request_body", string(data),
+				"request_body", bodyForLog(data),
 				"response_body", strings.TrimSpace(string(respBody)),
 			)
 			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
@@ -580,6 +582,30 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 		return &cancelOnClose{ReadCloser: resp.Body, cancel: attemptCancel}, nil
 	}
 	return nil, lastErr
+}
+
+// bodyForLog returns a JSON request body with the base64 payload of each media
+// data URL replaced by its size, because one image can be several megabytes.
+func bodyForLog(body []byte) string {
+	mediaURL := []byte(`"url":"data:`)
+	var sb strings.Builder
+	for {
+		start := bytes.Index(body, mediaURL)
+		if start < 0 {
+			break
+		}
+		start += len(mediaURL)
+		length := bytes.IndexByte(body[start:], '"')
+		if length < 0 {
+			break
+		}
+		header, payload, _ := bytes.Cut(body[start:start+length], []byte(","))
+		sb.Write(body[:start])
+		fmt.Fprintf(&sb, "%s,[%d bytes]", header, len(payload))
+		body = body[start+length:]
+	}
+	sb.Write(body)
+	return sb.String()
 }
 
 // messagesHaveImages reports whether any message contains image content parts.
