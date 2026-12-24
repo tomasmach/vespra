@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf16"
 
 	"github.com/tomasmach/vespra/llm"
@@ -318,15 +319,32 @@ func (t *replyTool) Call(ctx context.Context, args json.RawMessage) (string, err
 
 // IsStageDirection reports whether s is a stage direction like "(staying silent)",
 // "[MLČÍM]", or "<IDLE/>" that the model sometimes emits as a non-reply.
-// Discord markup such as <@id>, <#id>, <:emoji:id> or <t:ts> is a real reply.
+// Discord markup such as <@id>, <#id>, <:emoji:id> or <t:ts> is a real reply, and
+// so is a line with words outside its brackets, like "(1) beer, (2) wine (red)".
 func IsStageDirection(s string) bool {
 	s = strings.TrimSpace(s)
 	if s == "" || strings.Contains(s, "\n") {
 		return false
 	}
-	return (strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")")) ||
-		(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) ||
+	bracketed := (strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")")) ||
+		(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]"))
+	return (bracketed && !hasTextOutsideBrackets(s)) ||
 		(strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">") && !strings.ContainsAny(s, "@#:"))
+}
+
+func hasTextOutsideBrackets(s string) bool {
+	depth := 0
+	for _, r := range s {
+		switch {
+		case r == '(' || r == '[':
+			depth++
+		case r == ')' || r == ']':
+			depth = max(depth-1, 0)
+		case depth == 0 && !unicode.IsSpace(r) && !unicode.IsPunct(r):
+			return true
+		}
+	}
+	return false
 }
 
 // SplitMessage splits s into chunks of at most limit UTF-16 code units,
