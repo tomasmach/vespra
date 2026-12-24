@@ -67,15 +67,12 @@ func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Rout
 	mux.HandleFunc("POST /api/agents", s.handleCreateAgent)
 	mux.HandleFunc("PUT /api/agents/{id}", s.handleUpdateAgent)
 	mux.HandleFunc("DELETE /api/agents/{id}", s.handleDeleteAgent)
-	mux.HandleFunc("GET /api/agents/{id}/soul", s.handleGetAgentSoul)
-	mux.HandleFunc("PUT /api/agents/{id}/soul", s.handlePutAgentSoul)
 	mux.HandleFunc("GET /api/agents/{id}/souls", s.handleListAgentSouls)
 	mux.HandleFunc("POST /api/agents/{id}/souls", s.handleCreateAgentSoul)
 	mux.HandleFunc("GET /api/agents/{id}/souls/{name}", s.handleGetAgentSoulByName)
 	mux.HandleFunc("PUT /api/agents/{id}/souls/{name}", s.handlePutAgentSoulByName)
 	mux.HandleFunc("DELETE /api/agents/{id}/souls/{name}", s.handleDeleteAgentSoulByName)
 	mux.HandleFunc("POST /api/agents/{id}/souls/{name}/activate", s.handleActivateAgentSoul)
-	mux.HandleFunc("POST /api/agents/{id}/restart", s.handleRestartAgent)
 	mux.HandleFunc("GET /api/agents/{id}/logs", compressed(s.handleGetAgentLogs))
 	mux.HandleFunc("GET /api/agents/{id}/conversations", compressed(s.handleGetAgentConversations))
 	mux.HandleFunc("GET /api/soul", s.handleGetGlobalSoul)
@@ -670,22 +667,6 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleRestartAgent(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	cfg := s.cfgStore.Get()
-	idx := findAgentIndex(cfg.Agents, id)
-	if idx == -1 {
-		http.Error(w, "agent not found", http.StatusNotFound)
-		return
-	}
-	a := cfg.Agents[idx]
-	slog.Info("restart agent", "agent_id", id)
-	s.router.RestartAgent(a.ServerID)
-	writeJSON(w, map[string]any{
-		"discord_session_restarted": a.Token == "",
-	})
-}
-
 // findAgentIndex returns the index of the agent with the given ID, or -1 if not found.
 func findAgentIndex(agents []config.AgentConfig, id string) int {
 	return slices.IndexFunc(agents, func(a config.AgentConfig) bool { return a.ID == id })
@@ -784,86 +765,8 @@ func (s *Server) handleGetAgentConversations(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func (s *Server) handleGetAgentSoul(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	cfg := s.cfgStore.Get()
-	idx := findAgentIndex(cfg.Agents, id)
-	if idx == -1 {
-		http.Error(w, "agent not found", http.StatusNotFound)
-		return
-	}
-	respondSoulFile(w, cfg.Agents[idx].SoulFile)
-}
-
-func (s *Server) handlePutAgentSoul(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var body struct {
-		Content string `json:"content"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	if !s.reloadForWrite(w) {
-		return
-	}
-	cfg := s.cfgStore.Get()
-	agentIdx := findAgentIndex(cfg.Agents, id)
-	if agentIdx == -1 {
-		http.Error(w, "agent not found", http.StatusNotFound)
-		return
-	}
-
-	agent := cfg.Agents[agentIdx]
-	var soulPath string
-	needsConfigUpdate := false
-
-	if agent.SoulFile == "" {
-		soulDir, ok := s.requireAgentSoulDir(w, id)
-		if !ok {
-			return
-		}
-		soulPath = filepath.Join(soulDir, "default.md")
-		needsConfigUpdate = true
-	} else {
-		soulPath = config.ExpandPath(agent.SoulFile)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(soulPath), 0o755); err != nil {
-		slog.Error("create soul dir", "error", err)
-		http.Error(w, "failed to create directory", http.StatusInternalServerError)
-		return
-	}
-	if err := os.WriteFile(soulPath, []byte(body.Content), 0o644); err != nil {
-		slog.Error("write soul file", "error", err)
-		http.Error(w, "failed to write soul file", http.StatusInternalServerError)
-		return
-	}
-
-	if needsConfigUpdate {
-		newAgents := slices.Clone(cfg.Agents)
-		newAgents[agentIdx].SoulFile = soulPath
-		if err := s.writeAgents(newAgents); err != nil {
-			slog.Error("write agents config", "error", err)
-			http.Error(w, "failed to update config", http.StatusInternalServerError)
-			return
-		}
-	}
-
-	writeJSON(w, map[string]any{"path": soulPath})
-}
-
 func (s *Server) handleGetGlobalSoul(w http.ResponseWriter, r *http.Request) {
-	respondSoulFile(w, s.cfgStore.Get().Bot.SoulFile)
-}
-
-// respondSoulFile reads a soul file path and writes the JSON response.
-// If soulFile is empty, responds with using_default: true.
-func respondSoulFile(w http.ResponseWriter, soulFile string) {
+	soulFile := s.cfgStore.Get().Bot.SoulFile
 	w.Header().Set("Content-Type", "application/json")
 	if soulFile == "" {
 		json.NewEncoder(w).Encode(map[string]any{
