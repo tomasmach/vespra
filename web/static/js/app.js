@@ -42,10 +42,15 @@ function connectSSE() {
 
   sseSource.addEventListener('config_reloaded', () => {
     loadAgents();
+    document.dispatchEvent(new CustomEvent('vespra:config-changed'));
     toast('Config reloaded', 'info');
   });
 
-  sseSource.onopen = () => { sseConnected = true; dot.className = 'status-dot-sm online'; };
+  sseSource.onopen = () => {
+    sseConnected = true;
+    dot.className = 'status-dot-sm online';
+    document.dispatchEvent(new CustomEvent('vespra:config-changed'));
+  };
   sseSource.onerror = () => { sseConnected = false; dot.className = 'status-dot-sm error'; };
 }
 

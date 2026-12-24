@@ -184,7 +184,20 @@ export async function render(container, params) {
     style: { width: '100%', minHeight: '300px' },
   });
   configTextarea.value = configData || '';
+  let loadedConfig = configTextarea.value;
   configDetails.appendChild(configTextarea);
+
+  async function refreshUneditedConfig() {
+    if (!wrap.isConnected) {
+      document.removeEventListener('vespra:config-changed', refreshUneditedConfig);
+      return;
+    }
+    const latest = await API.getConfig().catch(() => null);
+    if (latest === null || configTextarea.value !== loadedConfig) return;
+    configTextarea.value = latest;
+    loadedConfig = configTextarea.value;
+  }
+  document.addEventListener('vespra:config-changed', refreshUneditedConfig);
 
   const configSaveBtn = el('button', {
     className: 'btn btn-sm',
@@ -194,7 +207,9 @@ export async function render(container, params) {
       configSaveBtn.disabled = true;
       configSaveBtn.textContent = 'Saving...';
       try {
-        await API.setConfig(configTextarea.value);
+        const saved = configTextarea.value;
+        await API.setConfig(saved);
+        loadedConfig = saved;
         toast('Config saved and reloaded', 'success');
       } catch (err) {
         toast('Failed to save config: ' + err.message, 'error');
