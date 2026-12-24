@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -410,6 +411,142 @@ func (t scheduledTaskTransport) RoundTrip(req *http.Request) (*http.Response, er
 	urlCopy.Scheme, urlCopy.Host = base.Scheme, base.Host
 	redirected.URL = &urlCopy
 	return http.DefaultTransport.RoundTrip(redirected)
+}
+
+func TestRunningTurnSurvivesShutdownButNotRestart(t *testing.T) {
+	shutDown := func(_ *Router, shutdown context.CancelFunc) { shutdown() }
+	restart := func(r *Router, _ context.CancelFunc) { r.RestartAgent("DM:user1") }
+	for _, tc := range []struct {
+		name   string
+		stop   func(r *Router, shutdown context.CancelFunc)
+		search bool
+		posts  []string
+	}{
+		{"shutdown", shutDown, false, []string{"done"}},
+		{"restart", restart, false, nil},
+		{"shutdown during a web search", shutDown, true, []string{"searching", "done"}},
+		{"restart during a web search", restart, true, []string{"searching"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked, answer := make(chan struct{}), make(chan struct{})
+			var chats atomic.Int32
+			var mu sync.Mutex
+			var posts []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/chat/completions"):
+					isSearch := strings.HasPrefix(req.URL.Path, "/glm")
+					if tc.search && chats.Add(1) == 1 {
+						fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"searching","tool_calls":[{"id":"s1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"tram\"}"}}]}}]}`)
+						return
+					}
+					if isSearch == tc.search {
+						close(asked)
+						<-answer
+					}
+					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"done"}}]}`)
+				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages"):
+					var message discordgo.MessageSend
+					if err := json.NewDecoder(req.Body).Decode(&message); err != nil {
+						t.Error(err)
+					}
+					mu.Lock()
+					posts = append(posts, message.Content)
+					mu.Unlock()
+					fmt.Fprint(w, `{"id":"reply"}`)
+				case strings.HasSuffix(req.URL.Path, "/messages"):
+					fmt.Fprint(w, `[]`)
+				default:
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			defer srv.Close()
+			cfgStore := config.NewStoreFromConfig(&config.Config{
+				LLM:      config.LLMConfig{BaseURL: srv.URL, Model: "test", RequestTimeoutSeconds: 5, GLMKey: "key", GLMBaseURL: srv.URL + "/glm"},
+				Agent:    config.TurnConfig{HistoryLimit: 20, IdleTimeoutMinutes: 10, MaxToolIterations: 5, MaxReplyParts: 2, SendRateLimit: 20, SendRateWindowSeconds: 60, CoalesceDisabled: true},
+				Response: config.ResponseConfig{DefaultMode: "all"},
+				Tools:    config.ToolsConfig{WebTimeoutSeconds: 5},
+				Memory:   config.MemoryConfig{DBPath: filepath.Join(t.TempDir(), "memory.db")},
+			})
+			session, err := discordgo.New("Bot fake")
+			if err != nil {
+				t.Fatal(err)
+			}
+			session.State.User = &discordgo.User{ID: "bot", Username: "Vespra"}
+			session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}, Timeout: 2 * time.Second}
+			ctx, shutdown := context.WithCancel(context.Background())
+			defer shutdown()
+			router, err := NewRouter(ctx, cfgStore, llm.New(cfgStore), session, map[string]*AgentResources{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			router.Route(fakeMsg("", "channel1", "user1"))
+			<-asked
+			tc.stop(router, shutdown)
+			time.AfterFunc(100*time.Millisecond, func() { close(answer) })
+			router.WaitForDrain()
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(posts, tc.posts) {
+				t.Errorf("posted %q, want %q", posts, tc.posts)
+			}
+		})
+	}
+}
+
+func TestSentReminderIsDeletedBeforeTheTurnEnds(t *testing.T) {
+	r := newTestRouter(t)
+	r.scheduleStore = openTestScheduleStore(t)
+	task, err := r.scheduleStore.Create(context.Background(), "server", "channel", "user", "tram", time.Now().Add(time.Hour).Format("2006-01-02 15:04"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chats atomic.Int32
+	pendingAfterSend := make(chan bool, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/chat/completions"):
+			if chats.Add(1) == 1 {
+				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Tram leaves.\"}"}}]}}]}`)
+				return
+			}
+			pending, err := r.scheduleStore.Exists(context.Background(), task.ID)
+			if err != nil {
+				t.Error(err)
+			}
+			pendingAfterSend <- pending
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":""}}]}`)
+		case strings.HasSuffix(req.URL.Path, "/embeddings"):
+			fmt.Fprint(w, `{"data":[{"embedding":[0.1,0.2]}]}`)
+		case req.Method == http.MethodGet:
+			fmt.Fprint(w, `[]`)
+		default:
+			fmt.Fprint(w, `{"id":"reply"}`)
+		}
+	}))
+	defer srv.Close()
+	cfg := r.cfgStore.Get()
+	cfg.LLM = config.LLMConfig{BaseURL: srv.URL, Model: "test", RequestTimeoutSeconds: 5}
+	cfg.Agent.MaxReplyParts = 2
+	session, err := discordgo.New("Bot fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.State.User = &discordgo.User{ID: "bot", Username: "Vespra"}
+	session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}, Timeout: 2 * time.Second}
+	a := newChannelAgent("channel", "server", r.cfgStore, r.llm, &imageCache{}, &AgentResources{Memory: r.dmMemory, Session: session})
+	a.scheduleStore = r.scheduleStore
+
+	a.handleScheduledTask(context.Background(), task)
+
+	select {
+	case pending := <-pendingAfterSend:
+		if pending {
+			t.Error("a sent reminder is still stored while its turn goes on, so a kill would send it again")
+		}
+	default:
+		t.Fatal("the model was not asked again after the reply")
+	}
 }
 
 func TestScheduledTaskRunsOnChannelAgent(t *testing.T) {

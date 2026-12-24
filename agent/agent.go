@@ -119,12 +119,12 @@ type ChannelAgent struct {
 
 	lastSeenID string // newest channel message history already covers; catchUp loads what came after it
 
-	ctx        context.Context               // agent's own context; set at the start of run()
+	ctx        context.Context               // for background work of a turn; set at the start of run()
 	msgCh      chan *discordgo.MessageCreate // buffered 100
 	taskCh     chan schedule.Task
 	internalCh chan string        // buffered; receives system messages (e.g., web search results)
 	reactionCh chan reactionNote  // buffered; reactions to the bot's messages, recorded without a reply
-	cancel     context.CancelFunc // cancels this agent's context
+	cancel     context.CancelFunc // stops this agent and aborts its running turn
 }
 
 // authorLabel prefers the server nickname, which Discord sends only with live
@@ -720,12 +720,14 @@ func (a *ChannelAgent) threadParentID(ctx context.Context) string {
 	return ch.ParentID
 }
 
-func (a *ChannelAgent) run(ctx context.Context) {
-	a.ctx = ctx
+func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
+	turnCtx, abortBackground := context.WithCancel(turnCtx)
+	a.ctx = turnCtx
 	a.parentID = a.threadParentID(ctx)
 	// Wait for all in-flight background goroutines before returning,
 	// so that SQLite connections are not closed while they are still running.
 	defer a.extractionWg.Wait()
+	defer abortBackground() // nobody waits for a memory extraction, so it must not hold a shutdown
 	defer a.searchWg.Wait()
 	defer a.imageWg.Wait()
 
@@ -787,7 +789,7 @@ func (a *ChannelAgent) run(ctx context.Context) {
 			cfg := a.cfgStore.Get()
 			if cfg.Agent.CoalesceDisabled {
 				a.recordPendingReactions()
-				a.handleMessage(ctx, msg)
+				a.handleMessage(turnCtx, msg)
 			} else {
 				coalesceBuffer = append(coalesceBuffer, msg)
 				stopTimer(debounceTimer)
@@ -798,12 +800,12 @@ func (a *ChannelAgent) run(ctx context.Context) {
 			}
 
 		case task := <-a.taskCh:
-			flush(ctx)
+			flush(turnCtx)
 			resetIdleTimer()
-			a.handleScheduledTask(ctx, task)
+			a.handleScheduledTask(turnCtx, task)
 
 		case intMsg := <-a.internalCh:
-			flush(ctx)
+			flush(turnCtx)
 			resetIdleTimer()
 			// Wait for all in-flight searches to finish, then drain any
 			// additional results so everything is handled in one turn.
@@ -817,17 +819,17 @@ func (a *ChannelAgent) run(ctx context.Context) {
 				}
 			}
 		drained:
-			a.handleInternalMessage(ctx, intMsg)
+			a.handleInternalMessage(turnCtx, intMsg)
 
 		case note := <-a.reactionCh:
 			a.history = recordReaction(a.history, note, a.cfgStore.Get().Agent.HistoryLimit)
 
 		case <-timerC(debounceTimer):
-			flush(ctx)
+			flush(turnCtx)
 			resetIdleTimer()
 
 		case <-timerC(deadlineTimer):
-			flush(ctx)
+			flush(turnCtx)
 			resetIdleTimer()
 
 		case <-idleTimer.C:
@@ -852,6 +854,10 @@ func (a *ChannelAgent) run(ctx context.Context) {
 			for i := 0; i < n; i++ {
 				msg := <-a.msgCh
 				a.handleMessage(drainCtx, msg)
+			}
+			a.searchWg.Wait()
+			for turnCtx.Err() == nil && len(a.internalCh) > 0 {
+				a.handleInternalMessage(drainCtx, <-a.internalCh)
 			}
 			return
 		}
@@ -1536,19 +1542,21 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 // handleScheduledTask carries out a due scheduled task as an addressed turn in
 // this channel. schedule_task is left out so a task cannot create more tasks;
 // list_tasks and cancel_task stay so a recurring task can stop itself.
-// A one-shot task is deleted here, after its attempt, and not when it fires.
+// A one-shot task is deleted here, once its message is sent or its attempt ends,
+// and not when it fires.
 func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Task) {
+	deleteOneShot := func() {}
 	if a.scheduleStore != nil {
 		if exists, err := a.scheduleStore.Exists(ctx, task.ID); err == nil && !exists {
 			return // cancelled while it waited in the queue
 		}
 		if task.Cron == "" {
-			defer func() {
-				// Shutdown cancels ctx mid-turn; the reminder was already sent and must not repeat.
+			deleteOneShot = sync.OnceFunc(func() {
 				if err := a.scheduleStore.Cancel(context.WithoutCancel(ctx), task.ServerID, task.ID); err != nil {
 					a.logger.Warn("delete finished scheduled task", "error", err, "task_id", task.ID)
 				}
-			}()
+			})
+			defer deleteOneShot()
 		}
 	}
 	a.lastActive.Store(time.Now().UnixNano())
@@ -1580,7 +1588,14 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 		systemPrompt += fmt.Sprintf(" This task repeats. If it says when to stop and that time has come, cancel it with cancel_task (task ID %d).", task.ID)
 	}
 	// No send rate limit: tasks are capped per server, and a dropped reminder is lost.
-	sendFn := a.channelSendFn(a.channelID, nil)
+	send := a.channelSendFn(a.channelID, nil)
+	sendFn := func(content string) error {
+		err := send(content)
+		if err == nil {
+			deleteOneShot() // the process can be killed before the turn ends, and a sent reminder must not repeat
+		}
+		return err
+	}
 	reactFn := func(emoji string) error {
 		return fmt.Errorf("scheduled tasks have no message to react to; use reply")
 	}

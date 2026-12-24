@@ -252,16 +252,21 @@ func (r *Router) channelAgent(channelID, serverID string, resources *AgentResour
 	if a, ok := r.agents[channelID]; ok {
 		return a
 	}
-	agentCtx, agentCancel := context.WithCancel(r.ctx)
+	agentCtx, stopAgent := context.WithCancel(r.ctx)
+	// shutdown lets a running turn finish; only a restart aborts it
+	turnCtx, abortTurn := context.WithCancel(context.WithoutCancel(r.ctx))
 	a := newChannelAgent(channelID, serverID, r.cfgStore, r.llm, r.images, resources)
 	a.scheduleStore = r.scheduleStore
-	a.cancel = agentCancel
+	a.cancel = func() {
+		stopAgent()
+		abortTurn()
+	}
 	r.agents[channelID] = a
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		defer agentCancel()
-		a.run(agentCtx)
+		defer a.cancel()
+		a.run(agentCtx, turnCtx)
 		r.mu.Lock()
 		if r.agents[channelID] == a {
 			delete(r.agents, channelID)
