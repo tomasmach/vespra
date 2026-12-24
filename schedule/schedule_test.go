@@ -171,3 +171,34 @@ func TestSchedulerRestartSkipsRecurringAndFiresOverdueOneShot(t *testing.T) {
 	default:
 	}
 }
+
+func TestRunFiresOnceWhenNextRunCannotBeSaved(t *testing.T) {
+	for name, cronSpec := range map[string]string{"recurring": "0 9 * * *", "one-shot": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store := openTestStore(t)
+			setDue(t, store, createTask(t, store, "server", cronSpec), time.Now().Add(time.Second))
+			if _, err := store.db.Exec(`CREATE TRIGGER disk_full BEFORE UPDATE ON tasks BEGIN SELECT RAISE(FAIL, 'disk full'); END`); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fired := make(chan Task, 10)
+			go store.Run(ctx, func(_ context.Context, task Task) bool {
+				fired <- task
+				return true
+			})
+			time.Sleep(3500 * time.Millisecond)
+			if n := len(fired); n > 1 {
+				t.Fatalf("fired %d times while its next run could not be saved", n)
+			}
+			if _, err := store.db.Exec(`DROP TRIGGER disk_full`); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(2500 * time.Millisecond)
+			if n := len(fired); n != 1 {
+				t.Errorf("fired %d times in total, want 1", n)
+			}
+		})
+	}
+}
