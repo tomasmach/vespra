@@ -158,11 +158,9 @@ var commandDefinitions = []*discordgo.ApplicationCommand{
 }
 
 // RegisterCommands bulk-overwrites all slash commands for a guild.
-func RegisterCommands(s *discordgo.Session, guildID string) {
+func RegisterCommands(s *discordgo.Session, guildID string) error {
 	_, err := s.ApplicationCommandBulkOverwrite(s.State.User.ID, guildID, commandDefinitions)
-	if err != nil {
-		slog.Error("register commands", "error", err, "guild_id", guildID)
-	}
+	return err
 }
 
 // respondEphemeral sends an ephemeral (only-visible-to-invoker) reply to an interaction.

@@ -2,6 +2,7 @@
 package bot
 
 import (
+	"log/slog"
 	"sync"
 
 	"github.com/bwmarrin/discordgo"
@@ -75,6 +76,7 @@ func (b *Bot) SetOps(ops AgentOps) {
 // in this process lifetime. Unavailable guilds (Discord outages or unresolved stubs)
 // are skipped, and already-registered guilds are skipped to avoid redundant API calls
 // on reconnect (command definitions are static so BulkOverwrite need not be repeated).
+// A failed registration is tried again the next time Discord sends the guild.
 func (b *Bot) onGuildCreate(s *discordgo.Session, g *discordgo.GuildCreate) {
 	if g.Unavailable {
 		return
@@ -82,7 +84,10 @@ func (b *Bot) onGuildCreate(s *discordgo.Session, g *discordgo.GuildCreate) {
 	if _, loaded := b.registeredGuilds.LoadOrStore(g.ID, struct{}{}); loaded {
 		return
 	}
-	RegisterCommands(s, g.ID)
+	if err := RegisterCommands(s, g.ID); err != nil {
+		b.registeredGuilds.Delete(g.ID)
+		slog.Error("register commands", "error", err, "guild_id", g.ID)
+	}
 }
 
 func (b *Bot) onInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
