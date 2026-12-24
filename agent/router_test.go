@@ -1001,3 +1001,19 @@ func openTestScheduleStore(t *testing.T) *schedule.Store {
 	t.Cleanup(func() { store.Close() })
 	return store
 }
+
+func TestTaskWaitsWhileItsBotIsNotConnected(t *testing.T) {
+	r := newTestRouter(t)
+	session, err := discordgo.New("Bot refused-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.agentsByServerID["srv1"] = &AgentResources{Config: &config.AgentConfig{ServerID: "srv1"}, Memory: r.dmMemory, Session: session}
+
+	if !r.FireTask(context.Background(), schedule.Task{ServerID: "srv1", ChannelID: "chan1", Prompt: "tea"}) {
+		t.Error("the task is dropped")
+	}
+	if len(r.agents) != 0 {
+		t.Error("a channel agent started without a connection to Discord")
+	}
+}

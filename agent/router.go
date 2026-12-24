@@ -316,6 +316,10 @@ func (r *Router) FireTask(ctx context.Context, task schedule.Task) bool {
 			return false
 		}
 	}
+	if s := resources.Session; s != nil && s.State.User == nil {
+		slog.Warn("postponing task, its bot is not connected to Discord", "server_id", task.ServerID, "task_id", task.ID)
+		return true
+	}
 	a := r.channelAgent(task.ChannelID, task.ServerID, resources)
 	select {
 	case a.taskCh <- task:

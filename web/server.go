@@ -551,11 +551,32 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, views)
 }
 
+// decodeAgent reads an agent from a JSON request body, including the bot token
+// and image key that config.AgentConfig leaves out of JSON.
+func decodeAgent(r *http.Request) (config.AgentConfig, error) {
+	var input struct {
+		config.AgentConfig
+		Token string `json:"token"`
+		Image struct {
+			config.AgentImageConfig
+			APIKey string `json:"api_key"`
+		} `json:"image"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		return config.AgentConfig{}, err
+	}
+	a := input.AgentConfig
+	a.Token = input.Token
+	a.Image = input.Image.AgentImageConfig
+	a.Image.APIKey = input.Image.APIKey
+	return a, nil
+}
+
 // Note: tokenless agents are hot-loaded on the next incoming message via loadAgent.
 // Agents with custom tokens require a restart to open a new Discord session.
 func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
-	var input config.AgentConfig
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	input, err := decodeAgent(r)
+	if err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
@@ -590,8 +611,8 @@ func respondSaveAgentError(w http.ResponseWriter, err error) {
 
 func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var input config.AgentConfig
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	input, err := decodeAgent(r)
+	if err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}

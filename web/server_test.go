@@ -323,6 +323,29 @@ func TestUpdateAgentPreservesChannels(t *testing.T) {
 	}
 }
 
+func TestAgentAPIStoresTokenAndImageKeyWithoutReturningThem(t *testing.T) {
+	srv := newTestWebServer(t, "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	want := func(token, key string) {
+		t.Helper()
+		if a := srv.CfgStore().Get().Agents[0]; a.Token != token || a.Image.APIKey != key {
+			t.Errorf("token = %q, image key = %q, want %q and %q", a.Token, a.Image.APIKey, token, key)
+		}
+	}
+
+	callAPI(t, "POST", ts.URL+"/api/agents", `{"id":"a","server_id":"100","token":"secret-1","image":{"api_key":"secret-2"}}`, http.StatusCreated)
+	want("secret-1", "secret-2")
+	callAPI(t, "PUT", ts.URL+"/api/agents/a", `{"server_id":"100","image":{}}`, http.StatusNoContent)
+	want("secret-1", "secret-2")
+	callAPI(t, "PUT", ts.URL+"/api/agents/a", `{"server_id":"100","token":"secret-3","image":{"api_key":"secret-4"}}`, http.StatusNoContent)
+	want("secret-3", "secret-4")
+
+	if list := callAPI(t, "GET", ts.URL+"/api/agents", "", http.StatusOK); strings.Contains(string(list), "secret") {
+		t.Error("the agent list contains a token or an image key")
+	}
+}
+
 func TestUpdateAgentRejectsBadSettings(t *testing.T) {
 	ts := newTestServer(t, "[[agents]]\nid = \"a\"\nserver_id = \"100\"\n[[agents]]\nid = \"b\"\nserver_id = \"200\"\n")
 
