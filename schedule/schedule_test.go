@@ -235,3 +235,24 @@ func TestRunSurvivesFailedFirstQuery(t *testing.T) {
 	case <-time.After(1500 * time.Millisecond):
 	}
 }
+
+func TestCreateChecksHowOftenCronRuns(t *testing.T) {
+	store := openTestStore(t)
+	for cronSpec, wantErr := range map[string]string{
+		"0 9 29 2 *":   "",
+		"0 9 31 2 *":   "cron has no next occurrence",
+		"*/10 * * * *": "cron runs must be at least 15 minutes apart",
+	} {
+		task, err := store.Create(context.Background(), "server", "channel", "user", "wish a happy birthday", "", cronSpec)
+		got := ""
+		if err != nil {
+			got = err.Error()
+		}
+		if got != wantErr {
+			t.Errorf("%s: error %q, want %q", cronSpec, got, wantErr)
+		}
+		if err == nil && (task.NextRun.Month() != time.February || task.NextRun.Day() != 29) {
+			t.Errorf("%s: next run %s", cronSpec, task.NextRun)
+		}
+	}
+}
