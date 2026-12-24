@@ -806,16 +806,15 @@ func runMediaTurn(t *testing.T, baseURL string, userMsg llm.Message) (*ChannelAg
 		return nil
 	}
 	ctx := context.Background()
-	mediaDescription := a.prepareMedia(ctx, cfg, &userMsg)
+	a.prepareMedia(ctx, cfg, &userMsg)
 	a.processTurn(ctx, cfg, turnParams{
-		mode:             config.ModeAll,
-		systemPrompt:     "system",
-		sendFn:           send,
-		reg:              tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts),
-		llmMsgs:          []llm.Message{userMsg},
-		userMsgText:      "mach: read the comments in the picture",
-		addressed:        true,
-		mediaDescription: mediaDescription,
+		mode:         config.ModeAll,
+		systemPrompt: "system",
+		sendFn:       send,
+		reg:          tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts),
+		llmMsgs:      []llm.Message{userMsg},
+		userMsgText:  "mach: read the comments in the picture",
+		addressed:    true,
 	})
 	return a, sent
 }
@@ -837,6 +836,7 @@ func assertHistoryRemembersMedia(t *testing.T, history []llm.Message) {
 	if len(history) == 0 {
 		t.Fatal("expected the turn in history")
 	}
+	addMediaNotes(history, nil)
 	for _, m := range history {
 		if len(m.ContentParts) > 0 || strings.Contains(m.Content, "base64") {
 			t.Errorf("history must not keep media, got %+v", m)
@@ -873,10 +873,10 @@ func TestImageGoesToMainModelInEveryStepOfTurn(t *testing.T) {
 			t.Errorf("main-model step %d got the vision transcript instead of only the image: %s", i, c.body)
 		}
 	}
+	assertHistoryRemembersMedia(t, a.history)
 	if vision := chatsFor(chats(), "vision-model"); len(vision) != 1 || !strings.Contains(vision[0].body, "SCREENSHOT") {
 		t.Errorf("expected one vision-model description of the image for history, got %v", vision)
 	}
-	assertHistoryRemembersMedia(t, a.history)
 }
 
 func TestVideoGoesToVisionModel(t *testing.T) {
@@ -1661,7 +1661,7 @@ func TestForgetMediaWithoutDescriptionLeavesNote(t *testing.T) {
 		{Type: "image_url", ImageURL: &llm.ImageURL{URL: "data:image/png;base64,AAAA"}},
 	}}}
 
-	forgetMedia(msgs, nil)
+	forgetMedia(msgs)
 
 	if len(msgs[0].ContentParts) != 0 || msgs[0].Content != "mach: remember this\n"+mediaGoneNote {
 		t.Errorf("got %+v, want user text and the no-longer-visible note", msgs[0])

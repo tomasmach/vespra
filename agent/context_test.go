@@ -314,3 +314,69 @@ func TestWebSearchAnswerStaysInHistory(t *testing.T) {
 		}
 	}
 }
+
+const seesImagesModelList = `{"data":[{"id":"main-model","architecture":{"input_modalities":["image","text"]}}]}`
+
+func describeImagesWith(t *testing.T, a *ChannelAgent, handler http.HandlerFunc) {
+	t.Helper()
+	vision := httptest.NewServer(handler)
+	t.Cleanup(vision.Close)
+	llmCfg := &a.cfgStore.Get().LLM
+	llmCfg.VisionModel, llmCfg.VisionBaseURL = "vision-model", vision.URL
+}
+
+func imageMsg(a *ChannelAgent) *discordgo.MessageCreate {
+	msg := guildMsg("100", "u2", "jacky32", "<@bot> koukej", time.Time{})
+	msg.Attachments = []*discordgo.MessageAttachment{{ID: "a1", Filename: "menza.png", ContentType: "image/png", URL: a.cfgStore.Get().LLM.BaseURL + "/menza.png?ex=1"}}
+	return msg
+}
+
+func TestNextTurnDoesNotWaitForDescriptionOfVisibleImage(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, seesImagesModelList,
+		[]string{`{"id":"100","content":"<@bot> koukej","author":{"id":"u2","username":"jacky32"},"attachments":[{"id":"a1","filename":"menza.png","content_type":"image/png","url":"{server}/menza.png?ex=2"}]}`},
+		`{"role":"assistant","content":"Hezký."}`, `{"role":"assistant","content":"Guláš."}`, `{"role":"assistant","content":"Jo."}`)
+	describe := make(chan struct{})
+	describeImagesWith(t, a, func(w http.ResponseWriter, _ *http.Request) {
+		<-describe
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"Guláš v menze."}}]}`)
+	})
+
+	a.handleMessage(context.Background(), imageMsg(a))
+	a.history = recordReaction(a.history, reactionNote{userLabel: "roytak", emoji: "👍", snippet: "Hezký."}, 20)
+	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> co to je", time.Time{}))
+	pending := a.history[0].MediaNote
+	close(describe)
+	if pending == nil {
+		t.Fatal("history lost the description that was still being written")
+	}
+	<-pending.Ready
+	a.handleMessage(context.Background(), guildMsg("102", "u2", "jacky32", "<@bot> fakt", time.Time{}))
+
+	if len(rec.requests) != 3 {
+		t.Fatalf("%d chat requests, want 3", len(rec.requests))
+	}
+	bare := "jacky32 (<@u2>): @Vespra koukej [image]"
+	if second := rec.requests[1]; !strings.Contains(second[0], `"image_url"`) || second[1] != bare {
+		t.Errorf("second turn got %.300q, want the image itself and the message without a note", second)
+	}
+	if got, want := rec.requests[2][1], bare+"\n"+mediaDescriptionLabel+"Guláš v menze.]"; got != want {
+		t.Errorf("third turn got %q, want %q", got, want)
+	}
+}
+
+func TestNextTurnWaitsForDescriptionOfImageItCannotSee(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, seesImagesModelList, nil,
+		`{"role":"assistant","content":"Hezký."}`, `{"role":"assistant","content":"Guláš."}`)
+	describeImagesWith(t, a, func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"Guláš v menze."}}]}`)
+	})
+
+	a.handleMessage(context.Background(), imageMsg(a))
+	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> co to je", time.Time{}))
+
+	want := "jacky32 (<@u2>): @Vespra koukej [image]\n" + mediaDescriptionLabel + "Guláš v menze.]"
+	if len(rec.requests) != 2 || rec.requests[1][0] != want {
+		t.Errorf("model got %q, want the second turn to start with %q", rec.requests, want)
+	}
+}

@@ -28,6 +28,16 @@ type Message struct {
 	ToolCallID   string        `json:"tool_call_id,omitempty"`
 	ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
 	Refusal      string        `json:"-"` // set only on API responses; never sent back
+	MediaNote    *MediaNote    `json:"-"`
+}
+
+// MediaNote is a description of a message's images that is written in the
+// background and is not in the message's content yet. Text may be read only
+// after Ready is closed; it is empty when the description failed.
+type MediaNote struct {
+	SourceURLs []string
+	Ready      chan struct{}
+	Text       string
 }
 
 // MarshalJSON serializes content as a string when no image parts are present,

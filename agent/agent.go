@@ -807,6 +807,10 @@ func (a *ChannelAgent) run(ctx context.Context) {
 			resetIdleTimer()
 
 		case <-idleTimer.C:
+			if a.extractionRunning.Load() {
+				idleTimer.Reset(idleTimeout)
+				continue
+			}
 			drainCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			flush(drainCtx)
@@ -1090,9 +1094,6 @@ type turnParams struct {
 	maxIter         int    // override cfg.Agent.MaxToolIterations; 0 = use config default
 	addressed       bool   // true when the user directly @mentioned the bot
 	directedAtOther bool   // true when the message targets a specific other user (not the bot); zero-value (false) is safe for internal paths
-	// mediaDescription waits for the vision model's description of media the
-	// main model saw directly; nil when there is none. See prepareMedia.
-	mediaDescription func() string
 	// earlierMedia goes to the model in front of llmMsgs and never enters
 	// history; nil when there is none. Next to the newest message it drew a
 	// text-only model away from that message.
@@ -1155,54 +1156,62 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	}
 
 	earlierMedia := a.startEarlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), recent, botID, botName, msg.ReferencedMessage)
-	mediaDescription := a.prepareMedia(ctx, cfg, &userMsg)
+	a.prepareMedia(ctx, cfg, &userMsg)
 	systemPrompt := a.buildSystemPrompt(cfg, mode, msg.ChannelID, <-memories, botName, addressed, directedAtOther)
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
 	copy(llmMsgs, a.history)
 	llmMsgs = append(llmMsgs, userMsg)
 
 	a.processTurn(ctx, cfg, turnParams{
-		mode:             mode,
-		systemPrompt:     systemPrompt,
-		sendFn:           sendFn,
-		reg:              reg,
-		llmMsgs:          llmMsgs,
-		earlierMedia:     <-earlierMedia,
-		lastMessageID:    msg.ID,
-		userMsgText:      messageLine(msg.Message, botID, botName),
-		addressed:        addressed,
-		directedAtOther:  directedAtOther,
-		mediaDescription: mediaDescription,
+		mode:            mode,
+		systemPrompt:    systemPrompt,
+		sendFn:          sendFn,
+		reg:             reg,
+		llmMsgs:         llmMsgs,
+		earlierMedia:    <-earlierMedia,
+		lastMessageID:   msg.ID,
+		userMsgText:     messageLine(msg.Message, botID, botName),
+		addressed:       addressed,
+		directedAtOther: directedAtOther,
 	})
 }
 
-// prepareMedia readies the media in msg for the main model. A main model that
-// sees images keeps them in msg for the whole turn, and the vision model
-// describes them in the background so history can keep what they showed. The
-// returned function waits for that description; it is nil when there is none
-// to wait for. Media the main model cannot see (videos, or images for a
-// text-only model) is replaced by the vision model's description before the
-// turn.
-func (a *ChannelAgent) prepareMedia(ctx context.Context, cfg *config.Config, msg *llm.Message) func() string {
+func (a *ChannelAgent) prepareMedia(ctx context.Context, cfg *config.Config, msg *llm.Message) {
 	if !hasMediaParts(msg.ContentParts) {
-		return nil
+		return
 	}
 	describe := describesMedia(cfg)
 	seesImages := a.llm.SeesImages(ctx, a.chatOptions())
 	if seesImages && !hasVideoParts(msg.ContentParts) {
-		if !describe {
-			return nil
+		if describe {
+			msg.MediaNote = a.startMediaNote(ctx, cfg, slices.Clone(msg.ContentParts))
 		}
-		parts := slices.Clone(msg.ContentParts)
-		done := make(chan string, 1)
-		go func() { done <- a.describeMedia(ctx, cfg, parts) }()
-		return sync.OnceValue(func() string { return <-done })
+		return
 	}
 	if describe {
 		a.annotateMediaDescription(ctx, cfg, msg)
 		stripMediaParts(msg, seesImages)
 	}
-	return nil
+}
+
+func (a *ChannelAgent) startMediaNote(ctx context.Context, cfg *config.Config, parts []llm.ContentPart) *llm.MediaNote {
+	note := &llm.MediaNote{SourceURLs: imageSources(parts), Ready: make(chan struct{})}
+	go func() {
+		defer close(note.Ready)
+		note.Text = a.describeMedia(ctx, cfg, parts)
+	}()
+	return note
+}
+
+func imageSources(parts []llm.ContentPart) []string {
+	var sources []string
+	for _, p := range parts {
+		if p.ImageURL != nil {
+			withoutSignature, _, _ := strings.Cut(p.ImageURL.SourceURL, "?")
+			sources = append(sources, withoutSignature)
+		}
+	}
+	return sources
 }
 
 // hasMediaParts reports whether parts contains at least one image or video part.
@@ -1248,25 +1257,55 @@ func stripMediaParts(msg *llm.Message, keepImages bool) {
 	msg.ContentParts = append(parts, images...)
 }
 
-// forgetMedia turns messages that still carry media into plain text, so
-// history keeps no base64 blobs. description, when set, returns the vision
-// model's description of the media the main model saw during the turn, and
-// that description stays in history in place of the media. Without one, a
-// note keeps later turns from inventing what the media showed.
-func forgetMedia(msgs []llm.Message, description func() string) {
+func forgetMedia(msgs []llm.Message) {
 	for i := range msgs {
 		if !hasMediaParts(msgs[i].ContentParts) {
 			continue
 		}
 		stripMediaParts(&msgs[i], false)
-		note := mediaGoneNote
-		if description != nil {
-			if desc := description(); desc != "" {
-				note = mediaDescriptionLabel + desc + "]"
-			}
+		if msgs[i].MediaNote == nil {
+			appendMediaNote(&msgs[i], "")
 		}
-		msgs[i].Content = strings.TrimSpace(msgs[i].Content + "\n" + note)
 	}
+}
+
+func appendMediaNote(msg *llm.Message, description string) {
+	note := mediaGoneNote
+	if description != "" {
+		note = mediaDescriptionLabel + description + "]"
+	}
+	msg.Content = strings.TrimSpace(msg.Content + "\n" + note)
+}
+
+func addMediaNotes(msgs []llm.Message, visibleSources []string) {
+	for i := range msgs {
+		note := msgs[i].MediaNote
+		if note == nil || hasMediaParts(msgs[i].ContentParts) {
+			continue
+		}
+		stillVisible := !slices.ContainsFunc(note.SourceURLs, func(source string) bool { return !slices.Contains(visibleSources, source) })
+		select {
+		case <-note.Ready:
+		default:
+			if stillVisible {
+				continue
+			}
+			<-note.Ready
+		}
+		appendMediaNote(&msgs[i], note.Text)
+		msgs[i].MediaNote = nil
+	}
+}
+
+func visibleImageSources(tp turnParams) []string {
+	var sources []string
+	if tp.earlierMedia != nil {
+		sources = imageSources(tp.earlierMedia.ContentParts)
+	}
+	for _, m := range tp.llmMsgs {
+		sources = append(sources, imageSources(m.ContentParts)...)
+	}
+	return sources
 }
 
 // describeMedia asks the vision model to describe the media in parts and
@@ -1428,7 +1467,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		attached = append(attached, m.Message, m.ReferencedMessage)
 	}
 	earlierMedia := a.startEarlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
-	mediaDescription := a.prepareMedia(ctx, cfg, &combinedUserMsg)
+	a.prepareMedia(ctx, cfg, &combinedUserMsg)
 	systemPrompt := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed, allDirectedAtOther)
 
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
@@ -1441,17 +1480,16 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 
 	a.processTurn(ctx, cfg, turnParams{
-		mode:             mode,
-		systemPrompt:     systemPrompt,
-		sendFn:           sendFn,
-		reg:              reg,
-		llmMsgs:          llmMsgs,
-		earlierMedia:     <-earlierMedia,
-		lastMessageID:    lastMsg.ID,
-		userMsgText:      strings.Join(userLogLines, "\n"),
-		addressed:        anyAddressed,
-		directedAtOther:  allDirectedAtOther,
-		mediaDescription: mediaDescription,
+		mode:            mode,
+		systemPrompt:    systemPrompt,
+		sendFn:          sendFn,
+		reg:             reg,
+		llmMsgs:         llmMsgs,
+		earlierMedia:    <-earlierMedia,
+		lastMessageID:   lastMsg.ID,
+		userMsgText:     strings.Join(userLogLines, "\n"),
+		addressed:       anyAddressed,
+		directedAtOther: allDirectedAtOther,
 	})
 }
 
@@ -1981,6 +2019,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	if tp.maxIter > 0 {
 		maxIter = tp.maxIter
 	}
+	addMediaNotes(tp.llmMsgs, visibleImageSources(tp))
 	turnStart := len(tp.llmMsgs)
 
 	var toolCalls []toolCallRecord
@@ -2195,7 +2234,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "assistant", Content: answer})
 		}
 	}
-	forgetMedia(tp.llmMsgs, tp.mediaDescription)
+	forgetMedia(tp.llmMsgs)
 	if len(tp.llmMsgs) > cfg.Agent.HistoryLimit {
 		tp.llmMsgs = tp.llmMsgs[len(tp.llmMsgs)-cfg.Agent.HistoryLimit:]
 	}
@@ -2273,6 +2312,7 @@ func (a *ChannelAgent) runMemoryExtraction(ctx context.Context, history []llm.Me
 		defer a.extractionWg.Done()
 		defer a.extractionRunning.Store(false)
 
+		addMediaNotes(snapshot, nil)
 		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 
