@@ -174,7 +174,7 @@ func (s *Store) Exists(ctx context.Context, id int64) (bool, error) {
 	return n > 0, nil
 }
 
-// Finish moves a fired task to its next run. A one-shot task gets a retry time
+// Finish moves a due task to its next run. A one-shot task gets a retry time
 // instead of being deleted: the channel agent deletes it once it has run, so a
 // restart while it waits in the agent's queue does not lose it.
 func (s *Store) Finish(ctx context.Context, task Task, now time.Time) error {
@@ -193,6 +193,9 @@ func (s *Store) Finish(ctx context.Context, task Task, now time.Time) error {
 	return nil
 }
 
+// Run fires due tasks until ctx is done. The next run is saved before a task
+// fires, so a failed write delays the task instead of repeating it every second.
+// fire returns false to drop the task.
 func (s *Store) Run(ctx context.Context, fire func(context.Context, Task) bool) {
 	now := time.Now()
 	tasks, err := s.Due(ctx, now)
@@ -218,17 +221,19 @@ func (s *Store) Run(ctx context.Context, fire func(context.Context, Task) bool) 
 			slog.Warn("load due scheduled tasks", "error", err)
 		}
 		for _, task := range tasks {
+			if err := s.Finish(ctx, task, time.Now()); err != nil {
+				slog.Warn("postpone scheduled task until its next run can be saved", "error", err, "task_id", task.ID)
+				continue
+			}
 			keep := fire(ctx, task)
 			if ctx.Err() != nil {
 				return
 			}
 			if keep {
-				err = s.Finish(ctx, task, time.Now())
-			} else {
-				err = s.Cancel(ctx, task.ServerID, task.ID)
+				continue
 			}
-			if err != nil {
-				slog.Warn("finish scheduled task", "error", err, "task_id", task.ID)
+			if err := s.Cancel(ctx, task.ServerID, task.ID); err != nil {
+				slog.Warn("drop scheduled task", "error", err, "task_id", task.ID)
 			}
 		}
 		select {
