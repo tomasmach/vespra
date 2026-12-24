@@ -498,7 +498,7 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
-		slog.Debug("llm request", "url", url, "body", withToolNamesOnly(bodyForLog(data), body))
+		slog.Debug("llm request", "url", url, "body", withoutRepeatedPrompt(withToolNamesOnly(bodyForLog(data), body), body))
 	}
 
 	var lastErr error
@@ -599,6 +599,28 @@ func withToolNamesOnly(logged string, body any) string {
 		return logged
 	}
 	return strings.Replace(logged, `"tools":`+string(definitions), `"tools":`+string(namesJSON), 1)
+}
+
+// withoutRepeatedPrompt replaces the system prompt in logged, the JSON of body,
+// by its size when the last message is a tool result. Such a request continues
+// a turn whose first request logged the same prompt in full.
+func withoutRepeatedPrompt(logged string, body any) string {
+	fields, _ := body.(map[string]any)
+	messages, _ := fields["messages"].([]Message)
+	if len(messages) == 0 || messages[0].Role != "system" || messages[len(messages)-1].Role != "tool" {
+		return logged
+	}
+	short := messages[0]
+	short.Content = fmt.Sprintf("[%d bytes, same as in the first request of this turn]", len(short.Content))
+	promptJSON, err := json.Marshal(messages[0])
+	if err != nil {
+		return logged
+	}
+	shortJSON, err := json.Marshal(short)
+	if err != nil {
+		return logged
+	}
+	return strings.Replace(logged, `"messages":[`+string(promptJSON), `"messages":[`+string(shortJSON), 1)
 }
 
 // messagesHaveImages reports whether any message contains image content parts.
