@@ -11,6 +11,7 @@ import (
 
 	"github.com/tomasmach/vespra/config"
 	"github.com/tomasmach/vespra/memory"
+	"github.com/tomasmach/vespra/tools"
 )
 
 var manageGuildPerm = int64(discordgo.PermissionManageGuild)
@@ -166,14 +167,28 @@ func RegisterCommands(s *discordgo.Session, guildID string) {
 }
 
 // respondEphemeral sends an ephemeral (only-visible-to-invoker) reply to an interaction.
+// What does not fit in one Discord message follows in further ephemeral messages.
 func respondEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
-	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+	parts := tools.SplitMessage(content, 2000)
+	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{
-			Content: content,
+			Content: parts[0],
 			Flags:   discordgo.MessageFlagsEphemeral,
 		},
-	})
+	}); err != nil {
+		slog.Error("reply to interaction", "error", err, "server_id", i.GuildID)
+		return
+	}
+	for _, part := range parts[1:] {
+		if _, err := s.FollowupMessageCreate(i.Interaction, true, &discordgo.WebhookParams{
+			Content: part,
+			Flags:   discordgo.MessageFlagsEphemeral,
+		}); err != nil {
+			slog.Error("send rest of interaction reply", "error", err, "server_id", i.GuildID)
+			return
+		}
+	}
 }
 
 func subcommandData(i *discordgo.InteractionCreate) (string, []*discordgo.ApplicationCommandInteractionDataOption) {
