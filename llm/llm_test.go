@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -831,7 +832,7 @@ func TestChatReturnsResponseMetadata(t *testing.T) {
 				"native_finish_reason": "max_output_tokens",
 				"message": {"role": "assistant", "content": null, "refusal": "I can't help with that."}
 			}],
-			"usage": {"prompt_tokens": 900, "completion_tokens": 1024, "completion_tokens_details": {"reasoning_tokens": 1024}}
+			"usage": {"prompt_tokens": 900, "prompt_tokens_details": {"cached_tokens": 640}, "completion_tokens": 1024, "completion_tokens_details": {"reasoning_tokens": 1024}}
 		}`))
 	}))
 	t.Cleanup(srv.Close)
@@ -849,6 +850,9 @@ func TestChatReturnsResponseMetadata(t *testing.T) {
 	}
 	if choice.GenerationID != "gen-123" || choice.Provider != "OpenAI" || choice.Usage.CompletionTokensDetails.ReasoningTokens != 1024 {
 		t.Errorf("unexpected metadata: id=%q provider=%q usage=%+v", choice.GenerationID, choice.Provider, choice.Usage)
+	}
+	if attrs := fmt.Sprintln(choice.LogAttrs()...); !strings.Contains(attrs, "cached_tokens 640") {
+		t.Errorf("log attributes = %s, want the cached tokens", attrs)
 	}
 }
 

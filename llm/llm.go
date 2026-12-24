@@ -127,7 +127,10 @@ type ChatResponse struct {
 }
 
 type Usage struct {
-	PromptTokens            int `json:"prompt_tokens"`
+	PromptTokens        int `json:"prompt_tokens"`
+	PromptTokensDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
 	CompletionTokens        int `json:"completion_tokens"`
 	CompletionTokensDetails struct {
 		ReasoningTokens int `json:"reasoning_tokens"`
@@ -160,6 +163,7 @@ func (c Choice) LogAttrs() []any {
 		"refusal", c.Message.Refusal,
 		"error", string(c.Error),
 		"prompt_tokens", c.Usage.PromptTokens,
+		"cached_tokens", c.Usage.PromptTokensDetails.CachedTokens,
 		"completion_tokens", c.Usage.CompletionTokens,
 		"reasoning_tokens", c.Usage.CompletionTokensDetails.ReasoningTokens,
 	}
