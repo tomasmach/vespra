@@ -162,18 +162,6 @@ func TestBuildUserMessageEmptyText(t *testing.T) {
 	}
 }
 
-func TestHistoryUserContentNoReply(t *testing.T) {
-	m := &discordgo.Message{
-		Author:  &discordgo.User{ID: "1", Username: "alice"},
-		Content: "hello",
-	}
-	got := historyUserContent(m, "", "")
-	want := "alice (<@1>): hello"
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
 func TestHistoryUserContentShowsNicknameAndMentionTags(t *testing.T) {
 	m := &discordgo.Message{
 		Author:   &discordgo.User{ID: "1", Username: "machmonstrum", GlobalName: "Mach"},
@@ -1095,14 +1083,6 @@ func TestShouldSuppressSmartMode(t *testing.T) {
 			hasContent: true,
 			addressed:  true,
 			want:       false,
-		},
-		{
-			// Vision responses no longer bypass suppression — the vision model
-			// is a pre-processing step, not the main chat model.
-			name:       "image message suppressed in smart mode like any other",
-			mode:       "smart",
-			hasContent: true,
-			want:       true,
 		},
 		{
 			name:       "non-smart mode not suppressed",

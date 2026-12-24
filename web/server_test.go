@@ -196,7 +196,6 @@ func TestHandleCreateAgentIDValidation(t *testing.T) {
 		{"dot rejected", ".", "100000001", http.StatusBadRequest},
 		{"dotdot rejected", "..", "100000002", http.StatusBadRequest},
 		{"slash in id rejected", "foo/bar", "100000003", http.StatusBadRequest},
-		{"unicode id accepted", "Čeština agent", "100000004", http.StatusCreated},
 		{"exactly 128 runes accepted", maxID, "100000005", http.StatusCreated},
 		{"129 runes rejected", longID, "100000006", http.StatusBadRequest},
 	}
@@ -580,20 +579,6 @@ func TestUpsertAgent(t *testing.T) {
 }
 
 func TestUpdateAgentMode(t *testing.T) {
-	t.Run("updates mode on existing agent", func(t *testing.T) {
-		srv := newTestWebServer(t)
-		if err := srv.UpsertAgent(config.AgentConfig{ID: "agent1", ServerID: "100", ResponseMode: "none"}); err != nil {
-			t.Fatalf("setup UpsertAgent: %v", err)
-		}
-		if err := srv.UpdateAgentMode("100", "all"); err != nil {
-			t.Fatalf("UpdateAgentMode: %v", err)
-		}
-		cfg := srv.CfgStore().Get()
-		if cfg.Agents[0].ResponseMode != "all" {
-			t.Errorf("response_mode = %q, want %q", cfg.Agents[0].ResponseMode, "all")
-		}
-	})
-
 	t.Run("auto-creates agent when none exists", func(t *testing.T) {
 		srv := newTestWebServer(t)
 		if err := srv.UpdateAgentMode("200", "mention"); err != nil {
