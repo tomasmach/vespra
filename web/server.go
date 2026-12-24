@@ -46,7 +46,7 @@ type Server struct {
 func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Router, logStore *logstore.Store) *Server {
 	s := &Server{
 		cfgStore: cfgStore,
-		cfgPath:  cfgPath,
+		cfgPath:  absPath(cfgPath),
 		router:   router,
 		logStore: logStore,
 	}
@@ -113,6 +113,16 @@ func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Rout
 	s.shutdown = ctx.Done()
 	s.httpServer.RegisterOnShutdown(cancel)
 	return s
+}
+
+// absPath returns path as an absolute path, or unchanged when the working
+// directory is unknown.
+func absPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	return abs
 }
 
 func (s *Server) Start() error {
@@ -931,7 +941,7 @@ func (s *Server) handleListAgentSouls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agent := cfg.Agents[idx]
-	activePath := config.ExpandPath(agent.SoulFile)
+	activePath := absPath(config.ExpandPath(agent.SoulFile))
 	soulDir, ok := s.requireAgentSoulDir(w, id)
 	if !ok {
 		return
@@ -1132,7 +1142,7 @@ func (s *Server) handleDeleteAgentSoulByName(w http.ResponseWriter, r *http.Requ
 	}
 
 	// If the deleted soul was the active one, clear the soul_file from config to avoid a dangling reference.
-	if config.ExpandPath(agents[agentIdx].SoulFile) == soulPath {
+	if absPath(config.ExpandPath(agents[agentIdx].SoulFile)) == soulPath {
 		newAgents := slices.Clone(agents)
 		newAgents[agentIdx].SoulFile = ""
 		if err := s.writeAgents(newAgents); err != nil {
