@@ -202,3 +202,36 @@ func TestRunFiresOnceWhenNextRunCannotBeSaved(t *testing.T) {
 		})
 	}
 }
+
+func TestRunSurvivesFailedFirstQuery(t *testing.T) {
+	store := openTestStore(t)
+	oneShot := setDue(t, store, createTask(t, store, "server", ""), time.Now().Add(-time.Hour))
+	setDue(t, store, createTask(t, store, "server", "0 9 * * *"), time.Now().Add(-time.Hour))
+	if _, err := store.db.Exec(`ALTER TABLE tasks RENAME TO unavailable`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fired := make(chan Task, 10)
+	go store.Run(ctx, func(_ context.Context, task Task) bool {
+		fired <- task
+		return true
+	})
+	time.Sleep(500 * time.Millisecond)
+	if _, err := store.db.Exec(`ALTER TABLE unavailable RENAME TO tasks`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case task := <-fired:
+		if task.ID != oneShot.ID {
+			t.Errorf("fired task %d, want the one-shot task %d", task.ID, oneShot.ID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduler stopped after its first query failed")
+	}
+	select {
+	case task := <-fired:
+		t.Errorf("also fired %+v, want the missed recurring run skipped", task)
+	case <-time.After(1500 * time.Millisecond):
+	}
+}
