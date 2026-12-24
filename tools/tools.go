@@ -104,6 +104,10 @@ type SendFunc func(content string) error
 // ReactFunc adds an emoji reaction to the triggering message.
 type ReactFunc func(emoji string) error
 
+// userTagRe finds the ID in a user tag like <@123>, also inside the
+// "Name (<@123>)" form in which the model sees people.
+var userTagRe = regexp.MustCompile(`<@!?(\d+)>`)
+
 type memorySaveTool struct {
 	store          *memory.Store
 	serverID       string
@@ -137,9 +141,15 @@ func (t *memorySaveTool) Call(ctx context.Context, args json.RawMessage) (string
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", err
 	}
+	if strings.TrimSpace(p.Content) == "" {
+		return "Error: content is required", nil
+	}
 	importance := 0.5
 	if p.Importance != nil {
-		importance = *p.Importance
+		importance = min(max(*p.Importance, 0), 1)
+	}
+	if m := userTagRe.FindStringSubmatch(p.UserID); m != nil {
+		p.UserID = m[1]
 	}
 	result, err := t.store.Save(ctx, p.Content, t.serverID, p.UserID, "", importance, t.dedupThreshold)
 	if err != nil {
