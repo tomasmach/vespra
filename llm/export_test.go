@@ -17,3 +17,11 @@ func SetExplabsBaseURL(c *Client, url string) func() {
 	c.explabsBaseURL = url
 	return func() { c.explabsBaseURL = orig }
 }
+
+// SetFailedLookupMemory overrides failedLookupMemory for the duration of a test
+// and returns a restore function to be called via t.Cleanup.
+func SetFailedLookupMemory(d time.Duration) func() {
+	orig := failedLookupMemory
+	failedLookupMemory = d
+	return func() { failedLookupMemory = orig }
+}

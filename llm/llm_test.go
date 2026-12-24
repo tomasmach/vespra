@@ -806,6 +806,66 @@ func TestLookUpImageSupportCoversEveryAgent(t *testing.T) {
 	}
 }
 
+func TestSeesImagesRemembersFailedLookup(t *testing.T) {
+	t.Cleanup(llm.SetFailedLookupMemory(300 * time.Millisecond))
+	var lookups atomic.Int32
+	var recovered atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lookups.Add(1)
+		if !recovered.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Write([]byte(`{"data":[{"id":"test-model","architecture":{"input_modalities":["image"]}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	client := clientWithBaseURL(t, srv.URL)
+	ctx := context.Background()
+
+	if client.SeesImages(ctx, nil) || client.SeesImages(ctx, nil) {
+		t.Error("expected a failed lookup to count as no image input")
+	}
+	if n := lookups.Load(); n != 1 {
+		t.Errorf("%d lookups, want the failure remembered", n)
+	}
+	recovered.Store(true)
+	time.Sleep(310 * time.Millisecond)
+	if !client.SeesImages(ctx, nil) {
+		t.Error("expected the recovered server to be noticed")
+	}
+}
+
+func TestSeesImagesSharesOneLookup(t *testing.T) {
+	var lookups atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lookups.Add(1)
+		<-release
+		w.Write([]byte(`{"data":[{"id":"test-model","architecture":{"input_modalities":["image"]}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	client := clientWithBaseURL(t, srv.URL)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if client.SeesImages(cancelled, nil) {
+		t.Error("expected a cancelled caller to get no")
+	}
+	answers := make(chan bool)
+	for range 3 {
+		go func() { answers <- client.SeesImages(context.Background(), nil) }()
+	}
+	close(release)
+	for range 3 {
+		if !<-answers {
+			t.Error("expected the shared lookup to reach every caller")
+		}
+	}
+	if n := lookups.Load(); n != 1 {
+		t.Errorf("%d lookups, want 1", n)
+	}
+}
+
 func TestDescribeMediaUsesVisionModelWhenMainModelSeesImages(t *testing.T) {
 	srv, _, bodies := imageModelServer(t)
 	client := newTestClientWithConfig(t, &config.Config{LLM: config.LLMConfig{
