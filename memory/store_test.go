@@ -396,6 +396,25 @@ func TestRecallRespectsSimThreshold(t *testing.T) {
 	}
 }
 
+func TestRecallNegativeTopNReturnsMemories(t *testing.T) {
+	store := newTestStore(t, fakeEmbeddingServer(t, 4))
+	ctx := context.Background()
+
+	for _, content := range []string{"Tomas likes hiking", "Tomas has a dog"} {
+		if _, err := store.Save(ctx, content, "srv1", "user1", "", 0.5, 0); err != nil {
+			t.Fatalf("Save() error: %v", err)
+		}
+	}
+
+	rows, err := store.Recall(ctx, "hiking", "srv1", -1, 0)
+	if err != nil {
+		t.Fatalf("Recall() error: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Errorf("expected both memories, got %d", len(rows))
+	}
+}
+
 func TestKeywordSearchMatchesAnyQueryWord(t *testing.T) {
 	store := newTestStore(t, nil)
 	ctx := context.Background()
