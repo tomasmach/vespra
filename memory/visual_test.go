@@ -3,37 +3,11 @@ package memory
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"testing"
-
-	"github.com/tomasmach/vespra/config"
-	"github.com/tomasmach/vespra/llm"
 )
 
-func newTestVisualStore(t *testing.T) *Store {
-	t.Helper()
-	embSrv := fakeEmbeddingServer(t, 4)
-	cfg := &config.Config{
-		LLM: config.LLMConfig{
-			ExplabsKey:            "test",
-			EmbeddingModel:        "test-embed",
-			RequestTimeoutSeconds: 5,
-			BaseURL:               embSrv.URL,
-		},
-		Memory: config.MemoryConfig{DBPath: filepath.Join(t.TempDir(), "memory.db")},
-	}
-	cfgStore := config.NewStoreFromConfig(cfg)
-	llmClient := llm.New(cfgStore)
-	store, err := New(&cfg.Memory, llmClient)
-	if err != nil {
-		t.Fatalf("New() error: %v", err)
-	}
-	t.Cleanup(func() { store.db.Close() })
-	return store
-}
-
 func TestSaveVisualMemoryPersistsFileAndMetadata(t *testing.T) {
-	store := newTestVisualStore(t)
+	store := newTestStore(t, nil)
 	ctx := context.Background()
 
 	result, err := store.SaveVisual(ctx, VisualSaveOptions{
@@ -69,7 +43,7 @@ func TestSaveVisualMemoryPersistsFileAndMetadata(t *testing.T) {
 }
 
 func TestSaveVisualMemoryDedupesByHashAndCapsPerLabel(t *testing.T) {
-	store := newTestVisualStore(t)
+	store := newTestStore(t, nil)
 	ctx := context.Background()
 
 	first, err := store.SaveVisual(ctx, VisualSaveOptions{
@@ -116,7 +90,7 @@ func TestSaveVisualMemoryDedupesByHashAndCapsPerLabel(t *testing.T) {
 }
 
 func TestForgetVisualHidesAndRemovesFile(t *testing.T) {
-	store := newTestVisualStore(t)
+	store := newTestStore(t, nil)
 	ctx := context.Background()
 
 	result, err := store.SaveVisual(ctx, VisualSaveOptions{

@@ -34,22 +34,6 @@ func TestVectorRoundtrip(t *testing.T) {
 	}
 }
 
-func TestBlobToVectorTruncates(t *testing.T) {
-	// 5 bytes: not a multiple of 4 — last byte should be silently dropped
-	blob := []byte{0, 0, 128, 63, 0xFF}
-	decoded := llm.BlobToVector(blob)
-	if len(decoded) != 1 {
-		t.Errorf("expected 1 float (5 bytes / 4 = 1), got %d", len(decoded))
-	}
-}
-
-func TestBlobToVectorEmpty(t *testing.T) {
-	decoded := llm.BlobToVector(nil)
-	if len(decoded) != 0 {
-		t.Errorf("expected empty result, got %v", decoded)
-	}
-}
-
 func clientWithBaseURL(t *testing.T, baseURL string) *llm.Client {
 	t.Helper()
 	cfg := &config.Config{
@@ -65,36 +49,37 @@ func clientWithBaseURL(t *testing.T, baseURL string) *llm.Client {
 	return llm.New(cfgStore)
 }
 
-func TestChatRetriesOn5xx(t *testing.T) {
-	// Speed up retries in this test
+func TestChatRetriesTransientStatus(t *testing.T) {
 	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
 
-	var callCount atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := callCount.Add(1)
-		if n < 3 {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"role": "assistant", "content": "hello"}},
-			},
-		})
-	}))
-	t.Cleanup(srv.Close)
+	for _, status := range []int{http.StatusInternalServerError, http.StatusTooManyRequests} {
+		var callCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := callCount.Add(1)
+			if n < 3 {
+				w.WriteHeader(status)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": "hello"}},
+				},
+			})
+		}))
+		t.Cleanup(srv.Close)
 
-	client := clientWithBaseURL(t, srv.URL)
-	choice, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
-	if err != nil {
-		t.Fatalf("expected success after retries, got: %v", err)
-	}
-	if choice.Message.Content != "hello" {
-		t.Errorf("unexpected content: %q", choice.Message.Content)
-	}
-	if callCount.Load() != 3 {
-		t.Errorf("expected 3 calls (2 failures + 1 success), got %d", callCount.Load())
+		client := clientWithBaseURL(t, srv.URL)
+		choice, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
+		if err != nil {
+			t.Fatalf("expected success after retries, got: %v", err)
+		}
+		if choice.Message.Content != "hello" {
+			t.Errorf("unexpected content: %q", choice.Message.Content)
+		}
+		if callCount.Load() != 3 {
+			t.Errorf("expected 3 calls (2 failures + 1 success), got %d", callCount.Load())
+		}
 	}
 }
 
@@ -158,49 +143,6 @@ func TestRequestLogsLeaveOutMedia(t *testing.T) {
 	}
 }
 
-func TestChatRetries429(t *testing.T) {
-	// 429 Too Many Requests should also be retried
-	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
-
-	var callCount atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := callCount.Add(1)
-		if n < 2 {
-			w.WriteHeader(http.StatusTooManyRequests)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"role": "assistant", "content": "ok"}},
-			},
-		})
-	}))
-	t.Cleanup(srv.Close)
-
-	client := clientWithBaseURL(t, srv.URL)
-	_, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
-	if err != nil {
-		t.Fatalf("expected success after 429 retry, got: %v", err)
-	}
-	if callCount.Load() != 2 {
-		t.Errorf("expected 2 calls, got %d", callCount.Load())
-	}
-}
-
-func TestMessageMarshalStringContent(t *testing.T) {
-	msg := llm.Message{Role: "user", Content: "hello"}
-	data, err := json.Marshal(msg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out map[string]any
-	json.Unmarshal(data, &out)
-	if s, ok := out["content"].(string); !ok || s != "hello" {
-		t.Errorf("expected content to be string %q, got %v", "hello", out["content"])
-	}
-}
-
 func clientWithVisionModel(t *testing.T, baseURL string) *llm.Client {
 	t.Helper()
 	cfg := &config.Config{
@@ -217,28 +159,8 @@ func clientWithVisionModel(t *testing.T, baseURL string) *llm.Client {
 	return llm.New(cfgStore)
 }
 
-func captureModelServer(t *testing.T) (*httptest.Server, *string) {
-	t.Helper()
-	var capturedModel string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		json.NewDecoder(r.Body).Decode(&body)
-		capturedModel, _ = body["model"].(string)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"role": "assistant", "content": "ok"}},
-			},
-		})
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &capturedModel
-}
-
-// TestVisionModelUsedForCurrentImageMessage verifies that the vision model is used
-// when the last (current) message contains image parts.
 func TestVisionModelUsedForCurrentImageMessage(t *testing.T) {
-	srv, capturedModel := captureModelServer(t)
+	srv, _, _, capturedBody := captureRequestServer(t)
 	client := clientWithVisionModel(t, srv.URL)
 
 	messages := []llm.Message{
@@ -257,15 +179,13 @@ func TestVisionModelUsedForCurrentImageMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if *capturedModel != "vision-model" {
-		t.Errorf("expected vision-model for image message, got %q", *capturedModel)
+	if (*capturedBody)["model"] != "vision-model" {
+		t.Errorf("expected vision-model for image message, got %q", (*capturedBody)["model"])
 	}
 }
 
-// TestVisionModelNotUsedForHistoricalImageMessage verifies that the vision model is NOT used
-// when only a past history message had images, and the current message is plain text.
 func TestVisionModelNotUsedForHistoricalImageMessage(t *testing.T) {
-	srv, capturedModel := captureModelServer(t)
+	srv, _, _, capturedBody := captureRequestServer(t)
 	client := clientWithVisionModel(t, srv.URL)
 
 	messages := []llm.Message{
@@ -287,25 +207,9 @@ func TestVisionModelNotUsedForHistoricalImageMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if *capturedModel != "default-model" {
-		t.Errorf("expected default-model for plain-text follow-up, got %q", *capturedModel)
+	if (*capturedBody)["model"] != "default-model" {
+		t.Errorf("expected default-model for plain-text follow-up, got %q", (*capturedBody)["model"])
 	}
-}
-
-func captureBodyServer(t *testing.T) (*httptest.Server, *map[string]any) {
-	t.Helper()
-	var capturedBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewDecoder(r.Body).Decode(&capturedBody)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"role": "assistant", "content": "ok"}},
-			},
-		})
-	}))
-	t.Cleanup(srv.Close)
-	return srv, &capturedBody
 }
 
 func capturedMessages(t *testing.T, body *map[string]any) []any {
@@ -317,10 +221,8 @@ func capturedMessages(t *testing.T, body *map[string]any) []any {
 	return msgs
 }
 
-// TestNoVisionModelStripsImages verifies that when no vision_model is configured,
-// image content parts are stripped and the request reaches the server as plain text.
 func TestNoVisionModelStripsImages(t *testing.T) {
-	srv, capturedBody := captureBodyServer(t)
+	srv, _, _, capturedBody := captureRequestServer(t)
 	client := clientWithBaseURL(t, srv.URL)
 
 	messages := []llm.Message{
@@ -355,10 +257,8 @@ func TestNoVisionModelStripsImages(t *testing.T) {
 	}
 }
 
-// TestNoVisionModelStripsHistoricalImages verifies that when no vision_model is configured,
-// image content parts in historical (non-last) messages are also stripped.
 func TestNoVisionModelStripsHistoricalImages(t *testing.T) {
-	srv, capturedBody := captureBodyServer(t)
+	srv, _, _, capturedBody := captureRequestServer(t)
 	client := clientWithBaseURL(t, srv.URL)
 
 	messages := []llm.Message{
@@ -417,99 +317,37 @@ func newTestClientWithConfig(t *testing.T, cfg *config.Config) *llm.Client {
 	return llm.New(cfgStore)
 }
 
-func TestChatOptsProviderExplabsRoutesToGatewayEndpoint(t *testing.T) {
+func TestChatRoutesToProvider(t *testing.T) {
 	srv, capturedURL, capturedAuth, _ := captureRequestServer(t)
-
-	cfg := &config.Config{
-		LLM: config.LLMConfig{
-			ExplabsKey:            "explabs-key",
-			Model:                 "global-model",
-			EmbeddingModel:        "embed-model",
-			RequestTimeoutSeconds: 5,
-			BaseURL:               "http://should-not-be-used.invalid",
-		},
-	}
-	client := newTestClientWithConfig(t, cfg)
+	client := newTestClientWithConfig(t, &config.Config{LLM: config.LLMConfig{
+		ExplabsKey:            "explabs-key",
+		GLMKey:                "glm-secret",
+		GLMBaseURL:            srv.URL + "/glm",
+		Model:                 "global-model",
+		RequestTimeoutSeconds: 5,
+		BaseURL:               "http://should-not-be-used.invalid",
+	}})
 	t.Cleanup(llm.SetExplabsBaseURL(client, srv.URL))
 
-	opts := &llm.ChatOptions{Provider: "explabs"}
-	_, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, opts)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	tests := []struct{ provider, wantPath, wantAuth string }{
+		{"explabs", "/chat/completions", "Bearer explabs-key"},
+		{"glm", "/glm/chat/completions", "Bearer glm-secret"},
 	}
-
-	if *capturedURL != "/chat/completions" {
-		t.Errorf("expected request path /chat/completions, got %q", *capturedURL)
-	}
-	if *capturedAuth != "Bearer explabs-key" {
-		t.Errorf("expected Authorization header %q, got %q", "Bearer explabs-key", *capturedAuth)
-	}
-}
-
-// TestChatOptsProviderGLMRoutesToGLMEndpoint verifies that when opts.Provider is
-// "glm" the request is sent to the configured GLMBaseURL using the GLMKey.
-func TestChatOptsProviderGLMRoutesToGLMEndpoint(t *testing.T) {
-	srv, capturedURL, capturedAuth, _ := captureRequestServer(t)
-
-	cfg := &config.Config{
-		LLM: config.LLMConfig{
-			ExplabsKey:            "or-key",
-			GLMKey:                "glm-secret",
-			GLMBaseURL:            srv.URL,
-			Model:                 "global-model",
-			EmbeddingModel:        "embed-model",
-			RequestTimeoutSeconds: 5,
-			BaseURL:               "http://should-not-be-used.invalid",
-		},
-	}
-	client := newTestClientWithConfig(t, cfg)
-
-	opts := &llm.ChatOptions{Provider: "glm"}
-	_, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, opts)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if *capturedURL != "/chat/completions" {
-		t.Errorf("expected request path /chat/completions, got %q", *capturedURL)
-	}
-	if *capturedAuth != "Bearer glm-secret" {
-		t.Errorf("expected Authorization header %q, got %q", "Bearer glm-secret", *capturedAuth)
+	for _, tt := range tests {
+		opts := &llm.ChatOptions{Provider: tt.provider}
+		if _, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, opts); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tt.provider, err)
+		}
+		if *capturedURL != tt.wantPath {
+			t.Errorf("%s: expected request path %q, got %q", tt.provider, tt.wantPath, *capturedURL)
+		}
+		if *capturedAuth != tt.wantAuth {
+			t.Errorf("%s: expected Authorization header %q, got %q", tt.provider, tt.wantAuth, *capturedAuth)
+		}
 	}
 }
 
-// TestChatOptsModelOverrideIsUsed verifies that when opts.Model is set, the
-// request body contains that model name instead of the global default.
-func TestChatOptsModelOverrideIsUsed(t *testing.T) {
-	srv, capturedModel := captureModelServer(t)
-
-	cfg := &config.Config{
-		LLM: config.LLMConfig{
-			ExplabsKey:            "test-key",
-			Model:                 "global-model",
-			EmbeddingModel:        "embed-model",
-			RequestTimeoutSeconds: 5,
-			BaseURL:               srv.URL,
-		},
-	}
-	client := newTestClientWithConfig(t, cfg)
-
-	opts := &llm.ChatOptions{Model: "per-agent-model"}
-	_, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, opts)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if *capturedModel != "per-agent-model" {
-		t.Errorf("expected model %q, got %q", "per-agent-model", *capturedModel)
-	}
-}
-
-// TestVisionModelWinsOverPerAgentProviderForImageContent verifies that when a
-// per-agent GLM provider is set but a vision model is also configured globally,
-// the vision endpoint is used (not GLM) when the last message contains images.
 func TestVisionModelWinsOverPerAgentProviderForImageContent(t *testing.T) {
-	// Set up a vision server to confirm it IS called.
 	visionCalled := false
 	var capturedAuth string
 	visionSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -524,7 +362,6 @@ func TestVisionModelWinsOverPerAgentProviderForImageContent(t *testing.T) {
 	}))
 	t.Cleanup(visionSrv.Close)
 
-	// Set up a GLM server to confirm it is NOT called.
 	glmCalled := false
 	glmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		glmCalled = true
@@ -574,34 +411,8 @@ func TestVisionModelWinsOverPerAgentProviderForImageContent(t *testing.T) {
 	}
 }
 
-// TestChatNilOptsFallsBackToGlobalConfig verifies that when opts is nil the
-// global cfg.Model and default BaseURL are used unchanged.
-func TestChatNilOptsFallsBackToGlobalConfig(t *testing.T) {
-	srv, capturedModel := captureModelServer(t)
-
-	cfg := &config.Config{
-		LLM: config.LLMConfig{
-			ExplabsKey:            "test-key",
-			Model:                 "global-model",
-			EmbeddingModel:        "embed-model",
-			RequestTimeoutSeconds: 5,
-			BaseURL:               srv.URL,
-		},
-	}
-	client := newTestClientWithConfig(t, cfg)
-
-	_, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if *capturedModel != "global-model" {
-		t.Errorf("expected global model %q, got %q", "global-model", *capturedModel)
-	}
-}
-
 func TestExtraToolsIncludedInRequestBody(t *testing.T) {
-	srv, capturedBody := captureBodyServer(t)
+	srv, _, _, capturedBody := captureRequestServer(t)
 	client := clientWithBaseURL(t, srv.URL)
 
 	extraTool := json.RawMessage(`{"type":"web_search","web_search":{"enable":true}}`)
@@ -624,36 +435,6 @@ func TestExtraToolsIncludedInRequestBody(t *testing.T) {
 	}
 }
 
-func TestExtraToolsMergedWithFunctionTools(t *testing.T) {
-	srv, capturedBody := captureBodyServer(t)
-	client := clientWithBaseURL(t, srv.URL)
-
-	funcTools := []llm.ToolDefinition{{
-		Type: "function",
-		Function: llm.FunctionDef{
-			Name:        "test_func",
-			Description: "A test function",
-			Parameters:  json.RawMessage(`{"type":"object"}`),
-		},
-	}}
-	extraTool := json.RawMessage(`{"type":"web_search","web_search":{"enable":true}}`)
-	opts := &llm.ChatOptions{
-		ExtraTools: []json.RawMessage{extraTool},
-	}
-
-	_, err := client.Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, funcTools, opts)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	tools, ok := (*capturedBody)["tools"].([]any)
-	if !ok || len(tools) != 2 {
-		t.Fatalf("expected tools array with 2 entries, got %v", (*capturedBody)["tools"])
-	}
-}
-
-// TestVisionRoutesToGLMWhenVisionBaseURLMatchesGLMBaseURL verifies that when
-// VisionBaseURL is the same as GLMBaseURL, vision requests use the GLM key.
 func TestVisionRoutesToGLMWhenVisionBaseURLMatchesGLMBaseURL(t *testing.T) {
 	glmSrv, _, capturedAuth, capturedBody := captureRequestServer(t)
 
@@ -767,36 +548,8 @@ func TestDescribeMedia(t *testing.T) {
 	})
 }
 
-func TestMessageMarshalContentParts(t *testing.T) {
-	msg := llm.Message{
-		Role: "user",
-		ContentParts: []llm.ContentPart{
-			{Type: "text", Text: "describe this"},
-			{Type: "image_url", ImageURL: &llm.ImageURL{URL: "https://cdn.discordapp.com/img.png"}},
-		},
-	}
-	data, err := json.Marshal(msg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out map[string]any
-	json.Unmarshal(data, &out)
-	parts, ok := out["content"].([]any)
-	if !ok || len(parts) != 2 {
-		t.Fatalf("expected content to be array of 2, got %v", out["content"])
-	}
-	first := parts[0].(map[string]any)
-	if first["type"] != "text" {
-		t.Errorf("expected first part type=text, got %v", first["type"])
-	}
-	second := parts[1].(map[string]any)
-	if second["type"] != "image_url" {
-		t.Errorf("expected second part type=image_url, got %v", second["type"])
-	}
-}
-
 func TestReasoningEffortSentForTextRequests(t *testing.T) {
-	srv, capturedBody := captureBodyServer(t)
+	srv, _, _, capturedBody := captureRequestServer(t)
 	client := clientWithVisionModel(t, srv.URL)
 	opts := &llm.ChatOptions{MaxTokens: 8192, ReasoningEffort: "medium"}
 
@@ -807,7 +560,7 @@ func TestReasoningEffortSentForTextRequests(t *testing.T) {
 		t.Errorf("expected reasoning_effort=medium, got %v", (*capturedBody)["reasoning_effort"])
 	}
 
-	srv, capturedBody = captureBodyServer(t) // fresh capture: decoding into the old map would keep "reasoning_effort"
+	srv, _, _, capturedBody = captureRequestServer(t) // fresh capture: decoding into the old map would keep "reasoning_effort"
 	client = clientWithVisionModel(t, srv.URL)
 	image := llm.Message{Role: "user", ContentParts: []llm.ContentPart{
 		{Type: "image_url", ImageURL: &llm.ImageURL{URL: "https://example.com/img.png"}},

@@ -4,6 +4,7 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -26,29 +27,23 @@ type Message struct {
 	ContentParts []ContentPart `json:"-"` // use MarshalJSON
 	ToolCallID   string        `json:"tool_call_id,omitempty"`
 	ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
-	Name         string        `json:"name,omitempty"`
 	Refusal      string        `json:"-"` // set only on API responses; never sent back
 }
 
 // MarshalJSON serializes content as a string when no image parts are present,
 // or as a content-part array when images are included (OpenAI vision format).
 func (m Message) MarshalJSON() ([]byte, error) {
+	type fields Message
 	if len(m.ContentParts) > 0 {
 		return json.Marshal(struct {
-			Role       string        `json:"role"`
-			Content    []ContentPart `json:"content"`
-			ToolCallID string        `json:"tool_call_id,omitempty"`
-			ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`
-			Name       string        `json:"name,omitempty"`
-		}{m.Role, m.ContentParts, m.ToolCallID, m.ToolCalls, m.Name})
+			fields
+			Content []ContentPart `json:"content"`
+		}{fields(m), m.ContentParts})
 	}
 	return json.Marshal(struct {
-		Role       string     `json:"role"`
-		Content    string     `json:"content,omitempty"`
-		ToolCallID string     `json:"tool_call_id,omitempty"`
-		ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-		Name       string     `json:"name,omitempty"`
-	}{m.Role, m.Content, m.ToolCallID, m.ToolCalls, m.Name})
+		fields
+		Content string `json:"content,omitempty"`
+	}{fields(m), m.Content})
 }
 
 // UnmarshalJSON decodes a message from JSON, handling string content from API responses.
@@ -58,7 +53,6 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 		Content    json.RawMessage `json:"content"`
 		ToolCallID string          `json:"tool_call_id,omitempty"`
 		ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
-		Name       string          `json:"name,omitempty"`
 		Refusal    string          `json:"refusal,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -67,7 +61,6 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	m.Role = raw.Role
 	m.ToolCallID = raw.ToolCallID
 	m.ToolCalls = raw.ToolCalls
-	m.Name = raw.Name
 	m.Refusal = raw.Refusal
 	if len(raw.Content) > 0 {
 		var s string
@@ -176,7 +169,7 @@ func (c Choice) LogAttrs() []any {
 type ChatOptions struct {
 	Provider   string            // "explabs" | "glm" | "fireworks" | "" (use global)
 	Model      string            // override model name; "" = use global
-	ExtraTools []json.RawMessage // raw tool objects appended to the tools array (e.g. GLM native tools)
+	ExtraTools []json.RawMessage // raw tool objects sent instead of the function tools (e.g. GLM native tools)
 	MaxTokens  int               // max_tokens cap for this request; 0 means no cap
 	// ReasoningEffort is sent as reasoning_effort ("low", "medium", ...);
 	// "" leaves the model default. Ignored for vision, GLM and Fireworks requests.
@@ -201,21 +194,7 @@ func New(cfgStore *config.Store) *Client {
 }
 
 func (c *Client) apiBase() string {
-	if u := c.cfgStore.Get().LLM.BaseURL; u != "" {
-		return u
-	}
-	return explabsBaseURL
-}
-
-func (c *Client) chatKey() string {
-	return c.cfgStore.Get().LLM.ExplabsKey
-}
-
-func (c *Client) embeddingBase() string {
-	if u := c.cfgStore.Get().LLM.EmbeddingBaseURL; u != "" {
-		return u
-	}
-	return c.apiBase()
+	return cmp.Or(c.cfgStore.Get().LLM.BaseURL, explabsBaseURL)
 }
 
 // route is the endpoint, key and model a chat request goes to.
@@ -229,17 +208,13 @@ type route struct {
 // provider and model overrides in opts.
 func (c *Client) mainRoute(opts *ChatOptions) route {
 	cfg := c.cfgStore.Get().LLM
-	r := route{apiBase: c.apiBase(), apiKey: c.chatKey(), model: cfg.Model}
+	r := route{apiBase: c.apiBase(), apiKey: cfg.ExplabsKey, model: cfg.Model}
 	if opts == nil {
 		return r
 	}
 	switch opts.Provider {
 	case "explabs":
-		if c.explabsBaseURL != "" {
-			r.apiBase = c.explabsBaseURL
-		} else {
-			r.apiBase = explabsBaseURL
-		}
+		r.apiBase = cmp.Or(c.explabsBaseURL, explabsBaseURL)
 	case "glm":
 		r.apiBase = cfg.GLMBaseURL
 		r.apiKey = cfg.GLMKey
@@ -263,7 +238,7 @@ func (c *Client) mainRoute(opts *ChatOptions) route {
 // key when it matches the GLM base.
 func (c *Client) visionRoute() route {
 	cfg := c.cfgStore.Get().LLM
-	r := route{apiBase: c.apiBase(), apiKey: c.chatKey(), model: cfg.VisionModel}
+	r := route{apiBase: c.apiBase(), apiKey: cfg.ExplabsKey, model: cfg.VisionModel}
 	if cfg.VisionBaseURL != "" {
 		r.apiBase = cfg.VisionBaseURL
 		if cfg.VisionBaseURL == cfg.GLMBaseURL {
@@ -392,14 +367,6 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefin
 		messages = stripMedia(messages, false)
 	}
 
-	// GLM doesn't support the OpenAI multimodal content format for
-	// non-vision models. Strip images that would otherwise be sent to
-	// a GLM endpoint with a model that isn't the configured vision model.
-	if cfg.GLMBaseURL != "" && r.apiBase == cfg.GLMBaseURL &&
-		r.model != cfg.VisionModel && messagesHaveImages(messages) {
-		messages = stripMedia(messages, false)
-	}
-
 	return c.complete(ctx, r, messages, tools, opts, vision)
 }
 
@@ -424,16 +391,7 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 
 	if !glmVision {
 		if opts != nil && len(opts.ExtraTools) > 0 {
-			combined := make([]json.RawMessage, 0, len(tools)+len(opts.ExtraTools))
-			for _, t := range tools {
-				b, err := json.Marshal(t)
-				if err != nil {
-					return Choice{}, fmt.Errorf("marshal tool definition: %w", err)
-				}
-				combined = append(combined, b)
-			}
-			combined = append(combined, opts.ExtraTools...)
-			body["tools"] = combined
+			body["tools"] = opts.ExtraTools
 		} else if len(tools) > 0 {
 			body["tools"] = tools
 		}
@@ -472,8 +430,6 @@ const mediaDescriptionPrompt = `You describe media for an assistant that cannot 
 // DescribeMedia makes a lightweight vision call to produce a text description
 // of the given media content parts. Returns "" if no vision model is configured.
 func (c *Client) DescribeMedia(ctx context.Context, parts []ContentPart) (string, error) {
-	// cfg is re-read here independently of the caller's snapshot — intentional
-	// double-read for simplicity; worst case is a no-op if the model just changed.
 	cfg := c.cfgStore.Get().LLM
 	if cfg.VisionModel == "" {
 		return "", nil
@@ -496,11 +452,8 @@ func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
 		"input": text,
 	}
 
-	key := cfg.EmbeddingKey
-	if key == "" {
-		key = c.chatKey()
-	}
-	respBody, err := c.post(ctx, c.embeddingBase()+"/embeddings", key, body)
+	base := cmp.Or(cfg.EmbeddingBaseURL, c.apiBase())
+	respBody, err := c.post(ctx, base+"/embeddings", cmp.Or(cfg.EmbeddingKey, cfg.ExplabsKey), body)
 	if err != nil {
 		return nil, err
 	}
@@ -626,12 +579,7 @@ func bodyForLog(body []byte) string {
 
 // messagesHaveImages reports whether any message contains image content parts.
 func messagesHaveImages(messages []Message) bool {
-	for i := range messages {
-		if len(messages[i].ContentParts) > 0 {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(messages, func(m Message) bool { return len(m.ContentParts) > 0 })
 }
 
 // stripMedia returns a copy of messages without the media parts the model
@@ -665,21 +613,15 @@ func stripMedia(messages []Message, keepImages bool) []Message {
 		if imageCount == 0 && videoCount == 0 {
 			continue
 		}
+		var dropped []string
+		if imageCount > 0 {
+			dropped = append(dropped, fmt.Sprintf("%d image(s)", imageCount))
+		}
+		if videoCount > 0 {
+			dropped = append(dropped, fmt.Sprintf("%d video(s)", videoCount))
+		}
+		texts = append(texts, fmt.Sprintf("[%s attached — vision not supported by current model]", strings.Join(dropped, " and ")))
 		text := strings.Join(texts, "\n")
-		var note string
-		switch {
-		case imageCount > 0 && videoCount > 0:
-			note = fmt.Sprintf("[%d image(s) and %d video(s) attached — vision not supported by current model]", imageCount, videoCount)
-		case imageCount > 0:
-			note = fmt.Sprintf("[%d image(s) attached — vision not supported by current model]", imageCount)
-		case videoCount > 0:
-			note = fmt.Sprintf("[%d video(s) attached — vision not supported by current model]", videoCount)
-		}
-		if text != "" {
-			text += "\n" + note
-		} else {
-			text = note
-		}
 		if len(images) > 0 {
 			out[i].ContentParts = append([]ContentPart{{Type: "text", Text: text}}, images...)
 			continue

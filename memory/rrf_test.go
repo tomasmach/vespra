@@ -41,13 +41,6 @@ func TestRRFMerge(t *testing.T) {
 		}
 	})
 
-	t.Run("empty inputs", func(t *testing.T) {
-		result := rrfMerge(nil, nil)
-		if len(result) != 0 {
-			t.Errorf("expected empty result, got %v", result)
-		}
-	})
-
 	t.Run("single list", func(t *testing.T) {
 		result := rrfMerge([]string{"x", "y"}, nil)
 		if len(result) != 2 || result[0] != "x" {

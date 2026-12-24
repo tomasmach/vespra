@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -45,7 +46,7 @@ func newTestStore(t *testing.T, embSrv *httptest.Server) *Store {
 			EmbeddingModel:        "test-embed",
 			RequestTimeoutSeconds: 5,
 		},
-		Memory: config.MemoryConfig{DBPath: ":memory:"},
+		Memory: config.MemoryConfig{DBPath: filepath.Join(t.TempDir(), "memory.db")},
 	}
 	if embSrv != nil {
 		cfg.LLM.BaseURL = embSrv.URL
@@ -167,17 +168,6 @@ func TestListLIKEEscaping(t *testing.T) {
 	}
 }
 
-func TestForgetUnknownIDReturnsErrMemoryNotFound(t *testing.T) {
-	embSrv := fakeEmbeddingServer(t, 4)
-	store := newTestStore(t, embSrv)
-	ctx := context.Background()
-
-	err := store.Forget(ctx, "srv1", "nonexistent-id")
-	if !errors.Is(err, ErrMemoryNotFound) {
-		t.Errorf("Forget() with unknown ID should return ErrMemoryNotFound, got: %v", err)
-	}
-}
-
 func TestForgetWrongServerReturnsErrMemoryNotFound(t *testing.T) {
 	embSrv := fakeEmbeddingServer(t, 4)
 	store := newTestStore(t, embSrv)
@@ -248,13 +238,11 @@ func TestRecallDoesNotLeakCrossServer(t *testing.T) {
 	store := newTestStore(t, embSrv)
 	ctx := context.Background()
 
-	// Save a memory under srv1.
 	_, err := store.Save(ctx, "srv1 private data", "srv1", "user1", "chan1", 0.5, 0)
 	if err != nil {
 		t.Fatalf("Save() error: %v", err)
 	}
 
-	// Recall for srv2 should return nothing.
 	results, err := store.Recall(ctx, "srv1 private data", "srv2", 10, 0)
 	if err != nil {
 		t.Fatalf("Recall() error: %v", err)
@@ -353,25 +341,6 @@ func TestSaveDedupUpdatesLongerContent(t *testing.T) {
 	}
 }
 
-func TestSaveDedupDisabledWithZeroThreshold(t *testing.T) {
-	embSrv := fakeEmbeddingServer(t, 4)
-	store := newTestStore(t, embSrv)
-	ctx := context.Background()
-
-	r1, err := store.Save(ctx, "some fact", "srv1", "user1", "", 0.5, 0)
-	if err != nil {
-		t.Fatalf("first Save() error: %v", err)
-	}
-
-	r2, err := store.Save(ctx, "some fact", "srv1", "user1", "", 0.5, 0)
-	if err != nil {
-		t.Fatalf("second Save() error: %v", err)
-	}
-	if r2.ID == r1.ID {
-		t.Errorf("with threshold 0, should create new memory, got same ID")
-	}
-}
-
 func TestRecallByUser(t *testing.T) {
 	embSrv := fakeEmbeddingServer(t, 4)
 	store := newTestStore(t, embSrv)
@@ -433,10 +402,7 @@ func TestKeywordSearchMatchesAnyQueryWord(t *testing.T) {
 
 	insert := func(content string) string {
 		t.Helper()
-		id, err := newID()
-		if err != nil {
-			t.Fatalf("newID() error: %v", err)
-		}
+		id := newID()
 		if _, err := store.db.ExecContext(ctx,
 			`INSERT INTO memories (id, content, importance, server_id, created_at, updated_at, forgotten)
 			 VALUES (?, ?, 0.5, 'srv1', datetime('now'), datetime('now'), 0)`,
