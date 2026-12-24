@@ -297,6 +297,64 @@ func TestIgnoreUserDropsMessage(t *testing.T) {
 	}
 }
 
+func TestCustomTokenAgentSurvivesSettingsChange(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) }))
+	defer srv.Close()
+	for _, tc := range []struct {
+		name   string
+		change func(r *Router, cfg *config.Config)
+	}{
+		{"settings saved", func(r *Router, _ *config.Config) { r.UnloadAgent("srv1") }},
+		{"agent restarted", func(r *Router, _ *config.Config) { r.RestartAgent("srv1") }},
+		{"token replaced", func(r *Router, cfg *config.Config) {
+			cfg.Agents[0].Token = "new-token"
+			r.UnloadAgent("srv1")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := &config.Config{
+				Response: config.ResponseConfig{DefaultMode: config.ModeNone},
+				Agent:    config.TurnConfig{HistoryLimit: 20, IdleTimeoutMinutes: 10},
+				Memory:   config.MemoryConfig{DBPath: filepath.Join(dir, "test.db")},
+				Agents:   []config.AgentConfig{{ID: "a1", ServerID: "srv1", Token: "own-token", DBPath: filepath.Join(dir, "a1.db")}},
+			}
+			own, err := discordgo.New("Bot own-token")
+			if err != nil {
+				t.Fatal(err)
+			}
+			own.State.User = &discordgo.User{ID: "bot", Username: "Vespra"}
+			own.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}}
+			cfgStore := config.NewStoreFromConfig(cfg)
+			ctx, cancel := context.WithCancel(context.Background())
+			startConfig := cfg.Agents[0]
+			r, err := NewRouter(ctx, cfgStore, llm.New(cfgStore), nil, map[string]*AgentResources{"srv1": {Config: &startConfig, Session: own}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.WaitForDrain()
+			defer cancel()
+
+			tc.change(r, cfg)
+			r.Route(fakeMsg("srv1", "chan1", "user1"))
+
+			r.mu.Lock()
+			agent := r.agents["chan1"]
+			r.mu.Unlock()
+			if agent == nil {
+				t.Fatal("the bot ignores messages")
+			}
+			if agent.resources.Session != own {
+				t.Error("the bot answers through another Discord session")
+			}
+			delete(r.agentsByServerID, "srv1")
+			if !r.FireTask(ctx, schedule.Task{ServerID: "srv1", ChannelID: "chan1"}) {
+				t.Error("a due scheduled task is dropped")
+			}
+		})
+	}
+}
+
 type scheduledTaskTransport struct {
 	baseURL string
 }
