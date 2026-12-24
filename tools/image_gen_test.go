@@ -217,6 +217,19 @@ func TestImageGenNetworkErrorHidesProviderAddress(t *testing.T) {
 	}
 }
 
+func TestImageGenOversizedImageIsNotSentCut(t *testing.T) {
+	oversized := strings.Repeat("x", 20<<20+1)
+	deps, sent := newImageGenDeps(t, falAnswering(t, &falCall{}, oversized, `{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[false]}`))
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"test"}`)
+
+	if sent.filename != "" {
+		t.Errorf("sent %d bytes of a %d byte image", len(sent.image), len(oversized))
+	}
+	if len(sent.texts) != 1 || !strings.Contains(sent.texts[0], "larger than 20 MB") {
+		t.Errorf("expected a message about the size, got %q", sent.texts)
+	}
+}
+
 func TestImageGenFilenameWithSafetyCheckerOff(t *testing.T) {
 	for name, tt := range map[string]struct{ response, want string }{
 		"flagged":                  {`{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[true]}`, "SPOILER_generated.png"},
