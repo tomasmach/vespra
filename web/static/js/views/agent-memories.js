@@ -96,7 +96,7 @@ export async function render(container, params) {
 
     wrap.appendChild(el('h2', { className: 'section-title' }, 'Text Memories'));
     if (memories.length === 0) {
-      wrap.appendChild(emptyState('~', 'No memories found', total === 0 ? 'This agent has no stored memories yet.' : 'Try a different search.'));
+      wrap.appendChild(emptyState('~', 'No memories found', searchQuery || searchUserId ? 'Try a different search.' : 'This agent has no stored memories yet.'));
     } else {
       const grid = el('div', { className: 'card-grid' });
 
