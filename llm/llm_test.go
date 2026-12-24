@@ -143,6 +143,57 @@ func TestRequestLogsLeaveOutMedia(t *testing.T) {
 	}
 }
 
+func TestRequestLogsShowThePromptOncePerTurn(t *testing.T) {
+	const prompt = "You are <Vespra> & a \"friend\"."
+	status := http.StatusOK
+	var sent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []llm.Message `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		sent = body.Messages[0].Content
+		w.WriteHeader(status)
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	var logged bytes.Buffer
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	client := clientWithBaseURL(t, srv.URL)
+	firstRound := []llm.Message{{Role: "system", Content: prompt}, {Role: "user", Content: "ahoj"}}
+	laterRound := append(firstRound, llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "1"}}}, llm.Message{Role: "tool", ToolCallID: "1", Content: "Replied."})
+
+	for _, tc := range []struct {
+		name     string
+		messages []llm.Message
+		status   int
+		want     int
+	}{
+		{"first round", firstRound, http.StatusOK, 1},
+		{"later round", laterRound, http.StatusOK, 0},
+		{"rejected later round", laterRound, http.StatusBadRequest, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged.Reset()
+			status = tc.status
+			client.Chat(context.Background(), tc.messages, nil, nil)
+			if n := strings.Count(logged.String(), "Vespra"); n != tc.want {
+				t.Errorf("prompt logged %d times, want %d: %s", n, tc.want, logged.String())
+			}
+			if !strings.Contains(logged.String(), "ahoj") {
+				t.Errorf("log lost the conversation: %s", logged.String())
+			}
+			if sent != prompt {
+				t.Errorf("sent prompt = %q, want %q", sent, prompt)
+			}
+		})
+	}
+}
+
 func TestRequestLogsNameToolsUntilARequestFails(t *testing.T) {
 	const description = "Send a text reply to the Discord channel."
 	status := http.StatusOK
