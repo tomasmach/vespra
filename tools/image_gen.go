@@ -266,7 +266,10 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 	}
 	if err != nil {
 		slog.Error("image gen failed", "error", err, "prompt", prompt)
-		message := fmt.Sprintf("Failed to generate image: %s", err)
+		message := "Failed to generate image: the request to the image generator failed."
+		if errors.Is(err, context.DeadlineExceeded) {
+			message = "Failed to generate image: the image generator took too long."
+		}
 		if errors.As(err, &httpErr) {
 			message = fmt.Sprintf("Failed to generate image (HTTP %d).", httpErr.status)
 			if httpErr.promptRefused() {
