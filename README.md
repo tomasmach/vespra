@@ -141,7 +141,7 @@ CREATE TABLE embeddings (
 
 **Scoping:** Memories are scoped to `server_id`. DMs use `"DM:<user_id>"` as a synthetic server ID. Servers never share memories.
 
-**Recall:** Hybrid search combining cosine similarity on embeddings and SQLite FTS5 keyword search on content (`LIKE` when FTS5 is unavailable), merged via Reciprocal Rank Fusion (`k=60`). Forgotten memories are excluded.
+**Recall:** Hybrid search combining cosine similarity on embeddings and SQLite FTS5 keyword search on content (`LIKE` when FTS5 is unavailable), merged via Reciprocal Rank Fusion (`k=60`). When the embedding takes longer than 5 seconds, only the keyword search runs. Forgotten memories are excluded.
 
 **Soft-delete:** `memory_forget` sets `forgotten=1`. Memories remain in the database indefinitely.
 
