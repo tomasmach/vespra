@@ -14,7 +14,10 @@ export async function render(container, params) {
   try {
     [status, soulData, configData, imageConfig] = await Promise.all([
       API.getStatus().catch(() => null),
-      API.getGlobalSoul().catch(() => null),
+      API.getGlobalSoul().catch((err) => {
+        toast('Failed to load global soul: ' + err.message, 'error');
+        return null;
+      }),
       API.getConfig().catch(() => null),
       API.getImageConfig().catch(() => null),
     ]);
@@ -52,6 +55,7 @@ export async function render(container, params) {
     style: { width: '100%', minHeight: '200px' },
   });
   soulTextarea.value = soulData?.content || '';
+  soulTextarea.disabled = !soulData;
   soulSection.appendChild(soulTextarea);
 
   if (soulData && soulData.path) {
@@ -80,6 +84,7 @@ export async function render(container, params) {
       }
     },
   }, 'Save Soul');
+  soulSaveBtn.disabled = !soulData;
   soulSection.appendChild(soulSaveBtn);
 
   wrap.appendChild(soulSection);
