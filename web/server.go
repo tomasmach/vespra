@@ -133,16 +133,23 @@ func (s *Server) StartStatusPoller(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				statuses := s.router.Status()
-				data, err := json.Marshal(statuses)
+				event, err := s.statusEvent()
 				if err != nil {
 					slog.Error("marshal status", "error", err)
 					continue
 				}
-				s.broadcast(fmt.Sprintf("event: status\ndata: %s\n\n", data))
+				s.broadcast(event)
 			}
 		}
 	}()
+}
+
+func (s *Server) statusEvent() (string, error) {
+	data, err := json.Marshal(s.router.Status())
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("event: status\ndata: %s\n\n", data), nil
 }
 
 func (s *Server) subscribe() chan string {
@@ -410,6 +417,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
+	status, err := s.statusEvent()
+	if err != nil {
+		slog.Error("marshal status", "error", err)
+		http.Error(w, "failed to read status", http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -418,6 +431,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	ch := s.subscribe()
 	defer s.unsubscribe(ch)
 
+	fmt.Fprint(w, status)
+	flusher.Flush()
 	for {
 		select {
 		case <-r.Context().Done():
