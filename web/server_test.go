@@ -463,6 +463,32 @@ func TestUpdateAgentMode(t *testing.T) {
 	})
 }
 
+func TestAutoCreatedAgentUsesConfiguredProvider(t *testing.T) {
+	t.Setenv("EXPLABS_API_KEY", "")
+	for llmTOML, want := range map[string]string{
+		"explabs_key=\"k\"\nglm_key=\"k\"": "",
+		"glm_key=\"k\"":                    "glm",
+		"fireworks_key=\"k\"":              "fireworks",
+		"glm_key=\"k\"\nfireworks_key=\"k\"\nmodel=\"accounts/fireworks/models/m\"": "fireworks",
+		"glm_key=\"k\"\nbase_url=\"http://127.0.0.1\"":                              "",
+	} {
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[bot]\ntoken=\"x\"\n[llm]\n"+llmTOML+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		store, err := config.NewStore(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := web.New(":0", store, cfgPath, &agent.Router{}, nil).UpdateAgentMode("100", "all"); err != nil {
+			t.Fatal(err)
+		}
+		if got := store.Get().Agents[0].Provider; got != want {
+			t.Errorf("[llm] %q: provider = %q, want %q", llmTOML, got, want)
+		}
+	}
+}
+
 func TestUpdateAgentChannel(t *testing.T) {
 	t.Run("adds, updates and removes overrides on existing agent", func(t *testing.T) {
 		srv := newTestWebServer(t, "")
