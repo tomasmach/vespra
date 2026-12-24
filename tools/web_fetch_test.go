@@ -22,7 +22,7 @@ func TestWebFetchToolRefusesLocalServer(t *testing.T) {
 	localhostURL := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/api/config"
 	for _, url := range []string{srv.URL + "/api/config", localhostURL} {
 		args, _ := json.Marshal(map[string]string{"url": url})
-		result, err := (&webFetchTool{}).Call(context.Background(), args)
+		result, err := (&webFetchTool{timeoutSeconds: 5}).Call(context.Background(), args)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -73,32 +73,15 @@ func TestExtractText(t *testing.T) {
 
 	text := extractText(html)
 
-	if !strings.Contains(text, "Hello World") {
-		t.Errorf("expected 'Hello World' in output, got: %s", text)
+	for _, want := range []string{"Hello World", "test paragraph", "Visible content"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("expected %q in output, got: %s", want, text)
+		}
 	}
-	if !strings.Contains(text, "test paragraph") {
-		t.Errorf("expected 'test paragraph' in output, got: %s", text)
-	}
-	if !strings.Contains(text, "Visible content") {
-		t.Errorf("expected 'Visible content' in output, got: %s", text)
-	}
-	if strings.Contains(text, "Navigation stuff") {
-		t.Errorf("expected nav content to be stripped, got: %s", text)
-	}
-	if strings.Contains(text, "var x = 1") {
-		t.Errorf("expected script content to be stripped, got: %s", text)
-	}
-	if strings.Contains(text, "Footer content") {
-		t.Errorf("expected footer content to be stripped, got: %s", text)
-	}
-	if strings.Contains(text, "Sidebar") {
-		t.Errorf("expected aside content to be stripped, got: %s", text)
-	}
-	if strings.Contains(text, "Enable JS") {
-		t.Errorf("expected noscript content to be stripped, got: %s", text)
-	}
-	if strings.Contains(text, "color:red") {
-		t.Errorf("expected style content to be stripped, got: %s", text)
+	for _, skipped := range []string{"Navigation stuff", "var x = 1", "Footer content", "Sidebar", "Enable JS", "color:red"} {
+		if strings.Contains(text, skipped) {
+			t.Errorf("expected %q to be stripped, got: %s", skipped, text)
+		}
 	}
 }
 
@@ -135,36 +118,31 @@ func TestExtractTextSelfClosingSkipTag(t *testing.T) {
 	}
 }
 
-func TestWebFetchToolHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "not found", http.StatusNotFound)
-	}))
+func fetchFromLocalServer(t *testing.T, handler http.HandlerFunc) string {
+	t.Helper()
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
-
-	tool := &webFetchTool{allowLocal: true}
 	args, _ := json.Marshal(map[string]string{"url": srv.URL})
-	result, err := tool.Call(context.Background(), args)
+	result, err := (&webFetchTool{timeoutSeconds: 5, allowLocal: true}).Call(context.Background(), args)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	return result
+}
+
+func TestWebFetchToolHTTPError(t *testing.T) {
+	result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	})
 	if !strings.Contains(result, "404") {
 		t.Errorf("expected 404 in error result, got: %s", result)
 	}
 }
 
 func TestWebFetchToolSuccess(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
+	result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`<html><body><h1>Title</h1><p>Body text.</p></body></html>`))
-	}))
-	defer srv.Close()
-
-	tool := &webFetchTool{allowLocal: true}
-	args, _ := json.Marshal(map[string]string{"url": srv.URL})
-	result, err := tool.Call(context.Background(), args)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	})
 	if !strings.Contains(result, "Title") {
 		t.Errorf("expected 'Title' in result, got: %s", result)
 	}
@@ -174,21 +152,9 @@ func TestWebFetchToolSuccess(t *testing.T) {
 }
 
 func TestWebFetchToolTruncation(t *testing.T) {
-	// Generate content larger than maxOutputChars.
-	largeBody := "<html><body><p>" + strings.Repeat("word ", 3000) + "</p></body></html>"
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
-		w.Write([]byte(largeBody))
-	}))
-	defer srv.Close()
-
-	tool := &webFetchTool{allowLocal: true}
-	args, _ := json.Marshal(map[string]string{"url": srv.URL})
-	result, err := tool.Call(context.Background(), args)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("<html><body><p>" + strings.Repeat("word ", 3000) + "</p></body></html>"))
+	})
 	if !strings.HasSuffix(result, "[content truncated]") {
 		t.Errorf("expected truncation marker, got suffix: %s", result[len(result)-50:])
 	}

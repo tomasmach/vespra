@@ -110,11 +110,7 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		return "Error: url is required", nil
 	}
 
-	timeout := t.timeoutSeconds
-	if timeout <= 0 {
-		timeout = 15
-	}
-	fetchCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	fetchCtx, cancel := context.WithTimeout(ctx, time.Duration(t.timeoutSeconds)*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, p.URL, nil)
@@ -171,15 +167,10 @@ func extractText(htmlContent string) string {
 				skipStack = append(skipStack, tag)
 			}
 
-		case html.SelfClosingTagToken:
-			// Self-closing skip tags (e.g. <svg/>) open and close immediately,
-			// so we do not push them onto the stack.
-
 		case html.EndTagToken:
 			tn, _ := tokenizer.TagName()
 			tag := string(tn)
 			if skipTags[tag] && len(skipStack) > 0 {
-				// Pop the last matching entry from the stack.
 				for i := len(skipStack) - 1; i >= 0; i-- {
 					if skipStack[i] == tag {
 						skipStack = append(skipStack[:i], skipStack[i+1:]...)
@@ -187,7 +178,6 @@ func extractText(htmlContent string) string {
 					}
 				}
 			}
-			// Insert newline after block-level elements for readability.
 			if isBlockTag(tag) && len(skipStack) == 0 {
 				sb.WriteByte('\n')
 			}

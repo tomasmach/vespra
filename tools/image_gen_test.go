@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,672 +44,248 @@ func newToolTestStore(t *testing.T) *memory.Store {
 	return store
 }
 
-func TestImageGenCalledFlagSetOnSuccessfulCAS(t *testing.T) {
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
+type sentToDiscord struct {
+	filename string
+	image    string
+	texts    []string
+}
 
-	cancelledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	deps := &tools.ImageGenDeps{
-		SendImage:      func(string, io.Reader, string) error { return nil },
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            cancelledCtx,
+// newImageGenDeps returns deps whose fal API is handled by fal, and what the tool sent.
+func newImageGenDeps(t *testing.T, fal http.HandlerFunc) (*tools.ImageGenDeps, *sentToDiscord) {
+	t.Helper()
+	falServer := httptest.NewServer(fal)
+	t.Cleanup(falServer.Close)
+	sent := &sentToDiscord{}
+	return &tools.ImageGenDeps{
+		SendImage: func(filename string, data io.Reader, caption string) error {
+			sent.filename = filename
+			image, err := io.ReadAll(data)
+			sent.image = string(image)
+			return err
+		},
+		SendText: func(content string) error {
+			sent.texts = append(sent.texts, content)
+			return nil
+		},
+		ImageWg:        &sync.WaitGroup{},
+		ImageRunning:   &atomic.Bool{},
+		Ctx:            context.Background(),
 		APIKey:         "test-key",
-		Model:          "test-model",
+		Model:          "text-model",
+		EditModel:      "fal-ai/nano-banana-2/edit",
 		SafetyChecker:  true,
-		TimeoutSeconds: 1,
-	}
+		TimeoutSeconds: 5,
+		Resolution:     "2K",
+		BaseURL:        falServer.URL,
+	}, sent
+}
 
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
+// dispatchImageTool calls the named tool and waits for a generation it started.
+func dispatchImageTool(t *testing.T, deps *tools.ImageGenDeps, name, args string) (string, *tools.Registry) {
+	t.Helper()
+	noop := func(string) error { return nil }
+	r := tools.NewDefaultRegistry(deps.VisualStore, deps.ServerID, 0, 0, noop, noop, nil, deps, 2)
 	if r.ImageGenCalled {
 		t.Fatal("ImageGenCalled should be false before any tool call")
 	}
-
-	result, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"test prompt"}`))
+	result, err := r.Dispatch(context.Background(), name, json.RawMessage(args))
 	if err != nil {
-		t.Fatalf("Dispatch() returned unexpected error: %v", err)
+		t.Fatalf("Dispatch() error: %v", err)
 	}
+	deps.ImageWg.Wait()
+	return result, r
+}
+
+type falCall struct {
+	path string
+	body map[string]any
+}
+
+// falAnswering records the request in call and answers with response, where
+// IMAGE_URL stands for the address of a JPEG holding image.
+func falAnswering(t *testing.T, call *falCall, image, response string) http.HandlerFunc {
+	t.Helper()
+	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		fmt.Fprint(w, image)
+	}))
+	t.Cleanup(imgServer.Close)
+	return func(w http.ResponseWriter, r *http.Request) {
+		call.path = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&call.body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, strings.ReplaceAll(response, "IMAGE_URL", imgServer.URL+"/image.jpg"))
+	}
+}
+
+func TestImageGenCalledFlagSetOnSuccessfulCAS(t *testing.T) {
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	deps, _ := newImageGenDeps(t, http.NotFound)
+	deps.Ctx = cancelledCtx
+	result, r := dispatchImageTool(t, deps, "generate_image", `{"prompt":"test prompt"}`)
+
 	if !strings.Contains(result, "Image generation started") {
 		t.Errorf("unexpected result: %q", result)
 	}
 	if !r.ImageGenCalled {
 		t.Error("ImageGenCalled should be true after successful call")
 	}
-
-	wg.Wait()
 }
 
 func TestImageGenDefinitionAdvertisesReferenceImageIDs(t *testing.T) {
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	deps := &tools.ImageGenDeps{
-		SendImage:      func(string, io.Reader, string) error { return nil },
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	var generateImageParams json.RawMessage
-	for _, def := range r.Definitions() {
-		if def.Function.Name == "generate_image" {
-			generateImageParams = def.Function.Parameters
-			break
-		}
-	}
-	if generateImageParams == nil {
-		t.Fatal("generate_image definition not found")
-	}
-
+	deps, _ := newImageGenDeps(t, http.NotFound)
+	noop := func(string) error { return nil }
 	var schema struct {
 		Properties map[string]struct {
-			Type        string `json:"type"`
-			Description string `json:"description"`
-			Items       *struct {
-				Type string `json:"type"`
-			} `json:"items"`
-		} `json:"properties"`
+			Type  string
+			Items struct{ Type string }
+		}
 	}
-	if err := json.Unmarshal(generateImageParams, &schema); err != nil {
-		t.Fatalf("unmarshal generate_image parameters: %v", err)
+	for _, def := range tools.NewDefaultRegistry(nil, "", 0, 0, noop, noop, nil, deps, 2).Definitions() {
+		if def.Function.Name == "generate_image" {
+			if err := json.Unmarshal(def.Function.Parameters, &schema); err != nil {
+				t.Fatalf("unmarshal generate_image parameters: %v", err)
+			}
+		}
 	}
-
-	property, ok := schema.Properties["reference_image_ids"]
-	if !ok {
-		t.Fatal("generate_image schema should expose reference_image_ids")
-	}
-	if property.Type != "array" {
-		t.Fatalf("reference_image_ids type = %q, want array", property.Type)
-	}
-	if property.Items == nil || property.Items.Type != "string" {
-		t.Fatalf("reference_image_ids items = %#v, want string items", property.Items)
+	if got := schema.Properties["reference_image_ids"]; got.Type != "array" || got.Items.Type != "string" {
+		t.Errorf("reference_image_ids = %+v, want an array of strings", got)
 	}
 }
 
-func TestImageGenCASRejectedWhenAlreadyRunning(t *testing.T) {
-	var imageRunning atomic.Bool
-	imageRunning.Store(true)
+func TestImageGenRejectedCallStartsNothing(t *testing.T) {
+	for name, tt := range map[string]struct {
+		alreadyRunning bool
+		args           string
+		want           string
+	}{
+		"already running":           {true, `{"prompt":"test"}`, "already running"},
+		"empty prompt":              {false, `{"prompt":""}`, "prompt is required"},
+		"edit without source image": {false, `{"prompt":"make it cinematic","mode":"edit"}`, "requires an attached or replied-to image"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			deps, _ := newImageGenDeps(t, http.NotFound)
+			deps.ImageRunning.Store(tt.alreadyRunning)
+			result, r := dispatchImageTool(t, deps, "generate_image", tt.args)
 
-	var wg sync.WaitGroup
-	deps := &tools.ImageGenDeps{
-		SendImage:      func(string, io.Reader, string) error { return nil },
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	result, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"test"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() returned unexpected error: %v", err)
-	}
-	if !strings.Contains(result, "already running") {
-		t.Errorf("expected 'already running' message, got %q", result)
-	}
-	if r.ImageGenCalled {
-		t.Error("ImageGenCalled should be false when CAS fails")
-	}
-}
-
-func TestImageGenEmptyPromptReturnsError(t *testing.T) {
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	deps := &tools.ImageGenDeps{
-		SendImage:      func(string, io.Reader, string) error { return nil },
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	result, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":""}`))
-	if err != nil {
-		t.Fatalf("Dispatch() returned unexpected error: %v", err)
-	}
-	if !strings.Contains(result, "prompt is required") {
-		t.Errorf("expected 'prompt is required' message, got %q", result)
-	}
-	if r.ImageGenCalled {
-		t.Error("ImageGenCalled should be false when prompt is empty")
-	}
-	if imageRunning.Load() {
-		t.Error("ImageRunning should not be set when prompt is empty")
+			if !strings.Contains(result, tt.want) {
+				t.Errorf("result = %q, want it to contain %q", result, tt.want)
+			}
+			if r.ImageGenCalled {
+				t.Error("ImageGenCalled should be false when no generation starts")
+			}
+			if deps.ImageRunning.Load() != tt.alreadyRunning {
+				t.Errorf("ImageRunning = %v, want it unchanged", !tt.alreadyRunning)
+			}
+		})
 	}
 }
 
 func TestImageGenNSFWBlocked(t *testing.T) {
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"images":[{"url":"http://example.com/img.jpg"}],"has_nsfw_concepts":[true]}`)
-	}))
-	defer falServer.Close()
+	deps, sent := newImageGenDeps(t, falAnswering(t, &falCall{}, "jpeg", `{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[true]}`))
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"test"}`)
 
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var sentText string
-	var sendImageCalled atomic.Bool
-
-	deps := &tools.ImageGenDeps{
-		SendImage: func(string, io.Reader, string) error {
-			sendImageCalled.Store(true)
-			return nil
-		},
-		SendText: func(content string) error {
-			sentText = content
-			return nil
-		},
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-		BaseURL:        falServer.URL,
+	if len(sent.texts) != 1 || !strings.Contains(sent.texts[0], "inappropriate") {
+		t.Errorf("expected NSFW block message, got %q", sent.texts)
 	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"test"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-
-	wg.Wait()
-
-	if !strings.Contains(sentText, "inappropriate") {
-		t.Errorf("expected NSFW block message, got %q", sentText)
-	}
-	if sendImageCalled.Load() {
+	if sent.filename != "" {
 		t.Error("SendImage should NOT be called when NSFW is flagged")
 	}
 }
 
 func TestImageGenHTTPError(t *testing.T) {
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, `{"error":"internal error"}`)
-	}))
-	defer falServer.Close()
+	deps, sent := newImageGenDeps(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+	})
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"test"}`)
 
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var sentText string
-
-	deps := &tools.ImageGenDeps{
-		SendImage: func(string, io.Reader, string) error { return nil },
-		SendText: func(content string) error {
-			sentText = content
-			return nil
-		},
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-		BaseURL:        falServer.URL,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"test"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-
-	wg.Wait()
-
-	if !strings.Contains(sentText, "Failed") {
-		t.Errorf("expected error message containing 'Failed', got %q", sentText)
+	if len(sent.texts) != 1 || !strings.Contains(sent.texts[0], "Failed") {
+		t.Errorf("expected error message containing 'Failed', got %q", sent.texts)
 	}
 }
 
-func TestImageGenNSFWSpoilerWhenSafetyCheckerOff(t *testing.T) {
-	imageData := []byte("fake-jpeg-data")
+func TestImageGenFilenameWithSafetyCheckerOff(t *testing.T) {
+	for name, tt := range map[string]struct{ response, want string }{
+		"flagged":                  {`{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[true]}`, "SPOILER_generated.png"},
+		"not flagged":              {`{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[false]}`, "generated.png"},
+		"has_nsfw_concepts absent": {`{"images":[{"url":"IMAGE_URL"}]}`, "generated.png"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			deps, sent := newImageGenDeps(t, falAnswering(t, &falCall{}, "jpeg", tt.response))
+			deps.SafetyChecker = false
+			dispatchImageTool(t, deps, "generate_image", `{"prompt":"test"}`)
 
-	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write(imageData)
-	}))
-	defer imgServer.Close()
-
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"images":[{"url":"%s/image.jpg"}],"has_nsfw_concepts":[true]}`, imgServer.URL)
-	}))
-	defer falServer.Close()
-
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var receivedFilename string
-
-	deps := &tools.ImageGenDeps{
-		SendImage: func(filename string, data io.Reader, caption string) error {
-			receivedFilename = filename
-			return nil
-		},
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  false,
-		TimeoutSeconds: 5,
-		BaseURL:        falServer.URL,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"test"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-
-	wg.Wait()
-
-	if receivedFilename != "SPOILER_generated.png" {
-		t.Errorf("expected filename 'SPOILER_generated.png', got %q", receivedFilename)
-	}
-}
-
-func TestImageGenNonNSFWWithSafetyCheckerOffSendsPlainFilename(t *testing.T) {
-	imageData := []byte("fake-jpeg-data")
-
-	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write(imageData)
-	}))
-	defer imgServer.Close()
-
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"images":[{"url":"%s/image.jpg"}],"has_nsfw_concepts":[false]}`, imgServer.URL)
-	}))
-	defer falServer.Close()
-
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var receivedFilename string
-
-	deps := &tools.ImageGenDeps{
-		SendImage: func(filename string, data io.Reader, caption string) error {
-			receivedFilename = filename
-			return nil
-		},
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  false,
-		TimeoutSeconds: 5,
-		BaseURL:        falServer.URL,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"test"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-
-	wg.Wait()
-
-	if receivedFilename != "generated.png" {
-		t.Errorf("expected filename 'generated.png' for non-NSFW image, got %q", receivedFilename)
-	}
-}
-
-func TestImageGenAbsentNSFWArrayWithSafetyCheckerOffSendsPlainFilename(t *testing.T) {
-	imageData := []byte("fake-jpeg-data")
-
-	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write(imageData)
-	}))
-	defer imgServer.Close()
-
-	// has_nsfw_concepts is absent entirely
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"images":[{"url":"%s/image.jpg"}]}`, imgServer.URL)
-	}))
-	defer falServer.Close()
-
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var receivedFilename string
-
-	deps := &tools.ImageGenDeps{
-		SendImage: func(filename string, data io.Reader, caption string) error {
-			receivedFilename = filename
-			return nil
-		},
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  false,
-		TimeoutSeconds: 5,
-		BaseURL:        falServer.URL,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"test"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-
-	wg.Wait()
-
-	if receivedFilename != "generated.png" {
-		t.Errorf("expected filename 'generated.png' when has_nsfw_concepts is absent, got %q", receivedFilename)
+			if sent.filename != tt.want {
+				t.Errorf("filename = %q, want %q", sent.filename, tt.want)
+			}
+		})
 	}
 }
 
 func TestImageGenSuccess(t *testing.T) {
-	imageData := []byte("fake-jpeg-data")
+	var call falCall
+	deps, sent := newImageGenDeps(t, falAnswering(t, &call, "sunset", `{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[false]}`))
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"a sunset"}`)
 
-	// Mock image download server
-	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write(imageData)
-	}))
-	defer imgServer.Close()
-
-	var requestBody map[string]any
-	// Mock fal.ai API
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
+	if sent.filename != "generated.png" {
+		t.Errorf("expected filename 'generated.png', got %q", sent.filename)
+	}
+	for field, want := range map[string]string{"aspect_ratio": "auto", "resolution": "2K", "output_format": "png"} {
+		if call.body[field] != want {
+			t.Errorf("%s = %#v, want %q", field, call.body[field], want)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"images":[{"url":"%s/image.jpg"}],"has_nsfw_concepts":[false]}`, imgServer.URL)
-	}))
-	defer falServer.Close()
-
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var receivedFilename string
-	var receivedData []byte
-
-	deps := &tools.ImageGenDeps{
-		SendImage: func(filename string, data io.Reader, caption string) error {
-			receivedFilename = filename
-			var err error
-			receivedData, err = io.ReadAll(data)
-			return err
-		},
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "test-model",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-		BaseURL:        falServer.URL,
 	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"a sunset"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
+	if _, ok := call.body["image_size"]; ok {
+		t.Errorf("did not expect legacy image_size in fal request: %#v", call.body["image_size"])
 	}
-
-	wg.Wait()
-
-	if receivedFilename != "generated.png" {
-		t.Errorf("expected filename 'generated.png', got %q", receivedFilename)
-	}
-	if requestBody["aspect_ratio"] != "auto" {
-		t.Errorf("expected aspect_ratio auto, got %#v", requestBody["aspect_ratio"])
-	}
-	if requestBody["resolution"] != "1K" {
-		t.Errorf("expected resolution 1K, got %#v", requestBody["resolution"])
-	}
-	if requestBody["output_format"] != "png" {
-		t.Errorf("expected output_format png, got %#v", requestBody["output_format"])
-	}
-	if _, ok := requestBody["image_size"]; ok {
-		t.Errorf("did not expect legacy image_size in fal request: %#v", requestBody["image_size"])
-	}
-	if string(receivedData) != string(imageData) {
-		t.Errorf("expected image data %q, got %q", imageData, receivedData)
+	if sent.image != "sunset" {
+		t.Errorf("image data = %q", sent.image)
 	}
 }
 
 func TestImageGenOmittedModeWithSourceImagesDefaultsToGenerate(t *testing.T) {
-	imageData := []byte("generated-image-data")
+	var call falCall
+	deps, sent := newImageGenDeps(t, falAnswering(t, &call, "landscape", `{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[false]}`))
+	deps.SourceImageURLs = []string{"data:image/png;base64,abc123"}
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"a fresh landscape"}`)
 
-	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/png")
-		w.Write(imageData)
-	}))
-	defer imgServer.Close()
-
-	var requestPath string
-	var requestBody map[string]any
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestPath = r.URL.Path
-		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"images":[{"url":"%s/generated.png"}],"has_nsfw_concepts":[false]}`, imgServer.URL)
-	}))
-	defer falServer.Close()
-
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var receivedData []byte
-
-	deps := &tools.ImageGenDeps{
-		SendImage: func(filename string, data io.Reader, caption string) error {
-			var err error
-			receivedData, err = io.ReadAll(data)
-			return err
-		},
-		SendText:        func(string) error { return nil },
-		ImageWg:         &wg,
-		ImageRunning:    &imageRunning,
-		Ctx:             context.Background(),
-		APIKey:          "test-key",
-		Model:           "text-model",
-		EditModel:       "fal-ai/nano-banana-2/edit",
-		SourceImageURLs: []string{"data:image/png;base64,abc123"},
-		SafetyChecker:   true,
-		TimeoutSeconds:  5,
-		BaseURL:         falServer.URL,
+	if call.path != "/text-model" {
+		t.Errorf("expected generate endpoint path, got %q", call.path)
 	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"a fresh landscape"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
+	if _, ok := call.body["image_urls"]; ok {
+		t.Errorf("did not expect source image URLs for omitted mode generation: %#v", call.body["image_urls"])
 	}
-
-	wg.Wait()
-
-	if requestPath != "/text-model" {
-		t.Errorf("expected generate endpoint path, got %q", requestPath)
-	}
-	if _, ok := requestBody["image_urls"]; ok {
-		t.Fatalf("did not expect source image URLs for omitted mode generation: %#v", requestBody["image_urls"])
-	}
-	if string(receivedData) != string(imageData) {
-		t.Errorf("expected generated image data %q, got %q", imageData, receivedData)
+	if sent.image != "landscape" {
+		t.Errorf("image data = %q", sent.image)
 	}
 }
 
 func TestImageGenEditModeUsesEditModelAndSourceImages(t *testing.T) {
-	imageData := []byte("edited-image-data")
+	var call falCall
+	deps, sent := newImageGenDeps(t, falAnswering(t, &call, "edited", `{"images":[{"url":"IMAGE_URL"}],"description":""}`))
+	deps.SourceImageURLs = []string{"data:image/png;base64,abc123"}
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"make it cinematic","mode":"edit","aspect_ratio":"1:1"}`)
 
-	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/png")
-		w.Write(imageData)
-	}))
-	defer imgServer.Close()
-
-	var requestPath string
-	var requestBody map[string]any
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestPath = r.URL.Path
-		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"images":[{"url":"%s/edited.png"}],"description":""}`, imgServer.URL)
-	}))
-	defer falServer.Close()
-
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var receivedData []byte
-
-	deps := &tools.ImageGenDeps{
-		SendImage: func(filename string, data io.Reader, caption string) error {
-			var err error
-			receivedData, err = io.ReadAll(data)
-			return err
-		},
-		SendText:        func(string) error { return nil },
-		ImageWg:         &wg,
-		ImageRunning:    &imageRunning,
-		Ctx:             context.Background(),
-		APIKey:          "test-key",
-		Model:           "text-model",
-		EditModel:       "fal-ai/nano-banana-2/edit",
-		SourceImageURLs: []string{"data:image/png;base64,abc123"},
-		SafetyChecker:   true,
-		TimeoutSeconds:  5,
-		BaseURL:         falServer.URL,
+	if call.path != "/fal-ai/nano-banana-2/edit" {
+		t.Errorf("expected edit endpoint path, got %q", call.path)
 	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"make it cinematic","mode":"edit","aspect_ratio":"1:1"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-
-	wg.Wait()
-
-	if requestPath != "/fal-ai/nano-banana-2/edit" {
-		t.Errorf("expected edit endpoint path, got %q", requestPath)
-	}
-	imageURLs, ok := requestBody["image_urls"].([]any)
+	imageURLs, ok := call.body["image_urls"].([]any)
 	if !ok || len(imageURLs) != 1 || imageURLs[0] != "data:image/png;base64,abc123" {
-		t.Fatalf("unexpected image_urls payload: %#v", requestBody["image_urls"])
+		t.Errorf("unexpected image_urls payload: %#v", call.body["image_urls"])
 	}
-	if requestBody["prompt"] != "make it cinematic" {
-		t.Errorf("expected prompt in request body, got %#v", requestBody["prompt"])
+	if call.body["prompt"] != "make it cinematic" {
+		t.Errorf("expected prompt in request body, got %#v", call.body["prompt"])
 	}
-	if string(receivedData) != string(imageData) {
-		t.Errorf("expected edited image data %q, got %q", imageData, receivedData)
-	}
-}
-
-func TestVisualMemorySaveToolStoresCurrentSourceImages(t *testing.T) {
-	store := newToolTestStore(t)
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	deps := &tools.ImageGenDeps{
-		SendImage:       func(string, io.Reader, string) error { return nil },
-		SendText:        func(string) error { return nil },
-		ImageWg:         &wg,
-		ImageRunning:    &imageRunning,
-		Ctx:             context.Background(),
-		APIKey:          "test-key",
-		Model:           "text-model",
-		SourceImageURLs: []string{"data:image/png;base64,YWxpY2U="},
-		SafetyChecker:   true,
-		TimeoutSeconds:  5,
-		VisualStore:     store,
-		ServerID:        "srv1",
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(store, "srv1", 0, 0, send, react, nil, deps, 2)
-
-	result, err := r.Dispatch(context.Background(), "visual_memory_save", json.RawMessage(`{"label":"Alice","description":"Alice in a red jacket","user_id":"user1"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-	if !strings.Contains(result, "Visual memory saved") {
-		t.Fatalf("unexpected result: %q", result)
-	}
-
-	rows, total, err := store.ListVisual(context.Background(), memory.VisualListOptions{ServerID: "srv1", Query: "alice", Limit: 10})
-	if err != nil {
-		t.Fatalf("ListVisual() error: %v", err)
-	}
-	if total != 1 || len(rows) != 1 || rows[0].Label != "Alice" {
-		t.Fatalf("expected saved visual memory for Alice, got total=%d rows=%+v", total, rows)
+	if sent.image != "edited" {
+		t.Errorf("image data = %q", sent.image)
 	}
 }
 
-func TestVisualMemoryRecallToolReturnsReferenceIDs(t *testing.T) {
-	store := newToolTestStore(t)
+func saveAliceReference(t *testing.T, store *memory.Store) string {
+	t.Helper()
 	save, err := store.SaveVisual(context.Background(), memory.VisualSaveOptions{
 		Label:       "Alice",
 		Description: "Alice in a red jacket",
@@ -719,143 +296,54 @@ func TestVisualMemoryRecallToolReturnsReferenceIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SaveVisual() error: %v", err)
 	}
+	return save.ID
+}
 
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	deps := &tools.ImageGenDeps{
-		SendImage:      func(string, io.Reader, string) error { return nil },
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "text-model",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-		VisualStore:    store,
-		ServerID:       "srv1",
+func TestVisualMemorySaveToolStoresCurrentSourceImages(t *testing.T) {
+	deps, _ := newImageGenDeps(t, http.NotFound)
+	deps.VisualStore, deps.ServerID = newToolTestStore(t), "srv1"
+	deps.SourceImageURLs = []string{"data:image/png;base64,YWxpY2U="}
+	result, _ := dispatchImageTool(t, deps, "visual_memory_save", `{"label":"Alice","description":"Alice in a red jacket","user_id":"user1"}`)
+
+	if !strings.Contains(result, "Visual memory saved") {
+		t.Fatalf("unexpected result: %q", result)
 	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(store, "srv1", 0, 0, send, react, nil, deps, 2)
-
-	result, err := r.Dispatch(context.Background(), "visual_memory_recall", json.RawMessage(`{"query":"alice"}`))
+	rows, total, err := deps.VisualStore.ListVisual(context.Background(), memory.VisualListOptions{ServerID: "srv1", Query: "alice", Limit: 10})
 	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
+		t.Fatalf("ListVisual() error: %v", err)
 	}
-	if !strings.Contains(result, save.ID) || !strings.Contains(result, "Alice in a red jacket") {
+	if total != 1 || len(rows) != 1 || rows[0].Label != "Alice" {
+		t.Fatalf("expected saved visual memory for Alice, got total=%d rows=%+v", total, rows)
+	}
+}
+
+func TestVisualMemoryRecallToolReturnsReferenceIDs(t *testing.T) {
+	deps, _ := newImageGenDeps(t, http.NotFound)
+	deps.VisualStore, deps.ServerID = newToolTestStore(t), "srv1"
+	id := saveAliceReference(t, deps.VisualStore)
+	result, _ := dispatchImageTool(t, deps, "visual_memory_recall", `{"query":"alice"}`)
+
+	if !strings.Contains(result, id) || !strings.Contains(result, "Alice in a red jacket") {
 		t.Fatalf("recall result did not include saved reference: %q", result)
 	}
 }
 
 func TestImageGenUsesStoredReferenceImageIDs(t *testing.T) {
-	store := newToolTestStore(t)
-	save, err := store.SaveVisual(context.Background(), memory.VisualSaveOptions{
-		Label:       "Alice",
-		Description: "Alice in a red jacket",
-		ServerID:    "srv1",
-		ContentType: "image/png",
-		Data:        []byte("alice-reference"),
-	})
-	if err != nil {
-		t.Fatalf("SaveVisual() error: %v", err)
+	var call falCall
+	deps, _ := newImageGenDeps(t, falAnswering(t, &call, "detective", `{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[false]}`))
+	deps.VisualStore, deps.ServerID = newToolTestStore(t), "srv1"
+	id := saveAliceReference(t, deps.VisualStore)
+	dispatchImageTool(t, deps, "generate_image", fmt.Sprintf(`{"prompt":"Alice as a detective","reference_image_ids":["%s"]}`, id))
+
+	if call.path != "/fal-ai/nano-banana-2/edit" {
+		t.Errorf("expected edit endpoint for references, got %q", call.path)
 	}
-
-	imageData := []byte("generated-image-data")
-	imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/png")
-		w.Write(imageData)
-	}))
-	defer imgServer.Close()
-
-	var requestPath string
-	var requestBody map[string]any
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestPath = r.URL.Path
-		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"images":[{"url":"%s/generated.png"}],"has_nsfw_concepts":[false]}`, imgServer.URL)
-	}))
-	defer falServer.Close()
-
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	deps := &tools.ImageGenDeps{
-		SendImage:      func(string, io.Reader, string) error { return nil },
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "text-model",
-		EditModel:      "fal-ai/nano-banana-2/edit",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-		BaseURL:        falServer.URL,
-		VisualStore:    store,
-		ServerID:       "srv1",
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(store, "srv1", 0, 0, send, react, nil, deps, 2)
-
-	_, err = r.Dispatch(context.Background(), "generate_image", json.RawMessage(fmt.Sprintf(`{"prompt":"Alice as a detective","reference_image_ids":["%s"]}`, save.ID)))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-
-	wg.Wait()
-
-	if requestPath != "/fal-ai/nano-banana-2/edit" {
-		t.Errorf("expected edit endpoint for references, got %q", requestPath)
-	}
-	imageURLs, ok := requestBody["image_urls"].([]any)
+	imageURLs, ok := call.body["image_urls"].([]any)
 	if !ok || len(imageURLs) != 1 {
-		t.Fatalf("expected one reference image URL, got %#v", requestBody["image_urls"])
+		t.Fatalf("expected one reference image URL, got %#v", call.body["image_urls"])
 	}
 	if got := imageURLs[0].(string); !strings.HasPrefix(got, "data:image/png;base64,") {
 		t.Fatalf("expected stored reference as png data URL, got %q", got)
-	}
-}
-
-func TestImageGenEditModeWithoutSourceImagesReturnsError(t *testing.T) {
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	deps := &tools.ImageGenDeps{
-		SendImage:      func(string, io.Reader, string) error { return nil },
-		SendText:       func(string) error { return nil },
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "text-model",
-		EditModel:      "fal-ai/nano-banana-2/edit",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	result, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"make it cinematic","mode":"edit"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-
-	if !strings.Contains(result, "requires an attached or replied-to image") {
-		t.Errorf("expected missing source image message, got %q", result)
-	}
-	if r.ImageGenCalled {
-		t.Error("ImageGenCalled should be false when edit mode has no source images")
-	}
-	if imageRunning.Load() {
-		t.Error("ImageRunning should not be set when edit mode has no source images")
 	}
 }
 
@@ -869,86 +357,41 @@ func TestImageGenRefusedPromptRetriesWithSeedream(t *testing.T) {
 		"no_media_generated":       noMediaGeneratedRefusal,
 	} {
 		t.Run(name, func(t *testing.T) {
-			imageData := []byte("seedream-image-data")
-			imgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "image/jpeg")
-				w.Write(imageData)
-			}))
-			defer imgServer.Close()
-
 			var requestPaths []string
-			var fallbackBody map[string]any
-			falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var fallback falCall
+			seedream := falAnswering(t, &fallback, "seedream", `{"images":[{"url":"IMAGE_URL","content_type":"image/jpeg"}],"seed":1}`)
+			deps, sent := newImageGenDeps(t, func(w http.ResponseWriter, r *http.Request) {
 				requestPaths = append(requestPaths, r.URL.Path)
-				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path == "/fal-ai/nano-banana-2" {
 					w.WriteHeader(http.StatusUnprocessableEntity)
 					fmt.Fprint(w, refusal)
 					return
 				}
-				if err := json.NewDecoder(r.Body).Decode(&fallbackBody); err != nil {
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				fmt.Fprintf(w, `{"images":[{"url":"%s/image.jpg","content_type":"image/jpeg"}],"seed":1}`, imgServer.URL)
-			}))
-			defer falServer.Close()
-
-			var imageRunning atomic.Bool
-			var wg sync.WaitGroup
-			var receivedFilename string
-			var receivedData []byte
-			var sentText []string
-			deps := &tools.ImageGenDeps{
-				SendImage: func(filename string, data io.Reader, caption string) error {
-					receivedFilename = filename
-					var err error
-					receivedData, err = io.ReadAll(data)
-					return err
-				},
-				SendText: func(content string) error {
-					sentText = append(sentText, content)
-					return nil
-				},
-				ImageWg:        &wg,
-				ImageRunning:   &imageRunning,
-				Ctx:            context.Background(),
-				APIKey:         "test-key",
-				Model:          "fal-ai/nano-banana-2",
-				SafetyChecker:  false,
-				TimeoutSeconds: 5,
-				BaseURL:        falServer.URL,
-			}
-
-			send := func(string) error { return nil }
-			react := func(string) error { return nil }
-			r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-			_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"Star Wars game cover parody","aspect_ratio":"16:9"}`))
-			if err != nil {
-				t.Fatalf("Dispatch() error: %v", err)
-			}
-			wg.Wait()
+				seedream(w, r)
+			})
+			deps.Model = "fal-ai/nano-banana-2"
+			deps.SafetyChecker = false
+			dispatchImageTool(t, deps, "generate_image", `{"prompt":"Star Wars game cover parody","aspect_ratio":"16:9"}`)
 
 			wantPaths := []string{"/fal-ai/nano-banana-2", "/fal-ai/bytedance/seedream/v4.5/text-to-image"}
-			if strings.Join(requestPaths, ",") != strings.Join(wantPaths, ",") {
+			if !slices.Equal(requestPaths, wantPaths) {
 				t.Fatalf("request paths = %v, want %v", requestPaths, wantPaths)
 			}
-			if fallbackBody["prompt"] != "Star Wars game cover parody" {
-				t.Errorf("fallback prompt = %#v", fallbackBody["prompt"])
+			if fallback.body["prompt"] != "Star Wars game cover parody" {
+				t.Errorf("fallback prompt = %#v", fallback.body["prompt"])
 			}
-			size, ok := fallbackBody["image_size"].(map[string]any)
+			size, ok := fallback.body["image_size"].(map[string]any)
 			if !ok || size["width"].(float64) <= size["height"].(float64) {
-				t.Errorf("fallback image_size = %#v, want a landscape width and height", fallbackBody["image_size"])
+				t.Errorf("fallback image_size = %#v, want a landscape width and height", fallback.body["image_size"])
 			}
-			if len(sentText) != 0 {
-				t.Errorf("expected no error message, got %q", sentText)
+			if len(sent.texts) != 0 {
+				t.Errorf("expected no error message, got %q", sent.texts)
 			}
-			if receivedFilename != "generated.jpg" {
-				t.Errorf("filename = %q, want generated.jpg", receivedFilename)
+			if sent.filename != "generated.jpg" {
+				t.Errorf("filename = %q, want generated.jpg", sent.filename)
 			}
-			if string(receivedData) != string(imageData) {
-				t.Errorf("image data = %q, want %q", receivedData, imageData)
+			if sent.image != "seedream" {
+				t.Errorf("image data = %q", sent.image)
 			}
 		})
 	}
@@ -956,50 +399,21 @@ func TestImageGenRefusedPromptRetriesWithSeedream(t *testing.T) {
 
 func TestImageGenContentPolicyRefusalWithSafetyCheckerSaysWhy(t *testing.T) {
 	var requestPaths []string
-	falServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	deps, sent := newImageGenDeps(t, func(w http.ResponseWriter, r *http.Request) {
 		requestPaths = append(requestPaths, r.URL.Path)
-		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnprocessableEntity)
 		fmt.Fprint(w, contentPolicyRefusal)
-	}))
-	defer falServer.Close()
-
-	var imageRunning atomic.Bool
-	var wg sync.WaitGroup
-	var sentText string
-	deps := &tools.ImageGenDeps{
-		SendImage: func(string, io.Reader, string) error {
-			t.Error("SendImage should not be called for a refused prompt")
-			return nil
-		},
-		SendText: func(content string) error {
-			sentText = content
-			return nil
-		},
-		ImageWg:        &wg,
-		ImageRunning:   &imageRunning,
-		Ctx:            context.Background(),
-		APIKey:         "test-key",
-		Model:          "fal-ai/nano-banana-2",
-		SafetyChecker:  true,
-		TimeoutSeconds: 5,
-		BaseURL:        falServer.URL,
-	}
-
-	send := func(string) error { return nil }
-	react := func(string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, deps, 2)
-
-	_, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"Star Wars game cover parody"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() error: %v", err)
-	}
-	wg.Wait()
+	})
+	deps.Model = "fal-ai/nano-banana-2"
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"Star Wars game cover parody"}`)
 
 	if len(requestPaths) != 1 {
 		t.Errorf("expected no fallback request with the safety checker on, got paths %v", requestPaths)
 	}
-	if !strings.Contains(sentText, "refused this prompt") {
-		t.Errorf("expected refusal message, got %q", sentText)
+	if len(sent.texts) != 1 || !strings.Contains(sent.texts[0], "refused this prompt") {
+		t.Errorf("expected refusal message, got %q", sent.texts)
+	}
+	if sent.filename != "" {
+		t.Error("SendImage should not be called for a refused prompt")
 	}
 }
