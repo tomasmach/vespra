@@ -313,6 +313,19 @@ func TestUpdateAgentPreservesChannels(t *testing.T) {
 	}
 }
 
+func TestUpdateAgentRejectsBadSettings(t *testing.T) {
+	ts := newTestServer(t, "[[agents]]\nid = \"a\"\nserver_id = \"100\"\n[[agents]]\nid = \"b\"\nserver_id = \"200\"\n")
+
+	callAPI(t, "PUT", ts.URL+"/api/agents/b", `{"server_id":"100"}`, http.StatusConflict)
+
+	body := callAPI(t, "PUT", ts.URL+"/api/agents/b", `{"server_id":"200","provider":"glm"}`, http.StatusBadRequest)
+	if !strings.Contains(string(body), "glm_key is not configured") {
+		t.Errorf("error %q does not say what is wrong", body)
+	}
+
+	callAPI(t, "PUT", ts.URL+"/api/agents/b", `{"server_id":"300"}`, http.StatusNoContent)
+}
+
 func TestUpdateAgentPreservesImageResolution(t *testing.T) {
 	srv := newTestWebServer(t, "[[agents]]\nid = \"a\"\nserver_id = \"111\"\n[agents.image]\nresolution = \"4K\"\n")
 	ts := httptest.NewServer(srv.Handler())
