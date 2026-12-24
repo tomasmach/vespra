@@ -322,7 +322,8 @@ func IsStageDirection(s string) bool {
 // SplitMessage splits s into chunks of at most limit UTF-16 code units,
 // matching Discord's 2000-character limit which is measured in UTF-16 units.
 // A chunk ends after a line break when one falls in its second half, else
-// after a space, so words and short lines stay whole.
+// after a space, so words and short lines stay whole. A code block cut in two
+// is closed in one chunk and reopened with its language in the next.
 func SplitMessage(s string, limit int) []string {
 	return splitMessage(s, limit, 0)
 }
@@ -330,40 +331,87 @@ func SplitMessage(s string, limit int) []string {
 // splitMessage is SplitMessage that, when maxParts > 0, only takes a break
 // after which the rest still fits in the remaining parts.
 func splitMessage(s string, limit, maxParts int) []string {
+	if block, _ := openBlock(s, len(s), ""); block != "" && cutAt(s, limit) < len(s) {
+		s += "\n" + codeFence
+	}
 	var parts []string
+	var part, block string
 	for {
-		end := cutAt(s, limit)
-		if end == len(s) {
-			return append(parts, s)
+		fits := func(rest, block string) bool {
+			return maxParts <= 0 || hardParts(rest, block, limit) <= maxParts-len(parts)-1
 		}
-		fits := func(b int) bool {
-			return maxParts <= 0 || hardParts(s[b:], limit) <= maxParts-len(parts)-1
+		part, s, block = nextPart(s, block, limit, fits)
+		parts = append(parts, part)
+		if s == "" {
+			return parts
 		}
-		end = lastBreak(s[:end], fits)
-		parts = append(parts, s[:end])
-		s = s[end:]
 	}
 }
 
-// lastBreak returns where head should end: after its last line break in the
-// second half, else after its last space, else at its end. A break is taken
-// only when fits accepts it.
-func lastBreak(head string, fits func(int) bool) int {
-	if i := strings.LastIndex(head, "\n"); i >= len(head)/2 && fits(i+1) {
-		return i + 1
+// nextPart cuts the first part off s, which starts in the code block that the
+// line block opens, or outside one when block is empty. It returns the part,
+// the rest and the block the rest starts in. The part ends after the last line
+// break in its second half, else after its last space, when fits accepts what
+// is left, else at the limit.
+func nextPart(s, block string, limit int, fits func(rest, block string) bool) (string, string, string) {
+	room := limit - len(block)
+	end := cutAt(s, room)
+	if end == len(s) {
+		return block + s, "", ""
 	}
-	if i := strings.LastIndex(head, " "); i > 0 && fits(i+1) {
-		return i + 1
+	if cutBlock, _ := openBlock(s, outsideBackticks(s, end), block); cutBlock != "" {
+		end = cutAt(s, room-len("\n"+codeFence))
 	}
-	return len(head)
+	var breaks []int
+	if i := strings.LastIndex(s[:end], "\n"); i >= end/2 {
+		breaks = append(breaks, i+1)
+	}
+	if i := strings.LastIndex(s[:end], " "); i > 0 {
+		breaks = append(breaks, i+1)
+	}
+	for _, b := range breaks {
+		part, rest, restBlock := cutPart(s, block, b)
+		if cutAt(part, limit) == len(part) && fits(rest, restBlock) {
+			return part, rest, restBlock
+		}
+	}
+	return cutPart(s, block, end)
+}
+
+// cutPart splits s at end, or before a code fence that end would tear apart or
+// separate from its code, and closes a code block left open there.
+func cutPart(s, block string, end int) (string, string, string) {
+	end = outsideBackticks(s, end)
+	restBlock, start := openBlock(s, end, block)
+	if start > 0 && strings.HasPrefix(restBlock, strings.TrimRight(s[start:end], " \n")) {
+		end, restBlock = start, ""
+	}
+	part, rest := block+s[:end], s[end:]
+	if restBlock == "" {
+		return part, rest, ""
+	}
+	if !strings.HasSuffix(part, "\n") {
+		part += "\n"
+	}
+	if code := strings.TrimLeft(rest, "\n"); strings.HasPrefix(code, codeFence) {
+		rest, restBlock = strings.TrimPrefix(code[len(codeFence):], "\n"), ""
+	}
+	return part + codeFence, rest, restBlock
+}
+
+// outsideBackticks moves end to the start of the run of backticks it would cut.
+func outsideBackticks(s string, end int) int {
+	if start := len(strings.TrimRight(s[:end], "`")); start > 0 && strings.HasPrefix(s[end:], "`") {
+		return start
+	}
+	return end
 }
 
 // hardParts returns how many parts s needs when every cut is at the limit.
-// No other split of s needs fewer.
-func hardParts(s string, limit int) int {
-	n := 1
-	for end := cutAt(s, limit); end < len(s); end = cutAt(s, limit) {
-		s = s[end:]
+func hardParts(s, block string, limit int) int {
+	n := 0
+	for s != "" {
+		_, s, block = nextPart(s, block, limit, func(string, string) bool { return false })
 		n++
 	}
 	return n
