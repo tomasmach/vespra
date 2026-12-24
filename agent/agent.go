@@ -1543,7 +1543,8 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 // this channel. schedule_task is left out so a task cannot create more tasks;
 // list_tasks and cancel_task stay so a recurring task can stop itself.
 // A one-shot task is deleted here, once its message is sent or its attempt ends,
-// and not when it fires.
+// and not when it fires. It stays for the scheduler's retry when a failed model
+// call or a restart ended the attempt before anything was sent.
 func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Task) {
 	deleteOneShot := func() {}
 	if a.scheduleStore != nil {
@@ -1556,7 +1557,6 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 					a.logger.Warn("delete finished scheduled task", "error", err, "task_id", task.ID)
 				}
 			})
-			defer deleteOneShot()
 		}
 	}
 	a.lastActive.Store(time.Now().UnixNano())
@@ -1607,7 +1607,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 		tools.RegisterMessageSearch(reg, a.resources.Session, a.serverID, a.channelID, nil)
 	}
 	llmMsgs := append(slices.Clone(a.history), llm.Message{Role: "user", Content: content})
-	a.processTurn(ctx, cfg, turnParams{
+	_, err := a.processTurn(ctx, cfg, turnParams{
 		mode:         mode,
 		systemPrompt: systemPrompt,
 		sendFn:       sendFn,
@@ -1617,6 +1617,9 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 		addressed:    true,
 		maxIter:      max(cfg.Agent.MaxToolIterations, scheduledTaskMinIter),
 	})
+	if err == nil {
+		deleteOneShot()
+	}
 }
 
 // handleInternalMessage processes a system-generated message (e.g., web search results)
@@ -1657,7 +1660,7 @@ func (a *ChannelAgent) handleInternalMessage(ctx context.Context, content string
 	// The search results are a transient system message and must not stay in
 	// history. The answer does, so a follow-up question finds what the bot said.
 	history := a.history
-	answer := a.processTurn(ctx, cfg, turnParams{
+	answer, _ := a.processTurn(ctx, cfg, turnParams{
 		mode:         mode,
 		systemPrompt: sb.String(),
 		sendFn:       sendFn,
@@ -2070,8 +2073,8 @@ func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tool
 // conversation, sends the reply, and updates history. Both handleMessage and
 // handleMessages delegate here after preparing their inputs. It returns the
 // text the bot sent, "" when it sent none; a reply sent before the turn failed
-// counts.
-func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp turnParams) string {
+// counts. The error is the LLM call that ended the turn early.
+func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp turnParams) (string, error) {
 	chatOpts := a.chatOptions()
 
 	maxIter := cfg.Agent.MaxToolIterations
@@ -2084,7 +2087,8 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	var toolCalls []toolCallRecord
 	var assistantContent string
 	var lastChoice llm.Choice // most recent LLM response, kept for diagnostics
-	postReplyIter := -1       // iteration at which the reply tool first fired
+	var chatErr error
+	postReplyIter := -1 // iteration at which the reply tool first fired
 	for iter := 0; ; iter++ {
 		answerRound := iter == maxIter
 		if answerRound && tp.reg.Replied && !tp.reg.WebFetchCalled {
@@ -2109,8 +2113,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			}
 			a.logger.Error("llm chat error", "error", err, "model", effectiveModel)
 			if !answerRound || ctx.Err() != nil {
-				return tp.reg.ReplyText
+				return tp.reg.ReplyText, err
 			}
+			chatErr = err
 			break
 		}
 		lastChoice = choice
@@ -2322,9 +2327,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		}
 	}
 	if tp.reg.Replied {
-		return tp.reg.ReplyText
+		return tp.reg.ReplyText, chatErr
 	}
-	return assistantContent
+	return assistantContent, chatErr
 }
 
 // shouldSuppressSmartMode reports whether plain-text content from the LLM should

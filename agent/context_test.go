@@ -286,6 +286,26 @@ func TestEarlierImagesNobodyCanSeeAreNotDownloaded(t *testing.T) {
 	}
 }
 
+func TestReminderSurvivesAFailedTurn(t *testing.T) {
+	a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, `{"role":"assistant","content":""}`)
+	a.scheduleStore = openTestScheduleStore(t)
+	task, err := a.scheduleStore.Create(context.Background(), "server", "channel", "u1", "remind me about the tram", time.Now().Add(time.Hour).Format("2006-01-02 15:04"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aborted, restart := context.WithCancel(context.Background())
+	restart()
+
+	a.handleScheduledTask(aborted, task)
+	if kept, err := a.scheduleStore.Exists(context.Background(), task.ID); err != nil || !kept {
+		t.Fatalf("reminder kept after a turn that failed before sending = %v, %v, want true", kept, err)
+	}
+	a.handleScheduledTask(context.Background(), task)
+	if kept, err := a.scheduleStore.Exists(context.Background(), task.ID); err != nil || kept {
+		t.Errorf("reminder kept after a finished turn = %v, %v, want false", kept, err)
+	}
+}
+
 // The answer to a web search stays in history so a follow-up question finds
 // it; the raw search results do not.
 func TestWebSearchAnswerStaysInHistory(t *testing.T) {
