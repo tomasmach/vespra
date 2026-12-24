@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -115,5 +116,43 @@ func TestForgetVisualHidesAndRemovesFile(t *testing.T) {
 	}
 	if _, err := os.Stat(row.FilePath); !os.IsNotExist(err) {
 		t.Fatalf("expected file removal, got stat err %v", err)
+	}
+}
+
+func TestRecallVisualFindsMemoriesFromAPhrase(t *testing.T) {
+	store := newTestStore(t, nil)
+	ctx := context.Background()
+
+	for label, description := range map[string]string{
+		"Bob":   "Šimonův bratr in a red jacket",
+		"Alice": "group photo at the lake",
+		"Rex":   "brown dog",
+	} {
+		if _, err := store.SaveVisual(ctx, VisualSaveOptions{
+			Label: label, Description: description, ServerID: "srv1", ContentType: "image/png", Data: []byte(label),
+		}); err != nil {
+			t.Fatalf("SaveVisual(%q) error: %v", label, err)
+		}
+	}
+
+	for query, want := range map[string][]string{
+		"red jacket":       {"Bob"},
+		"Bob red jacket":   {"Bob"},
+		"photo of Bob":     {"Bob", "Alice"},
+		"ŠIMONŮV bratr":    {"Bob"},
+		"unrelated words":  nil,
+		"picture of a cat": nil,
+	} {
+		rows, err := store.RecallVisual(ctx, query, "srv1", 5)
+		if err != nil {
+			t.Fatalf("RecallVisual(%q) error: %v", query, err)
+		}
+		var got []string
+		for _, row := range rows {
+			got = append(got, row.Label)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("RecallVisual(%q) = %v, want %v", query, got, want)
+		}
 	}
 }

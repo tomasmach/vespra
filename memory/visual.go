@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -231,13 +232,53 @@ func (s *Store) ListVisual(ctx context.Context, opts VisualListOptions) ([]Visua
 	return out, total, nil
 }
 
-// RecallVisual returns top visual memories for a query.
+// RecallVisual returns the visual memories that match query, best match first,
+// at most topN of them. A memory matches when it contains the whole query, when
+// the query names its label, or when it contains any keyword of the query.
 func (s *Store) RecallVisual(ctx context.Context, query, serverID string, topN int) ([]VisualMemoryRow, error) {
 	if topN == 0 {
 		topN = maxVisualMemoriesPerLabel
 	}
-	rows, _, err := s.ListVisual(ctx, VisualListOptions{ServerID: serverID, Query: query, Limit: topN})
-	return rows, err
+	rows, _, err := s.ListVisual(ctx, VisualListOptions{ServerID: serverID, Limit: -1})
+	if err != nil {
+		return nil, err
+	}
+
+	phrase := normalizeVisualLabel(query)
+	queryWords := wordList(phrase)
+	keywords := keywordTokens(phrase)
+	scores := make(map[string]int, len(rows))
+	for _, row := range rows {
+		description := strings.ToLower(row.Description)
+		words := wordList(row.NormalizedLabel + " " + description)
+		for _, k := range keywords {
+			if strings.Contains(words, " "+k) {
+				scores[row.ID]++
+			}
+		}
+		label := wordList(row.NormalizedLabel)
+		named := label != "" && strings.Contains(queryWords, label)
+		if named || strings.Contains(row.NormalizedLabel, phrase) || strings.Contains(description, phrase) {
+			scores[row.ID] += len(keywords) + 1
+		}
+	}
+
+	rows = slices.DeleteFunc(rows, func(row VisualMemoryRow) bool { return scores[row.ID] == 0 })
+	slices.SortStableFunc(rows, func(a, b VisualMemoryRow) int { return scores[b.ID] - scores[a.ID] })
+	if topN > 0 && len(rows) > topN {
+		rows = rows[:topN]
+	}
+	return rows, nil
+}
+
+// wordList returns the words of text with a space around each, so a whole word
+// or a word prefix can be found as a substring. It is empty without words.
+func wordList(text string) string {
+	words := splitWords(text)
+	if len(words) == 0 {
+		return ""
+	}
+	return " " + strings.Join(words, " ") + " "
 }
 
 // GetVisual returns one active visual memory by ID.
