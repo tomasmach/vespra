@@ -115,6 +115,7 @@ type ChannelAgent struct {
 	imageRunning      atomic.Bool    // prevents concurrent image generations
 	imageWg           sync.WaitGroup // tracks in-flight image generation goroutines
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
+	awaitsAnswer      atomic.Bool    // true from a post of the bot, or the start of the agent, to the next message
 
 	lastSeenID string // newest channel message history already covers; catchUp loads what came after it
 
@@ -658,7 +659,7 @@ func (a *ChannelAgent) channelSendFn(channelID string, replyTo *discordgo.Messag
 }
 
 func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClient *llm.Client, images *imageCache, resources *AgentResources) *ChannelAgent {
-	return &ChannelAgent{
+	a := &ChannelAgent{
 		channelID:  channelID,
 		serverID:   serverID,
 		cfgStore:   cfgStore,
@@ -673,6 +674,8 @@ func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClie
 		taskCh:     make(chan schedule.Task, 100),
 		logger:     slog.With("server_id", serverID, "channel_id", channelID),
 	}
+	a.awaitsAnswer.Store(true)
+	return a
 }
 
 // threadParentID returns the parent channel ID when the agent's channel is a
@@ -1027,6 +1030,28 @@ func isDirectedAtOther(msg *discordgo.MessageCreate, botID, botName string) bool
 	return true
 }
 
+// isForSomeoneElse reports whether a message is meant for another person, so
+// the bot does not have to look at it. It is stricter than isDirectedAtOther:
+// a message that names the bot by its server nickname or role is not for
+// someone else.
+func (a *ChannelAgent) isForSomeoneElse(msg *discordgo.MessageCreate, botID, botName string) bool {
+	if !isDirectedAtOther(msg, botID, botName) {
+		return false
+	}
+	state := a.resources.Session.State
+	member, err := state.Member(msg.GuildID, botID)
+	if err != nil {
+		return false
+	}
+	state.RLock()
+	nick, roles := member.Nick, slices.Clone(member.Roles)
+	state.RUnlock()
+	namesRole := slices.ContainsFunc(msg.MentionRoles, func(role string) bool { return slices.Contains(roles, role) })
+	namesNick := slices.ContainsFunc(strings.Fields(nick), func(word string) bool { return containsBotName(msg.Content, word) }) ||
+		nick != "" && strings.Contains(strings.ToLower(msg.Content), strings.ToLower(nick))
+	return !namesRole && !namesNick
+}
+
 // looksLikeBotName reports whether name is likely a morphological variant of
 // botName by checking that the two share a long common prefix (≥75% of the
 // longer string, minimum 4 runes). This handles declensions in inflected
@@ -1084,16 +1109,15 @@ func containsBotName(content, botName string) bool {
 // turnParams holds the inputs needed by processTurn, allowing handleMessage and
 // handleMessages to share the tool-call loop and post-processing logic.
 type turnParams struct {
-	mode            string
-	systemPrompt    string
-	sendFn          func(string) error
-	reg             *tools.Registry
-	llmMsgs         []llm.Message
-	userMsgText     string // human-readable user input for conversation logging
-	internal        bool   // true for system-generated turns (e.g., web search results); skips LogConversation
-	maxIter         int    // override cfg.Agent.MaxToolIterations; 0 = use config default
-	addressed       bool   // true when the user directly @mentioned the bot
-	directedAtOther bool   // true when the message targets a specific other user (not the bot); zero-value (false) is safe for internal paths
+	mode         string
+	systemPrompt string
+	sendFn       func(string) error
+	reg          *tools.Registry
+	llmMsgs      []llm.Message
+	userMsgText  string // human-readable user input for conversation logging
+	internal     bool   // true for system-generated turns (e.g., web search results); skips LogConversation
+	maxIter      int    // override cfg.Agent.MaxToolIterations; 0 = use config default
+	addressed    bool   // true when the user directly @mentioned the bot
 	// earlierMedia goes to the model in front of llmMsgs and never enters
 	// history; nil when there is none. Next to the newest message it drew a
 	// text-only model away from that message.
@@ -1122,7 +1146,10 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 		}
 	}
 
-	directedAtOther := !addressed && mode == "smart" && isDirectedAtOther(msg, botID, botName)
+	mayAnswerBot := a.awaitsAnswer.Swap(false)
+	if !addressed && !mayAnswerBot && mode == config.ModeSmart && a.isForSomeoneElse(msg, botID, botName) {
+		return
+	}
 
 	stopTyping := func() {}
 	if mode != config.ModeSmart || addressed {
@@ -1157,22 +1184,21 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 
 	earlierMedia := a.startEarlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), recent, botID, botName, msg.ReferencedMessage)
 	a.prepareMedia(ctx, cfg, &userMsg)
-	systemPrompt := a.buildSystemPrompt(cfg, mode, msg.ChannelID, <-memories, botName, addressed, directedAtOther)
+	systemPrompt := a.buildSystemPrompt(cfg, mode, msg.ChannelID, <-memories, botName, addressed)
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
 	copy(llmMsgs, a.history)
 	llmMsgs = append(llmMsgs, userMsg)
 
 	a.processTurn(ctx, cfg, turnParams{
-		mode:            mode,
-		systemPrompt:    systemPrompt,
-		sendFn:          sendFn,
-		reg:             reg,
-		llmMsgs:         llmMsgs,
-		earlierMedia:    <-earlierMedia,
-		lastMessageID:   msg.ID,
-		userMsgText:     messageLine(msg.Message, botID, botName),
-		addressed:       addressed,
-		directedAtOther: directedAtOther,
+		mode:          mode,
+		systemPrompt:  systemPrompt,
+		sendFn:        sendFn,
+		reg:           reg,
+		llmMsgs:       llmMsgs,
+		earlierMedia:  <-earlierMedia,
+		lastMessageID: msg.ID,
+		userMsgText:   messageLine(msg.Message, botID, botName),
+		addressed:     addressed,
 	})
 }
 
@@ -1402,15 +1428,9 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		}
 	}
 
-	var allDirectedAtOther bool
-	if !anyAddressed && mode == "smart" {
-		allDirectedAtOther = true
-		for _, m := range msgs {
-			if !isDirectedAtOther(m, botID, botName) {
-				allDirectedAtOther = false
-				break
-			}
-		}
+	mayAnswerBot := a.awaitsAnswer.Swap(false)
+	if !anyAddressed && !mayAnswerBot && mode == config.ModeSmart && !slices.ContainsFunc(msgs, func(m *discordgo.MessageCreate) bool { return !a.isForSomeoneElse(m, botID, botName) }) {
+		return
 	}
 
 	stopTyping := func() {}
@@ -1468,7 +1488,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	earlierMedia := a.startEarlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
 	a.prepareMedia(ctx, cfg, &combinedUserMsg)
-	systemPrompt := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed, allDirectedAtOther)
+	systemPrompt := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed)
 
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
 	copy(llmMsgs, a.history)
@@ -1480,16 +1500,15 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 
 	a.processTurn(ctx, cfg, turnParams{
-		mode:            mode,
-		systemPrompt:    systemPrompt,
-		sendFn:          sendFn,
-		reg:             reg,
-		llmMsgs:         llmMsgs,
-		earlierMedia:    <-earlierMedia,
-		lastMessageID:   lastMsg.ID,
-		userMsgText:     strings.Join(userLogLines, "\n"),
-		addressed:       anyAddressed,
-		directedAtOther: allDirectedAtOther,
+		mode:          mode,
+		systemPrompt:  systemPrompt,
+		sendFn:        sendFn,
+		reg:           reg,
+		llmMsgs:       llmMsgs,
+		earlierMedia:  <-earlierMedia,
+		lastMessageID: lastMsg.ID,
+		userMsgText:   strings.Join(userLogLines, "\n"),
+		addressed:     anyAddressed,
 	})
 }
 
@@ -1530,7 +1549,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	}
 	content := fmt.Sprintf("[Scheduled task created by <@%s>, scheduled for %s]\n%s", task.UserID, when, task.Prompt)
 	memories := a.recallMemories(ctx, cfg, task.UserID, task.Prompt)
-	systemPrompt := a.buildSystemPrompt(cfg, mode, a.channelID, memories, botName, true, false)
+	systemPrompt := a.buildSystemPrompt(cfg, mode, a.channelID, memories, botName, true)
 	systemPrompt += fmt.Sprintf("\n\nCarry out this scheduled task now. You MUST post a text reply in this channel using the reply tool. If the task is for the person who created it, mention them as <@%s> so Discord notifies them.", task.UserID)
 	guild := !strings.HasPrefix(a.serverID, "DM:")
 	if guild {
@@ -1676,7 +1695,7 @@ func mergeMemories(userMems, contentMems []memory.MemoryRow, limit int) []memory
 
 // buildSystemPrompt assembles the system prompt from the soul text, memories,
 // language override, and response mode.
-func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID string, memories []memory.MemoryRow, botName string, addressed, directedAtOther bool) string {
+func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID string, memories []memory.MemoryRow, botName string, addressed bool) string {
 	var sb strings.Builder
 	if botName != "" {
 		fmt.Fprintf(&sb, "Your Discord username is %s.\n\n", botName)
@@ -1731,8 +1750,6 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 	if mode == config.ModeSmart {
 		if addressed {
 			sb.WriteString("\n\nYou are in smart mode but the user directly mentioned or replied to you — you MUST respond using the `reply` or `react` tools. Prefer `reply` — only use `react` alone when a reaction is clearly more appropriate than words.")
-		} else if directedAtOther {
-			sb.WriteString("\n\nYou are in smart mode. This message is directed at another specific user — you MUST stay silent. Do NOT reply, react, or produce any output.")
 		} else {
 			sb.WriteString("\n\nYou are in smart mode. Decide whether to respond:\n- RESPOND (via `reply` or `react` tools) when: someone asks a question to the channel, continues a conversation with you, mentions your name, shares something interesting or relevant to you\n- STAY SILENT (produce no output at all) when: people are clearly talking to each other, the message is not directed at you, it's a side conversation you're not part of\nUse `react` sparingly — only when the message genuinely resonates, is funny, or deserves acknowledgment. Do not react to most messages; silence is the default.\nDo NOT write meta-commentary about why you are staying silent.")
 		}
@@ -1929,6 +1946,9 @@ func (a *ChannelAgent) makeSendImageFn(channelID string) tools.SendImageFunc {
 			Flags:           discordgo.MessageFlagsSuppressEmbeds,
 			AllowedMentions: safeMentions(),
 		})
+		if err == nil {
+			a.awaitsAnswer.Store(true)
+		}
 		return err
 	}
 }
@@ -1941,6 +1961,9 @@ func (a *ChannelAgent) sendText(channelID, content string, ref *discordgo.Messag
 		Flags:           discordgo.MessageFlagsSuppressEmbeds,
 		AllowedMentions: safeMentions(),
 	})
+	if err == nil {
+		a.awaitsAnswer.Store(true)
+	}
 	return err
 }
 
@@ -2173,10 +2196,8 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 
 	// In smart mode the model should only communicate via reply/react tools.
 	// Suppress any leftover plain-text content that was not sent through a tool.
-	// Messages directed at another user are always suppressed, even if the LLM
-	// called web_search or image_gen.
-	if shouldSuppressSmartMode(tp.mode, assistantContent != "", tp.reg, tp.addressed, tp.internal, tp.directedAtOther) {
-		a.logger.Debug("suppressed smart-mode plain-text non-reply", "content", assistantContent, "directedAtOther", tp.directedAtOther)
+	if shouldSuppressSmartMode(tp.mode, assistantContent != "", tp.reg, tp.addressed, tp.internal) {
+		a.logger.Debug("suppressed smart-mode plain-text non-reply", "content", assistantContent)
 		assistantContent = ""
 	}
 
@@ -2245,6 +2266,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	if newerID(tp.lastMessageID, a.lastSeenID) {
 		a.lastSeenID = tp.lastMessageID
 	}
+	if tp.reg.Polled {
+		a.awaitsAnswer.Store(true)
+	}
 	if assistantContent != "" || tp.reg.Replied || tp.reg.Polled {
 		a.turnCount++
 		if interval := cfg.Agent.MemoryExtractionInterval; interval > 0 && a.turnCount%interval == 0 {
@@ -2268,14 +2292,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 // (emoji reaction) without calling the reply tool, any trailing plain-text is
 // still suppressed — the model should not leak text alongside a bare reaction
 // in smart mode.
-func shouldSuppressSmartMode(mode string, hasContent bool, reg *tools.Registry, addressed, internal, directedAtOther bool) bool {
+func shouldSuppressSmartMode(mode string, hasContent bool, reg *tools.Registry, addressed, internal bool) bool {
 	if mode != config.ModeSmart || !hasContent || reg.Replied || addressed || internal {
 		return false
-	}
-	// Messages directed at another user are always suppressed, even if the LLM
-	// happened to call web_search or image_gen.
-	if directedAtOther {
-		return true
 	}
 	return !reg.WebSearchCalled && !reg.ImageGenCalled
 }

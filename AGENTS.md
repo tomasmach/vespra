@@ -27,6 +27,7 @@ go test -tags sqlite_fts5 ./...
 Change one of these only when the task asks for it, and update the line here in the same PR.
 
 - Response mode is resolved in the order channel, parent channel (threads and forum posts), agent, global (`ResolveResponseMode`).
+- In `smart` mode a message for another person gets no turn, so it costs no LLM or embedding request: it mentions somebody else (a Discord reply that pings its author counts) or starts with `@Name` of someone else. It still gets a turn when it mentions the bot, its role, name or nickname, replies to the bot, or is the first message after the bot posted something or its channel agent started. The next turn reads skipped messages with the other channel messages
 
 ### Conversation and history
 
