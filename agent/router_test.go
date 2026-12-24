@@ -375,6 +375,63 @@ func TestReloadedAgentKeepsSession(t *testing.T) {
 	}
 }
 
+func TestSavedConfigAppliesToRunningChannels(t *testing.T) {
+	const loaded = "[[agents]]\nid=\"a\"\nserver_id=\"srv1\"\n"
+	for _, tc := range []struct {
+		name        string
+		agents      string
+		globalDB    string
+		wantServed  bool
+		wantRunning bool
+	}{
+		{"mode changed", loaded + "response_mode=\"mention\"\n", "vespra.db", true, true},
+		{"global database moved", loaded, "moved/vespra.db", true, true},
+		{"user ignored", loaded + "ignore_users=[\"user1\"]\n", "vespra.db", true, false},
+		{"server removed", "", "vespra.db", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			writeAgentsConfig(t, path, loaded)
+			cfgStore, err := config.NewStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := newTestDiscordSession("bot1", "Vespra")
+			r, err := NewRouter(t.Context(), cfgStore, llm.New(cfgStore), session, map[string]*AgentResources{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.mu.Lock()
+			running := &ChannelAgent{channelID: "chan1", serverID: "srv1", resources: r.loadAgent("srv1"), msgCh: make(chan *discordgo.MessageCreate, 100)}
+			r.agents["chan1"] = running
+			r.mu.Unlock()
+
+			writeAgentsConfig(t, path, tc.agents)
+			saved, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(strings.Replace(string(saved), "vespra.db", tc.globalDB, 1)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cfgStore.Reload(); err != nil {
+				t.Fatal(err)
+			}
+			r.Route(fakeMsg("srv1", "chan1", "user1"))
+
+			if queued := len(running.msgCh) == 1; queued != tc.wantRunning {
+				t.Errorf("message reached the running channel agent = %v, want %v", queued, tc.wantRunning)
+			}
+			if _, ok := r.agents["chan1"]; ok != tc.wantRunning {
+				t.Errorf("channel agent still registered = %v, want %v", ok, tc.wantRunning)
+			}
+			if served := r.MemoryForServer("srv1") != nil; served != tc.wantServed {
+				t.Errorf("server served = %v, want %v", served, tc.wantServed)
+			}
+		})
+	}
+}
+
 func TestIgnoreUserDropsMessage(t *testing.T) {
 	r := newTestRouter(t)
 	registerFakeAgent(t, r, "srv1", []string{"ignored-user"})

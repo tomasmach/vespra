@@ -65,6 +65,7 @@ Change one of these only when the task asks for it, and update the line here in 
 
 - DMs are always served using the default bot session and default memory DB, without needing an `[[agents]]` entry
 - Agents without custom tokens can be hot-loaded from config changes. A custom-token agent is reloaded after a settings change too and keeps the Discord session opened at startup; only a new or changed token needs a restart
+- A saved config applies to every loaded server on its next event. A changed `ignore_users`, `db_path` or bot connection makes the server's channels start over from recent Discord messages. An agent whose token changed keeps its current session until a restart, and a changed global `memory.db_path` needs a restart
 - Config writes use a temp-file-then-rename pattern with validation before overwriting
 - Web server defaults to `:8080`; set `[web] addr` in config to change
 - `web_fetch` connects only to public internet addresses. It checks the IP of every connection, including redirects, so loopback, private, link-local and Tailscale (`100.64.0.0/10`) addresses are refused and the bot cannot read its own web UI or other local services
