@@ -2131,7 +2131,11 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 
 		tp.llmMsgs = append(tp.llmMsgs, choice.Message)
 		var hasFetchTool, readsContent bool
-		for _, tc := range choice.Message.ToolCalls {
+		var webFetches map[int]func() (string, error)
+		if !answerRound {
+			webFetches = tp.reg.StartWebFetches(ctx, choice.Message.ToolCalls)
+		}
+		for i, tc := range choice.Message.ToolCalls {
 			if answerRound && tc.Function.Name != tools.ToolNameReply {
 				tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "tool", Content: "Not run: no tool rounds left in this turn.", ToolCallID: tc.ID})
 				continue
@@ -2143,7 +2147,13 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 				hasFetchTool = true
 			}
 			a.logger.Debug("tool call", "tool", tc.Function.Name)
-			result, err := tp.reg.Dispatch(ctx, tc.Function.Name, []byte(tc.Function.Arguments))
+			var result string
+			var err error
+			if fetchedPage := webFetches[i]; fetchedPage != nil {
+				result, err = fetchedPage()
+			} else {
+				result, err = tp.reg.Dispatch(ctx, tc.Function.Name, []byte(tc.Function.Arguments))
+			}
 			if err != nil {
 				a.logger.Warn("tool dispatch error", "tool", tc.Function.Name, "error", err)
 				result = fmt.Sprintf("Error: %s", err)

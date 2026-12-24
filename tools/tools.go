@@ -99,6 +99,41 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 	return t.Call(ctx, args)
 }
 
+// maxParallelFetches limits how many pages of one round download at a time.
+const maxParallelFetches = 4
+
+// StartWebFetches starts the web_fetch calls of one round together and returns,
+// by index in calls, a function that waits for the result. Use it in place of
+// Dispatch when the turn reaches that call, so WebFetchCalled changes in call order.
+func (r *Registry) StartWebFetches(ctx context.Context, calls []llm.ToolCall) map[int]func() (string, error) {
+	webFetch, ok := r.tools[ToolNameWebFetch]
+	if !ok {
+		return nil
+	}
+	waits := make(map[int]func() (string, error))
+	slots := make(chan struct{}, maxParallelFetches)
+	for i, call := range calls {
+		if call.Function.Name != ToolNameWebFetch {
+			continue
+		}
+		var result string
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			result, err = webFetch.Call(ctx, []byte(call.Function.Arguments))
+		}()
+		waits[i] = func() (string, error) {
+			<-done
+			r.WebFetchCalled = true
+			return result, err
+		}
+	}
+	return waits
+}
+
 // SendFunc sends a text message to the channel.
 type SendFunc func(content string) error
 

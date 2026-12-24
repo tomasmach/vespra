@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/tomasmach/vespra/llm"
 )
 
 func TestWebFetchToolRefusesLocalServer(t *testing.T) {
@@ -128,6 +130,47 @@ func fetchFromLocalServer(t *testing.T, handler http.HandlerFunc) string {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	return result
+}
+
+func TestStartWebFetchesDownloadsTogetherAndKeepsCallOrder(t *testing.T) {
+	bothRequested := make(chan struct{})
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 2 {
+			close(bothRequested)
+		}
+		select {
+		case <-bothRequested:
+			w.Write([]byte("page " + r.URL.Path))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	reg := NewRegistry()
+	reg.Register(&webFetchTool{timeoutSeconds: 5, allowLocal: true})
+	reg.Register(&replyTool{send: func(string) error { return nil }, reg: reg, maxReplyParts: 1})
+	call := func(name, args string) llm.ToolCall {
+		return llm.ToolCall{Function: llm.FunctionCall{Name: name, Arguments: args}}
+	}
+	fetches := reg.StartWebFetches(context.Background(), []llm.ToolCall{
+		call(ToolNameWebFetch, `{"url":"`+srv.URL+`/first"}`),
+		call(ToolNameReply, `{"content":"Looking."}`),
+		call(ToolNameWebFetch, `{"url":"`+srv.URL+`/second"}`),
+	})
+	if len(fetches) != 2 || reg.WebFetchCalled {
+		t.Fatalf("started %d fetches, WebFetchCalled = %v; want 2, false", len(fetches), reg.WebFetchCalled)
+	}
+
+	if result, err := fetches[0](); err != nil || result != "page /first" || !reg.WebFetchCalled {
+		t.Errorf("first fetch = %q, %v, WebFetchCalled = %v", result, err, reg.WebFetchCalled)
+	}
+	if _, err := reg.Dispatch(context.Background(), ToolNameReply, []byte(`{"content":"Looking."}`)); err != nil || reg.WebFetchCalled {
+		t.Errorf("reply: error %v, WebFetchCalled = %v; want nil, false", err, reg.WebFetchCalled)
+	}
+	if result, err := fetches[2](); err != nil || result != "page /second" || !reg.WebFetchCalled {
+		t.Errorf("second fetch = %q, %v, WebFetchCalled = %v", result, err, reg.WebFetchCalled)
+	}
 }
 
 func TestWebFetchToolHTTPError(t *testing.T) {
