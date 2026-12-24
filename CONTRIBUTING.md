@@ -16,7 +16,7 @@ Read [GO_CODE_STYLE.md](./GO_CODE_STYLE.md) before writing any code. It covers n
 
 **Requirements:**
 
-- Go 1.21+
+- Go 1.24+
 - A C compiler (CGO is required for `go-sqlite3`)
 - Discord bot token + Experiential Labs API key (`EXPLABS_API_KEY`) for local testing
 

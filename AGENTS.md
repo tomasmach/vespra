@@ -1,6 +1,6 @@
 # Vespra
 
-Vespra is a Discord AI companion with persistent memory and a web management UI, written in Go. `README.md` describes the main packages, configuration, memory and tools (`schedule/`, `logstore/` and the full tool list are only in the code); `GO_CODE_STYLE.md` has the code conventions. This file has the commands and the behavior you would not guess from the code. `CLAUDE.md` only imports it.
+Vespra is a Discord AI companion with persistent memory and a web management UI, written in Go. `README.md` describes the packages, common configuration, memory and tools; `GO_CODE_STYLE.md` has the code conventions. This file has the commands and the behavior you would not guess from the code. `CLAUDE.md` only imports it.
 
 ## Build and run
 

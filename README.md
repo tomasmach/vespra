@@ -31,7 +31,7 @@ DMs are handled automatically by the default bot using a synthetic server ID (`D
 
 ### Prerequisites
 
-- **Go** 1.21+ with CGO enabled (a C compiler is required for `go-sqlite3`)
+- **Go** 1.24+ with CGO enabled (a C compiler is required for `go-sqlite3`)
 - A Discord bot token
 - An [Experiential Labs](https://platform.experientiallabs.ai/api-keys) API key
 
@@ -77,39 +77,17 @@ default_mode = "mention"
 
 ## Architecture
 
-```
-vespra/
-├── main.go             — wires everything together: config → LLM → memory → bot → router → web
-├── agent/
-│   ├── agent.go        — per-channel conversation loop
-│   └── router.go       — maps channel IDs to running agent goroutines
-├── bot/
-│   └── bot.go          — thin discordgo wrapper
-├── config/
-│   └── config.go       — TOML loading, validation, thread-safe Store for hot-reload
-├── llm/
-│   └── llm.go          — HTTP client for the Experiential Labs gateway (chat + embeddings)
-├── memory/
-│   ├── store.go        — SQLite save/forget/load
-│   ├── search.go       — hybrid cosine + LIKE search
-│   └── rrf.go          — Reciprocal Rank Fusion
-├── migrations/         — SQL migration files
-├── soul/
-│   └── soul.go         — personality prompt resolution
-├── tools/
-│   └── tools.go        — Tool interface and registry
-└── web/                — embedded HTTP management UI
-```
-
 | Package | Responsibility |
 |---------|---------------|
 | `agent` | Per-channel goroutines; conversation loop; tool dispatch |
-| `bot` | Discord gateway; ignores self/bot messages; routes to agent router |
+| `bot` | Discord gateway; ignores self/bot messages; routes to agent router; slash commands and the `/init` wizard |
 | `config` | TOML loading; thread-safe hot-reload; response mode resolution |
 | `llm` | Experiential Labs gateway HTTP client; retry logic (3 attempts, exponential backoff) |
+| `logstore` | SQLite store for the logs shown in the web UI |
 | `memory` | SQLite store; hybrid search; RRF merging; WAL mode |
+| `schedule` | SQLite store and timer for scheduled tasks |
 | `soul` | Soul file resolution: per-agent → global → built-in default |
-| `tools` | `memory_save`, `memory_recall`, `memory_forget`, `reply`, `react`, `web_search` |
+| `tools` | Tool registry and implementations, see [Tools](#tools) |
 | `web` | Embedded management UI; REST API for config, memories, agents, soul, status |
 
 ---
@@ -156,16 +134,19 @@ CREATE TABLE embeddings (
 | `memory_forget` | Soft-delete a memory (excluded from future searches) |
 | `reply` | Send a text message to the channel |
 | `react` | Add an emoji reaction to a message (Unicode or the server's custom emoji) |
-| `web_search` | Search the web (disabled if no `tools.web_search_key` configured) |
+| `web_search` | Search the web via Brave or GLM (disabled without `llm.glm_key`, or `provider = "brave"` with a key) |
+| `web_fetch` | Read one public web page (available together with `web_search`) |
 | `generate_image` | Generate images from prompts or edit attached/replied-to images via fal.ai |
+| `visual_memory_save`, `visual_memory_recall` | Save and find reference images for `generate_image` |
 | `search_messages` | Search the current channel's whole history by author, mentioned person, time range, content or attachment type (server channels only) |
 | `create_poll` | Post a native Discord poll with 2-10 answers, optional duration (default 24 hours) and multiselect (server channels only) |
+| `schedule_task`, `list_tasks`, `cancel_task` | Create, list and cancel one-off or recurring tasks |
 
 ---
 
 ## Configuration
 
-Full `config.toml` reference:
+Common `config.toml` settings (all keys are in `config/config.go`):
 
 ```toml
 [bot]
@@ -191,8 +172,9 @@ max_tool_iterations = 15    # max tool-call cycles per turn; a turn that has not
 [response]
 default_mode = "smart"      # smart | mention | all | none
 
-[tools]
-web_search_key = "..."      # optional; web_search disabled if absent
+[tools.search]
+provider = "brave"          # brave | glm (default; uses llm.glm_key)
+api_key = "..."             # Brave key, or set BRAVE_API_KEY
 
 [tools.image]
 api_key = "..."             # optional; enables fal.ai image generation/editing
@@ -205,29 +187,31 @@ addr = ":8080"              # management UI address (default :8080)
 
 # Per-server agents (optional; multiple allowed)
 [[agents]]
+id = "my-server"            # must be unique; the web UI addresses agents by it
 server_id = "123456789"
 soul_file = "~/.config/vespra/souls/my-server.md"
 response_mode = "mention"
 db_path = "~/.local/share/vespra/my-server.db"   # optional
 
 [[agents.channels]]
-channel_id = "111222333"
+id = "111222333"
 response_mode = "none"      # silence bot in this channel
 
 [[agents]]
+id = "other-server"
 server_id = "987654321"
 response_mode = "all"
 token = "..."               # custom bot token (requires restart to apply)
 ```
 
-**Response mode resolution:** channel override → agent override → global default.
+**Response mode resolution:** channel override → parent channel override (threads and forum posts) → agent override → global default.
 
 | Mode | Behavior |
 |------|----------|
 | `smart` | AI decides whether the message warrants a response; messages for another person are skipped |
-| `mention` | Only responds when @mentioned or in a DM |
+| `mention` | Only responds when @mentioned, called by name, replied to, or in a DM |
 | `all` | Responds to every message |
-| `none` | Bot is silent (useful for temporarily disabling) |
+| `none` | Bot does not answer messages; scheduled tasks and slash commands still work |
 
 ### soul.md
 
@@ -247,10 +231,10 @@ Resolution order: per-agent `soul_file` → global `soul_file` → built-in defa
 
 Vespra ships an embedded HTTP management UI accessible at `http://localhost:8080` by default. It provides:
 
-- **Config editor** — read and write the raw TOML config; changes are validated before applying and hot-reloaded without restart
+- **Config editor** — read and write the raw TOML config; changes are validated before applying and hot-reloaded. A new or changed bot token, the default `memory.db_path` and the web address need a restart
 - **Memory browser** — browse, search, edit, and delete memories by server
 - **Agent manager** — CRUD for `[[agents]]` config entries; view live agent status
-- **Soul editor** — read and write soul files per agent or globally
+- **Soul editor** — read and write soul files per agent or globally; a running channel uses the new text after its idle timeout or `/restart`
 - **Live status** — SSE stream of agent activity
 
 ---
