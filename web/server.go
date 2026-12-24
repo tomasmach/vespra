@@ -81,6 +81,7 @@ func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Rout
 	mux.HandleFunc("PUT /api/soul", s.handlePutGlobalSoul)
 	mux.HandleFunc("GET /api/config/image", s.handleGetImageConfig)
 	mux.HandleFunc("PUT /api/config/image", s.handlePutImageConfig)
+	mux.HandleFunc("/api/", http.NotFound)
 	sub, _ := fs.Sub(staticFiles, "static")
 	fileServer := http.FileServer(http.FS(sub))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
