@@ -195,7 +195,7 @@ export async function render(container, params) {
     const createBtn = el('button', { className: 'btn btn-primary btn-sm', onClick: () => handleCreate(nameInput.value) }, 'Create');
     const cancelBtn = el('button', {
       className: 'btn btn-ghost btn-sm',
-      onClick: () => renderView(),
+      onClick: () => form.replaceWith(newBtn),
     }, 'Cancel');
     const btnRow = el('div', { style: { display: 'flex', gap: 'var(--sp-2)' } }, createBtn, cancelBtn);
 
@@ -207,7 +207,7 @@ export async function render(container, params) {
 
     nameInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') handleCreate(nameInput.value);
-      if (e.key === 'Escape') renderView();
+      if (e.key === 'Escape') form.replaceWith(newBtn);
     });
   }
 
