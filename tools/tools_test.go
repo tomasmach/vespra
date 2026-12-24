@@ -143,8 +143,8 @@ func TestReplyToolSplitMessageCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Dispatch() returned unexpected error: %v", err)
 	}
-	if len(sent) > 2 {
-		t.Errorf("expected at most 2 messages sent (SplitMessage cap), got %d", len(sent))
+	if len(sent) != 2 {
+		t.Errorf("expected 2 messages sent (SplitMessage cap), got %d", len(sent))
 	}
 }
 

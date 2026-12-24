@@ -1,13 +1,16 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tomasmach/vespra/config"
@@ -147,6 +150,10 @@ func TestListLIKEEscaping(t *testing.T) {
 		t.Fatalf("Save() error: %v", err)
 	}
 
+	if _, err := store.Save(ctx, "100 tasks done", "srv1", "user1", "chan1", 0.5, 0); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
 	rows, total, err := store.List(ctx, ListOptions{
 		ServerID: "srv1",
 		Query:    "100% done",
@@ -155,8 +162,8 @@ func TestListLIKEEscaping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List() error: %v", err)
 	}
-	if total == 0 || len(rows) == 0 {
-		t.Fatalf("expected results with LIKE-special query, got 0")
+	if total != 1 || len(rows) != 1 {
+		t.Fatalf("expected only the memory containing a literal %%, got %d", total)
 	}
 	if rows[0].ID != result.ID {
 		t.Errorf("expected memory %q, got %q", result.ID, rows[0].ID)
@@ -192,7 +199,11 @@ func TestForgetWrongServerReturnsErrMemoryNotFound(t *testing.T) {
 }
 
 func TestUpdateContentRefreshesEmbedding(t *testing.T) {
-	embSrv := fakeEmbeddingServer(t, 4)
+	var embedCalls atomic.Int32
+	embSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"data":[{"embedding":[%d,1]}]}`, embedCalls.Add(1))
+	}))
+	t.Cleanup(embSrv.Close)
 	store := newTestStore(t, embSrv)
 	ctx := context.Background()
 
@@ -213,12 +224,14 @@ func TestUpdateContentRefreshesEmbedding(t *testing.T) {
 		t.Fatalf("UpdateContent() error: %v", err)
 	}
 
-	// The embedding row should still exist (upserted) after UpdateContent.
 	var afterBlob []byte
 	if err := store.db.QueryRowContext(ctx,
 		`SELECT vector FROM embeddings WHERE memory_id = ?`, result.ID,
 	).Scan(&afterBlob); err != nil {
 		t.Fatalf("embedding not found after UpdateContent: %v", err)
+	}
+	if bytes.Equal(beforeBlob, afterBlob) {
+		t.Error("embedding was not refreshed for the updated content")
 	}
 
 	// The content column should reflect the new value.
@@ -400,13 +413,20 @@ func TestRecallRespectsSimThreshold(t *testing.T) {
 		t.Error("expected results with threshold 0")
 	}
 
-	// Threshold doesn't filter here because fake embeddings are all identical (sim=1.0).
 	results2, err := store.Recall(ctx, "anything", "srv1", 10, 0.35)
 	if err != nil {
 		t.Fatalf("Recall() with threshold error: %v", err)
 	}
 	if len(results2) == 0 {
 		t.Error("expected results with threshold 0.35 (fake embeds have sim=1.0)")
+	}
+
+	results3, err := store.Recall(ctx, "anything", "srv1", 10, 1.01)
+	if err != nil {
+		t.Fatalf("Recall() with threshold error: %v", err)
+	}
+	if len(results3) != 0 {
+		t.Errorf("expected no results above the similarity threshold, got %d", len(results3))
 	}
 }
 
