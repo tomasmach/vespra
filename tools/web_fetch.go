@@ -143,7 +143,12 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		body = dropPartialRune(body)
 	}
 
-	text := extractText(decodePage(body, resp.Header.Get("Content-Type")))
+	contentType := resp.Header.Get("Content-Type")
+	if detected := http.DetectContentType(body); !strings.HasPrefix(contentType, "text/") && !strings.HasPrefix(detected, "text/") {
+		return fmt.Sprintf("Error: the URL is a file without readable text (%s).", detected), nil
+	}
+
+	text := extractText(decodePage(body, contentType))
 	if len(text) > maxOutputChars {
 		cut := maxOutputChars
 		for cut > 0 && !utf8.RuneStart(text[cut]) {
