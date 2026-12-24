@@ -207,6 +207,16 @@ func TestImageGenHTTPError(t *testing.T) {
 	}
 }
 
+func TestImageGenNetworkErrorHidesProviderAddress(t *testing.T) {
+	deps, sent := newImageGenDeps(t, http.NotFound)
+	deps.BaseURL = "http://127.0.0.1:1"
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"test"}`)
+
+	if len(sent.texts) != 1 || !strings.Contains(sent.texts[0], "Failed to generate image") || strings.Contains(sent.texts[0], "127.0.0.1") {
+		t.Errorf("expected a failure message without the provider address, got %q", sent.texts)
+	}
+}
+
 func TestImageGenFilenameWithSafetyCheckerOff(t *testing.T) {
 	for name, tt := range map[string]struct{ response, want string }{
 		"flagged":                  {`{"images":[{"url":"IMAGE_URL"}],"has_nsfw_concepts":[true]}`, "SPOILER_generated.png"},
