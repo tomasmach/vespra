@@ -313,6 +313,18 @@ func TestUpdateAgentPreservesChannels(t *testing.T) {
 	}
 }
 
+func TestUpdateAgentPreservesImageResolution(t *testing.T) {
+	srv := newTestWebServer(t, "[[agents]]\nid = \"a\"\nserver_id = \"111\"\n[agents.image]\nresolution = \"4K\"\n")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	callAPI(t, "PUT", ts.URL+"/api/agents/a", `{"server_id":"111","image":{"model":"m"}}`, http.StatusNoContent)
+
+	if got := srv.CfgStore().Get().Agents[0].Image.Resolution; got != "4K" {
+		t.Errorf("resolution = %q, want %q", got, "4K")
+	}
+}
+
 func TestUpsertAgent(t *testing.T) {
 	t.Run("valid input creates agent", func(t *testing.T) {
 		srv := newTestWebServer(t, "")

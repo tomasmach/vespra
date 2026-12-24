@@ -529,6 +529,9 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	if input.Image.APIKey == "" {
 		input.Image.APIKey = newAgents[idx].Image.APIKey // preserve existing image API key if not updated
 	}
+	if input.Image.Resolution == "" {
+		input.Image.Resolution = newAgents[idx].Image.Resolution
+	}
 	if input.Channels == nil {
 		input.Channels = newAgents[idx].Channels // preserve channel overrides if not provided in update
 	}
