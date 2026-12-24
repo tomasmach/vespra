@@ -21,7 +21,7 @@ export async function render(container, params) {
   let currentOffset = 0;
   let liveTail = false;
   let pollTimer = null;
-  let lastSeenAt = null;
+  let lastSeenId = 0;
 
   const controls = el('div', { className: 'log-controls' });
 
@@ -109,13 +109,13 @@ export async function render(container, params) {
       const total = data.total || 0;
 
       tableWrap.innerHTML = '';
+      lastSeenId = logs[0]?.id ?? 0;
 
       if (!logs.length) {
         tableWrap.appendChild(emptyState('~', 'No logs', 'No log entries found for this agent.'));
         return;
       }
 
-      lastSeenAt = logs.reduce((max, l) => (l.created_at > max ? l.created_at : max), '');
       tableWrap.appendChild(buildTable(logs));
 
       // Pagination (only when not in live tail mode)
@@ -156,16 +156,14 @@ export async function render(container, params) {
       const data = await API.getLogs(agentId, apiParams);
       const logs = data.logs || [];
 
-      const newLogs = logs.filter(l => !lastSeenAt || l.created_at > lastSeenAt);
+      const newLogs = logs.filter(l => l.id > lastSeenId);
       if (!newLogs.length) return;
 
-      const maxNewAt = newLogs.reduce((max, l) => (l.created_at > max ? l.created_at : max), lastSeenAt || '');
-      lastSeenAt = maxNewAt;
+      lastSeenId = newLogs[0].id;
 
       const tbody = tableWrap.querySelector('tbody');
       if (!tbody) {
         tableWrap.innerHTML = '';
-        lastSeenAt = logs.reduce((max, l) => (l.created_at > max ? l.created_at : max), '');
         tableWrap.appendChild(buildTable(logs));
         return;
       }
