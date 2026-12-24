@@ -255,6 +255,24 @@ func TestRouteDoesNotSpamBlockUnaddressedGuildMessages(t *testing.T) {
 	}
 }
 
+func TestRouteDoesNotSpamBlockInSilencedChannel(t *testing.T) {
+	r := newTestRouter(t)
+	r.cfgStore.Get().Agents = []config.AgentConfig{{ServerID: "srv1", ResponseMode: config.ModeNone}}
+	session := newTestDiscordSession("bot1", "Vespra")
+	r.mu.Lock()
+	r.agentsByServerID["srv1"] = &AgentResources{Config: &config.AgentConfig{}, Session: session}
+	r.agents["chan1"] = &ChannelAgent{channelID: "chan1", serverID: "srv1", msgCh: make(chan *discordgo.MessageCreate, 100)}
+	r.mu.Unlock()
+
+	for range spamThreshold {
+		r.Route(session, fakeMsgWithContent("srv1", "chan1", "user1", "<@bot1> hi"))
+	}
+
+	if rec := r.spamMap["srv1:user1"]; rec != nil && rec.blockedUntil.After(time.Now()) {
+		t.Error("user was blocked for messages in a channel where the bot is silent")
+	}
+}
+
 func TestRouteDropsUnaddressedMessagesDuringSpamBlock(t *testing.T) {
 	r := newTestRouter(t)
 

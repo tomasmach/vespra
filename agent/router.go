@@ -172,8 +172,9 @@ func (r *Router) Route(s *discordgo.Session, msg *discordgo.MessageCreate) {
 
 	// Count only messages directed at the bot toward the spam limit. The limit is
 	// meant to stop rapid bot-pinging, not normal channel chatter in smart/all modes.
+	// A channel with mode none gets no answers, so nothing counts there.
 	// An active block still drops every message from the user.
-	blocked, justBlocked := r.checkSpam(serverID, msg.Author.ID, r.shouldCheckSpam(msg, resources))
+	blocked, justBlocked := r.checkSpam(serverID, msg.Author.ID, r.shouldCheckSpam(msg, serverID, resources))
 	if blocked {
 		if justBlocked && resources.Session != nil {
 			go resources.Session.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
@@ -520,11 +521,20 @@ func (r *Router) checkSpam(serverID, userID string, count bool) (blocked bool, j
 	return false, false
 }
 
-func (r *Router) shouldCheckSpam(msg *discordgo.MessageCreate, resources *AgentResources) bool {
+func (r *Router) shouldCheckSpam(msg *discordgo.MessageCreate, serverID string, resources *AgentResources) bool {
+	var parentID string
+	if resources.Session != nil && resources.Session.State != nil {
+		if ch, err := resources.Session.State.Channel(msg.ChannelID); err == nil && ch.IsThread() {
+			parentID = ch.ParentID
+		}
+	}
+	if r.cfgStore.Get().ResolveResponseMode(serverID, msg.ChannelID, parentID) == config.ModeNone {
+		return false
+	}
 	if msg.GuildID == "" {
 		return true
 	}
-	if resources == nil || resources.Session == nil || resources.Session.State == nil || resources.Session.State.User == nil {
+	if resources.Session == nil || resources.Session.State == nil || resources.Session.State.User == nil {
 		return false
 	}
 	bot := resources.Session.State.User
