@@ -274,6 +274,16 @@ func (c *Client) SeesImages(ctx context.Context, opts *ChatOptions) bool {
 	return c.seesImages(ctx, c.mainRoute(opts))
 }
 
+// LookUpImageSupport asks for the image support of every configured chat model
+// ahead of time, so the first turn with an image does not wait for the
+// endpoint's model list.
+func (c *Client) LookUpImageSupport(ctx context.Context) {
+	c.SeesImages(ctx, nil)
+	for _, agent := range c.cfgStore.Get().Agents {
+		c.SeesImages(ctx, &ChatOptions{Provider: agent.Provider, Model: agent.Model})
+	}
+}
+
 // seesImages reports whether the model behind r takes image input, according
 // to the endpoint's model list. Answers are cached per API base and model.
 // GLM and Fireworks publish no such metadata, and a failed lookup counts as no,

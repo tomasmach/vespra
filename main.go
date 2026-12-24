@@ -111,6 +111,8 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	go llmClient.LookUpImageSupport(ctx)
+
 	router, err := agent.NewRouter(ctx, cfgStore, llmClient, defaultBot.Session(), agentsByServerID)
 	if err != nil {
 		slog.Error("failed to create router", "error", err)

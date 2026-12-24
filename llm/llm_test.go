@@ -928,6 +928,26 @@ func TestChatSendsImagesToMainModelThatSeesThem(t *testing.T) {
 	}
 }
 
+func TestLookUpImageSupportCoversEveryAgent(t *testing.T) {
+	srv, lookups, _ := imageModelServer(t)
+	client := newTestClientWithConfig(t, &config.Config{
+		LLM:    config.LLMConfig{ExplabsKey: "key", Model: "global-model", BaseURL: srv.URL, GLMBaseURL: "http://should-not-be-used.invalid"},
+		Agents: []config.AgentConfig{{ServerID: "1", Model: "sees-images"}, {ServerID: "2"}, {ServerID: "3", Provider: "glm"}},
+	})
+
+	client.LookUpImageSupport(context.Background())
+
+	if n := lookups.Load(); n != 2 {
+		t.Fatalf("%d lookups, want one for each gateway model", n)
+	}
+	if client.SeesImages(context.Background(), nil) || !client.SeesImages(context.Background(), &llm.ChatOptions{Model: "sees-images"}) {
+		t.Error("wrong image support after the lookup")
+	}
+	if n := lookups.Load(); n != 2 {
+		t.Errorf("a turn after the lookup asked again: %d lookups", n)
+	}
+}
+
 func TestDescribeMediaUsesVisionModelWhenMainModelSeesImages(t *testing.T) {
 	srv, _, bodies := imageModelServer(t)
 	client := newTestClientWithConfig(t, &config.Config{LLM: config.LLMConfig{
