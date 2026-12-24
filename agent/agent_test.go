@@ -71,6 +71,29 @@ func TestBuildUserMessageLabelsImageByItsBytes(t *testing.T) {
 	}
 }
 
+// One image in a format the provider refuses fails every request that carries
+// it, so the bot would stay silent in the channel.
+func TestImagesModelsDoNotTakeStayOut(t *testing.T) {
+	heic := "\x00\x00\x00\x18ftypheic"
+	for _, tc := range []struct{ contentType, filename, data, wantText string }{
+		{"image/svg+xml", "logo.svg", "<svg/>", "alice (<@1>): look [file: logo.svg]"},
+		{"image/heic", "photo.heic", heic, "alice (<@1>): look [file: photo.heic]"},
+		{"image/png", "renamed.png", heic, "alice (<@1>): look [image]"},
+	} {
+		t.Run(tc.filename, func(t *testing.T) {
+			srv, cleanup := imageServer(t, []byte(tc.data))
+			defer cleanup()
+			a := &discordgo.MessageAttachment{ContentType: tc.contentType, Filename: tc.filename, URL: srv.URL + "/" + tc.filename}
+
+			m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("look", a), "", "")
+
+			if len(m.ContentParts) != 0 || m.Content != tc.wantText {
+				t.Errorf("got %d parts and content %q, want only the text %q", len(m.ContentParts), m.Content, tc.wantText)
+			}
+		})
+	}
+}
+
 func TestBuildUserMessageTextOnly(t *testing.T) {
 	m := buildUserMessage(context.Background(), nil, &imageCache{}, msg("hello"), "", "")
 	if m.Role != "user" {
@@ -85,7 +108,7 @@ func TestBuildUserMessageTextOnly(t *testing.T) {
 }
 
 func TestBuildUserMessageWithImage(t *testing.T) {
-	fakeData := []byte("fake png bytes")
+	fakeData := []byte("\x89PNG\r\n\x1a\nfake png bytes")
 	srv, cleanup := imageServer(t, fakeData)
 	defer cleanup()
 
@@ -118,7 +141,7 @@ func TestBuildUserMessageNamesNonImageAttachment(t *testing.T) {
 }
 
 func TestBuildUserMessageMixedAttachments(t *testing.T) {
-	fakeData := []byte("fake image bytes")
+	fakeData := []byte("GIF89a fake image bytes")
 	srv, cleanup := imageServer(t, fakeData)
 	defer cleanup()
 
@@ -146,7 +169,7 @@ func TestBuildUserMessageImageDownloadFails(t *testing.T) {
 }
 
 func TestBuildUserMessageEmptyText(t *testing.T) {
-	fakeData := []byte("fake gif bytes")
+	fakeData := []byte("GIF89a fake gif bytes")
 	srv, cleanup := imageServer(t, fakeData)
 	defer cleanup()
 
@@ -227,7 +250,7 @@ func TestHistoryUserContentReplyNoAuthor(t *testing.T) {
 }
 
 func TestBuildUserMessageReferencedImage(t *testing.T) {
-	fakeData := []byte("fake ref image bytes")
+	fakeData := []byte("\xff\xd8\xff fake ref image bytes")
 	srv, cleanup := imageServer(t, fakeData)
 	defer cleanup()
 
@@ -262,8 +285,8 @@ func TestBuildUserMessageReferencedImage(t *testing.T) {
 }
 
 func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.T) {
-	currentData := []byte("current image")
-	refData := []byte("referenced image")
+	currentData := []byte("\x89PNG\r\n\x1a\ncurrent image")
+	refData := []byte("\xff\xd8\xff referenced image")
 	var refDownloads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -572,7 +595,7 @@ func TestHistoryUserContentReplyWithGif(t *testing.T) {
 }
 
 func TestBuildUserMessageWithGifEmbed(t *testing.T) {
-	fakeData := []byte("fake jpeg thumbnail bytes")
+	fakeData := []byte("\xff\xd8\xff fake jpeg thumbnail bytes")
 	srv, cleanup := imageServer(t, fakeData)
 	defer cleanup()
 
@@ -629,7 +652,7 @@ func TestBuildUserMessageGifEmbedNoThumbnail(t *testing.T) {
 }
 
 func TestBuildCombinedUserMessageWithGifEmbed(t *testing.T) {
-	fakeData := []byte("fake jpeg thumbnail bytes")
+	fakeData := []byte("\xff\xd8\xff fake jpeg thumbnail bytes")
 	srv, cleanup := imageServer(t, fakeData)
 	defer cleanup()
 
@@ -685,7 +708,7 @@ func TestBuildCombinedUserMessageIncludesReferencedImageOnce(t *testing.T) {
 	var requests int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
-		w.Write([]byte("screenshot bytes")) //nolint:errcheck
+		w.Write([]byte("GIF89a screenshot bytes")) //nolint:errcheck
 	}))
 	defer srv.Close()
 
@@ -1647,7 +1670,7 @@ func partSummaries(t *testing.T, parts []llm.ContentPart) []string {
 			if err != nil {
 				t.Fatalf("decode image part: %v", err)
 			}
-			out = append(out, "image:"+string(body))
+			out = append(out, "image:"+strings.TrimPrefix(string(body), "GIF89a"))
 		default:
 			out = append(out, p.Type)
 		}
@@ -1660,7 +1683,7 @@ func TestEarlierMediaPartsIncludesAllRecentMedia(t *testing.T) {
 		if r.URL.Path == "/other-bot.png" {
 			time.Sleep(50 * time.Millisecond) // the oldest image arrives last and must still come first
 		}
-		fmt.Fprint(w, r.URL.Path)
+		fmt.Fprint(w, "GIF89a"+r.URL.Path)
 	}))
 	defer srv.Close()
 	img := func(name string) *discordgo.MessageAttachment { return attachment("image/png", srv.URL+"/"+name) }
@@ -1699,7 +1722,7 @@ func TestEarlierMediaPartsSkipsVideos(t *testing.T) {
 		mu.Lock()
 		fetched = append(fetched, r.URL.Path)
 		mu.Unlock()
-		fmt.Fprint(w, r.URL.Path)
+		fmt.Fprint(w, "GIF89a"+r.URL.Path)
 	}))
 	defer srv.Close()
 	roytak := &discordgo.User{ID: "u1", Username: "roytak"}
