@@ -12,8 +12,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/charset"
 )
 
 const (
@@ -137,8 +139,11 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 	if err != nil {
 		return fmt.Sprintf("Error: failed to read response: %s", err), nil
 	}
+	if len(body) == maxFetchBytes {
+		body = dropPartialRune(body)
+	}
 
-	text := extractText(string(body))
+	text := extractText(decodePage(body, resp.Header.Get("Content-Type")))
 	if len(text) > maxOutputChars {
 		text = text[:maxOutputChars] + "\n\n[content truncated]"
 	}
@@ -146,6 +151,33 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		return "No readable text content found on the page.", nil
 	}
 	return text, nil
+}
+
+// dropPartialRune removes a UTF-8 character that the size limit cut off at the
+// end of body, which would make the whole page look like another encoding.
+func dropPartialRune(body []byte) []byte {
+	start := len(body) - 1
+	for start > 0 && !utf8.RuneStart(body[start]) {
+		start--
+	}
+	if utf8.FullRune(body[start:]) {
+		return body
+	}
+	return body[:start]
+}
+
+// decodePage converts a page to UTF-8. Without a declared charset the encoding
+// is only a guess, so a page that already is valid UTF-8 stays as it is.
+func decodePage(body []byte, contentType string) string {
+	encoding, _, declared := charset.DetermineEncoding(body, contentType)
+	if !declared && utf8.Valid(body) {
+		return string(body)
+	}
+	decoded, err := encoding.NewDecoder().Bytes(body)
+	if err != nil {
+		return string(body)
+	}
+	return string(decoded)
 }
 
 // extractText parses HTML and returns visible text, skipping non-content elements.

@@ -151,6 +151,28 @@ func TestWebFetchToolSuccess(t *testing.T) {
 	}
 }
 
+func TestWebFetchToolReadsPageInItsOwnCharset(t *testing.T) {
+	const want = "Příliš žluťoučký kůň"
+	windows1250 := "P\xf8\xedli\x9a \x9elu\x9dou\xe8k\xfd k\xf9\xf2"
+	for name, page := range map[string]struct{ contentType, body string }{
+		"declared in header":        {"text/html; charset=windows-1250", windows1250},
+		"declared in meta":          {"text/html", `<meta charset="windows-1250">` + windows1250},
+		"undeclared UTF-8, late":    {"text/html", "<title>" + strings.Repeat(" ", 2000) + "</title>" + want},
+		"unknown charset, is UTF-8": {"text/html; charset=nonsense", want},
+		"cut inside a character":    {"application/json", strings.Repeat(" ", maxFetchBytes-len(want)-1) + want + "ř"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", page.contentType)
+				w.Write([]byte(page.body))
+			})
+			if result != want {
+				t.Errorf("result = %q, want %q", result, want)
+			}
+		})
+	}
+}
+
 func TestWebFetchToolTruncation(t *testing.T) {
 	result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("<html><body><p>" + strings.Repeat("word ", 3000) + "</p></body></html>"))
