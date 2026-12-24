@@ -49,9 +49,14 @@ function connectSSE() {
   sseSource.onopen = () => {
     sseConnected = true;
     dot.className = 'status-dot-sm online';
+    document.dispatchEvent(new CustomEvent('vespra:connection'));
     document.dispatchEvent(new CustomEvent('vespra:config-changed'));
   };
-  sseSource.onerror = () => { sseConnected = false; dot.className = 'status-dot-sm error'; };
+  sseSource.onerror = () => {
+    sseConnected = false;
+    dot.className = 'status-dot-sm error';
+    document.dispatchEvent(new CustomEvent('vespra:connection'));
+  };
   window.addEventListener('pagehide', () => sseSource.close(), { once: true });
 }
 
