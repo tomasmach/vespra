@@ -341,6 +341,37 @@ func TestSaveDedupUpdatesLongerContent(t *testing.T) {
 	}
 }
 
+func TestSaveDedupKeepsFactsAboutDifferentUsersApart(t *testing.T) {
+	store := newTestStore(t, fakeEmbeddingServer(t, 4))
+	ctx := context.Background()
+
+	save := func(content, userID string) SaveResult {
+		t.Helper()
+		result, err := store.Save(ctx, content, "srv1", userID, "", 0.5, 0.85)
+		if err != nil {
+			t.Fatalf("Save(%q) error: %v", content, err)
+		}
+		return result
+	}
+	petr := save("Petr likes coffee", "petr")
+	if pavel := save("Pavel likes coffee", "pavel"); pavel.Status != SaveStatusSaved || pavel.ID == petr.ID {
+		t.Fatalf("fact about another user was not saved on its own: %+v", pavel)
+	}
+	for _, userID := range []string{"petr", "<@petr>", "<@!petr>"} {
+		if again := save("Petr likes coffee", userID); again.Status != SaveStatusExists || again.ID != petr.ID {
+			t.Errorf("user ID %q: expected Petr's own memory to be found, got %+v", userID, again)
+		}
+	}
+
+	rows, err := store.RecallByUser(ctx, "srv1", "petr", 5)
+	if err != nil {
+		t.Fatalf("RecallByUser() error: %v", err)
+	}
+	if len(rows) != 1 || rows[0].Content != "Petr likes coffee" {
+		t.Errorf("memory about Petr changed: %+v", rows)
+	}
+}
+
 func TestRecallByUser(t *testing.T) {
 	embSrv := fakeEmbeddingServer(t, 4)
 	store := newTestStore(t, embSrv)

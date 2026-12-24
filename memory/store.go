@@ -155,29 +155,35 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 		slog.Warn("embed failed, skipping embedding", "error", embedErr)
 	}
 
-	// Dedup check: find existing similar memory if embedding succeeded and threshold > 0.
+	// Dedup check: find an existing similar memory that is not about another user.
 	if embedErr == nil && dedupThreshold > 0 {
 		matches, err := s.similar(ctx, serverID, vec, dedupThreshold)
 		if err != nil {
 			slog.Warn("dedup check failed, saving as new", "error", err)
-		} else if len(matches) > 0 {
-			match := matches[0]
+		}
+		const tagMarks = "<@!>" // models store a user as 123 or as the tag <@123>
+		bareUserID := strings.Trim(userID, tagMarks)
+		for _, match := range matches {
 			var existingContent string
 			err := s.db.QueryRowContext(ctx,
-				`SELECT content FROM memories WHERE id = ? AND server_id = ? AND forgotten = 0`,
-				match.id, serverID,
+				`SELECT content FROM memories WHERE id = ? AND server_id = ? AND forgotten = 0
+				 AND (? = '' OR TRIM(COALESCE(user_id, ''), ?) IN ('', ?))`,
+				match.id, serverID, bareUserID, tagMarks, bareUserID,
 			).Scan(&existingContent)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				slog.Warn("dedup fetch failed, saving as new", "error", err)
-			} else if err == nil {
-				if len(content) > len(existingContent) {
-					if err := s.update(ctx, match.id, serverID, content, &importance, vec); err != nil {
-						return SaveResult{}, fmt.Errorf("dedup update: %w", err)
-					}
-					return SaveResult{ID: match.id, Status: SaveStatusUpdated}, nil
-				}
-				return SaveResult{ID: match.id, Status: SaveStatusExists}, nil
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
 			}
+			if err != nil {
+				slog.Warn("dedup fetch failed, saving as new", "error", err)
+				break
+			}
+			if len(content) > len(existingContent) {
+				if err := s.update(ctx, match.id, serverID, content, &importance, vec); err != nil {
+					return SaveResult{}, fmt.Errorf("dedup update: %w", err)
+				}
+				return SaveResult{ID: match.id, Status: SaveStatusUpdated}, nil
+			}
+			return SaveResult{ID: match.id, Status: SaveStatusExists}, nil
 		}
 	}
 
