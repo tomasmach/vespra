@@ -293,7 +293,8 @@ type replyTool struct {
 
 func (t *replyTool) Name() string { return ToolNameReply }
 func (t *replyTool) Description() string {
-	return "Send a text reply to the Discord channel."
+	return "Send a text reply to the Discord channel. " +
+		"A step whose only call is this one ends your turn, so make any other call you still need (web_search, web_fetch, search_messages, generate_image, schedule_task, react, memory_save) before it or in the same step."
 }
 func (t *replyTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{

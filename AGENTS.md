@@ -40,6 +40,7 @@ Change one of these only when the task asks for it, and update the line here in 
 - When one turn is longer than `history_limit`, history keeps the messages it answered and the answer it sent, without its tool calls and results
 - Reactions from people on the bot's own messages are added to a running channel agent's history as a `[reaction]` user note, so the next turn sees them. A reaction never wakes an agent, calls the LLM or triggers a reply
 - Tool-call loop repeats until the LLM produces plain text (no tool calls), for at most `max_tool_iterations` rounds (default 15). A turn that uses them all without answering gets one more step that offers only the `reply` tool, so the bot answers from what it found instead of staying silent. A plain-text answer in that step is sent even after a status reply
+- A turn started by a message ends without another LLM request once a round's only tool call was `reply` and the turn has sent one, unless content from `web_fetch` or `search_messages` read alongside an earlier status reply still waits for its answer. So the bot cannot call any other tool in a later round after such a reply, for example react, save a memory, create a reminder or start a search, and the `reply` description tells the model to make those calls before it or in the same round. Scheduled tasks still get one more round, so a recurring task can cancel itself after its reply
 
 ### Images and names
 
