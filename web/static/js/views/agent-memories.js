@@ -26,6 +26,7 @@ export async function render(container, params) {
   let memories = [];
   let total = 0;
   let visualMemories = [];
+  let visualTotal = 0;
 
   await fetchMemories();
 
@@ -94,8 +95,10 @@ export async function render(container, params) {
       wrap.appendChild(visualGrid);
     }
 
-    wrap.appendChild(el('h2', { className: 'section-title' }, 'Text Memories'));
-    if (memories.length === 0) {
+    if (memories.length > 0 || total === 0) {
+      wrap.appendChild(el('h2', { className: 'section-title' }, 'Text Memories'));
+    }
+    if (total === 0) {
       wrap.appendChild(emptyState('~', 'No memories found', searchQuery || searchUserId ? 'Try a different search.' : 'This agent has no stored memories yet.'));
     } else {
       const grid = el('div', { className: 'card-grid' });
@@ -148,13 +151,12 @@ export async function render(container, params) {
       }
 
       wrap.appendChild(grid);
-
-      const pag = pagination(total, offset, LIMIT, (newOffset) => {
-        offset = newOffset;
-        fetchMemories();
-      });
-      wrap.appendChild(pag);
     }
+
+    wrap.appendChild(pagination(Math.max(total, visualTotal), offset, LIMIT, (newOffset) => {
+      offset = newOffset;
+      fetchMemories();
+    }));
 
     container.appendChild(wrap);
 
@@ -182,11 +184,18 @@ export async function render(container, params) {
       memories = data.memories || [];
       total = data.total || 0;
       visualMemories = visualData.visual_memories || [];
+      visualTotal = visualData.total || 0;
+
+      if (offset > 0 && memories.length === 0 && visualMemories.length === 0) {
+        offset -= LIMIT;
+        return fetchMemories();
+      }
     } catch (err) {
       toast('Failed to load memories: ' + err.message, 'error');
       memories = [];
       total = 0;
       visualMemories = [];
+      visualTotal = 0;
     }
     renderView();
   }
