@@ -47,6 +47,14 @@ type AgentResources struct {
 	emojiFetchedAt time.Time
 }
 
+// customSession is the Discord session opened at startup for an agent with its
+// own token.
+type customSession struct {
+	serverID string
+	token    string
+	session  *discordgo.Session
+}
+
 // Router manages per-channel ChannelAgents.
 type Router struct {
 	mu               sync.Mutex
@@ -56,6 +64,7 @@ type Router struct {
 	llm              *llm.Client
 	defaultSession   *discordgo.Session
 	agentsByServerID map[string]*AgentResources
+	customSessions   []customSession
 	scheduleStore    *schedule.Store
 	dmMemory         *memory.Store
 	images           *imageCache // shared by all channel agents
@@ -71,6 +80,12 @@ func NewRouter(ctx context.Context, cfgStore *config.Store, llmClient *llm.Clien
 	if err != nil {
 		return nil, fmt.Errorf("open DM memory store: %w", err)
 	}
+	var customSessions []customSession
+	for serverID, res := range agentsByServerID {
+		if res.Config != nil && res.Config.Token != "" && res.Session != nil {
+			customSessions = append(customSessions, customSession{serverID: serverID, token: res.Config.Token, session: res.Session})
+		}
+	}
 	return &Router{
 		agents:           make(map[string]*ChannelAgent),
 		ctx:              ctx,
@@ -78,6 +93,7 @@ func NewRouter(ctx context.Context, cfgStore *config.Store, llmClient *llm.Clien
 		llm:              llmClient,
 		defaultSession:   defaultSession,
 		agentsByServerID: agentsByServerID,
+		customSessions:   customSessions,
 		dmMemory:         dmMem,
 		images:           &imageCache{},
 		spamMap:          make(map[string]*spamRecord),
@@ -261,8 +277,29 @@ func (r *Router) MemoryForServer(serverID string) *memory.Store {
 	return nil
 }
 
-// tryHotLoad checks cfgStore for a newly added agent and loads it into agentsByServerID.
-// Must be called with r.mu held. Only loads agents without custom tokens (those require restart).
+// sessionFor returns the Discord session agent a uses, or nil when its token
+// was added after startup and needs a restart. An agent whose token was replaced
+// keeps the session it started with, so it does not go silent until then.
+func (r *Router) sessionFor(a *config.AgentConfig) *discordgo.Session {
+	if a.Token == "" {
+		return r.defaultSession
+	}
+	for _, s := range r.customSessions {
+		if s.token == a.Token {
+			return s.session
+		}
+	}
+	for _, s := range r.customSessions {
+		if s.serverID == a.ServerID {
+			slog.Warn("agent has a new token; restart required to use it", "agent", a.ID)
+			return s.session
+		}
+	}
+	return nil
+}
+
+// tryHotLoad checks cfgStore for an agent that is not loaded and loads it into agentsByServerID.
+// Must be called with r.mu held. An agent whose custom token was added after startup requires a restart.
 // DM server IDs (prefixed with "DM:") are handled specially: they use the global default config
 // and the default memory store so DMs are always served without requiring explicit configuration.
 // Returns the resources if successfully loaded, nil otherwise.
@@ -285,8 +322,8 @@ func (r *Router) tryHotLoad(serverID string) *AgentResources {
 		if a.ServerID != serverID {
 			continue
 		}
-		if a.Token != "" {
-			// Custom token agents require a restart to open a new Discord session.
+		session := r.sessionFor(a)
+		if session == nil && a.Token != "" {
 			slog.Warn("agent has custom token and was added after startup; restart required", "agent", a.ID)
 			return nil
 		}
@@ -295,7 +332,7 @@ func (r *Router) tryHotLoad(serverID string) *AgentResources {
 			slog.Error("failed to hot-load memory store for agent", "agent", a.ID, "error", err)
 			return nil
 		}
-		res := &AgentResources{Config: a, Memory: mem, Session: r.defaultSession}
+		res := &AgentResources{Config: a, Memory: mem, Session: session}
 		r.agentsByServerID[serverID] = res
 		slog.Info("hot-loaded agent from config", "agent", a.ID, "server_id", serverID)
 		return res
@@ -303,8 +340,8 @@ func (r *Router) tryHotLoad(serverID string) *AgentResources {
 	return nil
 }
 
-// UnloadAgent removes a hot-loaded agent from the in-memory cache.
-// The next message to that server will find no entry and be silently ignored.
+// UnloadAgent removes an agent from the in-memory cache. The next message to
+// that server loads it again from the config, or is ignored when it is gone.
 func (r *Router) UnloadAgent(serverID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
