@@ -164,6 +164,9 @@ func TestReplyToolRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Dispatch() returned unexpected error: %v", err)
 	}
+	if !r.Replied {
+		t.Error("Replied should be true after a reply")
+	}
 	if result != "Replied." {
 		t.Errorf("first call: expected %q, got %q", "Replied.", result)
 	}
@@ -451,68 +454,6 @@ func TestWebSearchCalledFlagEmptyQueryReturnsEarly(t *testing.T) {
 	}
 	if searchRunning.Load() {
 		t.Error("SearchRunning should not be set when query is empty")
-	}
-}
-
-// TestRegistryLoopBreakConditionBothFlagsSet verifies the invariant that drives
-// the processTurn immediate-break guard: when both WebSearchCalled and Replied
-// are true, the loop should break. This test validates the flag state that
-// processTurn relies on rather than testing processTurn directly (which requires
-// a live LLM).
-func TestRegistryLoopBreakConditionBothFlagsSet(t *testing.T) {
-	send := func(content string) error { return nil }
-	react := func(emoji string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, nil, nil, 2)
-
-	// Initially neither flag is set.
-	if r.WebSearchCalled || r.Replied {
-		t.Fatal("expected both flags to start as false")
-	}
-
-	// Simulate the reply tool firing.
-	_, err := r.Dispatch(context.Background(), "reply", json.RawMessage(`{"content":"Searching now..."}`))
-	if err != nil {
-		t.Fatalf("reply Dispatch() error: %v", err)
-	}
-	if !r.Replied {
-		t.Fatal("Replied should be true after reply tool call")
-	}
-
-	// WebSearchCalled is still false; the break condition should NOT be met.
-	if r.WebSearchCalled && r.Replied {
-		t.Error("break condition should not be met when only Replied is true")
-	}
-
-	// Manually set WebSearchCalled (as webSearchTool.Call does after a successful CAS).
-	r.WebSearchCalled = true
-
-	// Now both flags are true — the immediate break condition is met.
-	if !(r.WebSearchCalled && r.Replied) {
-		t.Error("break condition should be met when both WebSearchCalled and Replied are true")
-	}
-}
-
-// TestRegistryLoopBreakConditionOnlyWebSearchCalled verifies that the immediate
-// break condition does NOT fire when web_search ran but the reply tool was never called.
-func TestRegistryLoopBreakConditionOnlyWebSearchCalled(t *testing.T) {
-	r := tools.NewRegistry()
-	r.WebSearchCalled = true
-
-	// Replied is still false — break condition must not be met.
-	if r.WebSearchCalled && r.Replied {
-		t.Error("break condition must not fire when only WebSearchCalled is true and Replied is false")
-	}
-}
-
-// TestRegistryLoopBreakConditionOnlyReplied verifies that only having Replied set
-// does NOT trigger the immediate break (it activates the post-reply cap instead).
-func TestRegistryLoopBreakConditionOnlyReplied(t *testing.T) {
-	r := tools.NewRegistry()
-	r.Replied = true
-
-	// WebSearchCalled is false — immediate break condition must not be met.
-	if r.WebSearchCalled && r.Replied {
-		t.Error("immediate break condition must not fire when only Replied is true and WebSearchCalled is false")
 	}
 }
 

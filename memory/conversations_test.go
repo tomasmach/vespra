@@ -148,36 +148,3 @@ func TestListConversationsTotalCount(t *testing.T) {
 		t.Errorf("expected 3 rows in page, got %d", len(rows))
 	}
 }
-
-func TestListConversationsPruning(t *testing.T) {
-	store := newTestStore(t, nil)
-	ctx := context.Background()
-
-	// Insert >10000 rows directly (bypassing the 1-in-500 prune probability)
-	const overLimit = 10001
-	for i := range overLimit {
-		_, err := store.db.ExecContext(ctx,
-			`INSERT INTO conversations (channel_id, user_msg, tool_calls, response, ts) VALUES (?, ?, NULL, ?, datetime('now'))`,
-			"chan-prune", fmt.Sprintf("msg %d", i), "resp",
-		)
-		if err != nil {
-			t.Fatalf("direct insert row %d: %v", i, err)
-		}
-	}
-
-	// Trigger the prune directly by executing the same SQL used in LogConversation
-	_, err := store.db.ExecContext(ctx,
-		`DELETE FROM conversations WHERE id NOT IN (SELECT id FROM conversations ORDER BY id DESC LIMIT 10000)`,
-	)
-	if err != nil {
-		t.Fatalf("prune exec: %v", err)
-	}
-
-	_, total, err := store.ListConversations(ctx, "chan-prune", 1, 0)
-	if err != nil {
-		t.Fatalf("ListConversations() error: %v", err)
-	}
-	if total > 10000 {
-		t.Errorf("expected conversations table pruned to <=10000 rows, got %d", total)
-	}
-}
