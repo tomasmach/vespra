@@ -251,7 +251,7 @@ func newTestWebServer(t *testing.T, agentsTOML string) *web.Server {
 	t.Helper()
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")
-	base := "[bot]\ntoken=\"x\"\n[llm]\nexplabs_key=\"test\"\n"
+	base := "[bot]\ntoken=\"x\"\n[llm]\nexplabs_key=\"test\"\n[memory]\ndb_path=\"" + filepath.ToSlash(filepath.Join(dir, "dm.db")) + "\"\n"
 	if err := os.WriteFile(cfgPath, []byte(base+agentsTOML), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,16 @@ func newTestWebServer(t *testing.T, agentsTOML string) *web.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return web.New(":0", store, cfgPath, &agent.Router{}, nil)
+	return web.New(":0", store, cfgPath, newTestRouter(t, store), nil)
+}
+
+func newTestRouter(t *testing.T, store *config.Store) *agent.Router {
+	t.Helper()
+	router, err := agent.NewRouter(t.Context(), store, llm.New(store), &discordgo.Session{}, map[string]*agent.AgentResources{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return router
 }
 
 func TestAgentWritesKeepTokensAndImageKeys(t *testing.T) {
@@ -340,8 +349,9 @@ func TestUpdateAgentPreservesImageResolution(t *testing.T) {
 }
 
 func TestAgentWritesKeepManualConfigEdits(t *testing.T) {
-	const base = "[bot]\ntoken=\"x\"\n[llm]\nexplabs_key=\"test\"\n[[agents]]\nid=\"a\"\nserver_id=\"100\"\n"
-	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	dir := t.TempDir()
+	base := "[bot]\ntoken=\"x\"\n[llm]\nexplabs_key=\"test\"\n[memory]\ndb_path=\"" + filepath.ToSlash(filepath.Join(dir, "dm.db")) + "\"\n[[agents]]\nid=\"a\"\nserver_id=\"100\"\n"
+	cfgPath := filepath.Join(dir, "config.toml")
 	if err := os.WriteFile(cfgPath, []byte(base), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +359,7 @@ func TestAgentWritesKeepManualConfigEdits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := web.New(":0", store, cfgPath, &agent.Router{}, nil)
+	srv := web.New(":0", store, cfgPath, newTestRouter(t, store), nil)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
