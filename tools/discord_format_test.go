@@ -147,6 +147,47 @@ func TestFormatForDiscordKeepsTextThatFitsTheCap(t *testing.T) {
 	}
 }
 
+func TestFormatForDiscordKeepsCodeBlocksWhole(t *testing.T) {
+	code := strings.Repeat("fmt.Println(\"řádek\")\n", 130)
+	for name, tt := range map[string]struct {
+		msg       string
+		wantParts []string // start of each part
+		wantCut   bool
+	}{
+		"cut inside the code":          {"Tady je kód:\n```go\n" + code + "```\nHotovo.", []string{"Tady je kód:\n```go\nfmt.", "```go\nfmt."}, false},
+		"cut before the closing fence": {strings.Repeat("a", 990) + "\n```go\n" + strings.Repeat("x := 1\n", 142) + "``` Hotovo, jdeme dál.", []string{"aaa", " Hotovo"}, false},
+		"cut after the opening line":   {strings.Repeat("a", 1990) + "\n```go\n" + code[:200] + "\n```", []string{"aaa", "```go\nfmt."}, false},
+		"too long to send whole":       {"```go\n" + code + code + "```", []string{"```go\nfmt.", "```go\nfmt."}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parts := tools.FormatForDiscord(tt.msg, 2000, 2)
+			if len(parts) != len(tt.wantParts) {
+				t.Fatalf("got %d parts, want %d", len(parts), len(tt.wantParts))
+			}
+			for i, p := range parts {
+				if utf16Units(p) > 2000 {
+					t.Errorf("part %d has %d UTF-16 units", i, utf16Units(p))
+				}
+				if strings.Count(p, "```")%2 != 0 {
+					t.Errorf("part %d leaves a code block open: %q", i, p[len(p)-20:])
+				}
+				if !strings.HasPrefix(p, tt.wantParts[i]) {
+					t.Errorf("part %d starts with %q, want %q", i, p[:20], tt.wantParts[i])
+				}
+			}
+			if cut := strings.HasSuffix(parts[1], "…"); cut != tt.wantCut {
+				t.Errorf("text cut off = %v, want %v", cut, tt.wantCut)
+			}
+			for _, line := range []string{"fmt.Println(\"řádek\")\n", "x := 1\n"} {
+				got := strings.Count(strings.Join(parts, ""), line)
+				if want := strings.Count(tt.msg, line); !tt.wantCut && got != want {
+					t.Errorf("%d of %d code lines sent", got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestFormatForDiscordTruncatedPartFitsLimit(t *testing.T) {
 	parts := tools.FormatForDiscord(strings.Repeat("abcdef ", 1000), 2000, 2)
 	if len(parts) != 2 || !strings.HasSuffix(parts[1], "…") {
