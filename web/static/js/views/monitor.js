@@ -1,4 +1,4 @@
-import { el, esc, emptyState, timeAgo } from '../components.js';
+import { el, emptyState, timeAgo } from '../components.js';
 
 export function initMonitor(container) {
   container.innerHTML = '';
@@ -38,7 +38,7 @@ export function initMonitor(container) {
         el('div', { className: 'monitor-agent-header' },
           el('span', {
             style: { fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)' },
-          }, esc(serverId)),
+          }, serverId),
           el('span', { className: 'badge badge-lavender' }, String(serverChannels.length) + ' channels'),
         ),
       );
@@ -55,7 +55,7 @@ export function initMonitor(container) {
         card.appendChild(el('div', { className: 'monitor-channel' },
           el('span', {
             style: { fontFamily: 'var(--font-mono)', minWidth: '120px' },
-          }, esc(ch.channel_id)),
+          }, ch.channel_id),
           el('span', {}, timeAgo(ch.last_active)),
           el('div', { className: 'queue-bar' },
             el('div', {

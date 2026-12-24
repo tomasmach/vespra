@@ -1,6 +1,6 @@
 import { API } from '../api.js';
 import { loadAgent } from '../load-agent.js';
-import { el, esc, toast, modePicker, providerPicker, confirmDialog, section, safetyToggle, field } from '../components.js';
+import { el, toast, modePicker, providerPicker, confirmDialog, section, safetyToggle, field } from '../components.js';
 import { navigate } from '../router.js';
 
 export async function render(container, params) {
@@ -106,7 +106,7 @@ export async function render(container, params) {
           border: '1px solid var(--night-border)',
         },
       },
-        el('span', { style: { flex: '1', fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)' } }, esc(uid)),
+        el('span', { style: { flex: '1', fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)' } }, uid),
         el('button', {
           className: 'btn btn-danger btn-sm',
           type: 'button',

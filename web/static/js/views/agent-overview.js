@@ -1,6 +1,6 @@
 import { API } from '../api.js';
 import { loadAgent } from '../load-agent.js';
-import { el, esc, toast, modePicker } from '../components.js';
+import { el, toast, modePicker } from '../components.js';
 
 export async function render(container, params) {
   const wrap = el('div', { className: 'fade-in' });
@@ -75,7 +75,7 @@ export async function render(container, params) {
     el('div', { style: { display: 'flex', alignItems: 'center', gap: 'var(--sp-2)' } },
       el('span', { className: 'mono-label' }, 'server_id'),
       el('span', { style: { fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)', color: 'var(--cream)' } },
-        esc(agent.server_id),
+        agent.server_id,
       ),
     ),
     el('div', { style: { display: 'flex', alignItems: 'center', gap: 'var(--sp-2)' } },
@@ -90,7 +90,7 @@ export async function render(container, params) {
     ),
     agent.db_path
       ? el('div', { style: { fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)', color: 'var(--cream-muted)' } },
-          esc(agent.db_path),
+          agent.db_path,
         )
       : null,
   );

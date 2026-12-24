@@ -1,5 +1,5 @@
 import { API } from './api.js';
-import { esc, toast, loading, emptyState } from './components.js';
+import { toast, loading, emptyState } from './components.js';
 
 export async function loadAgent(container, id) {
   container.appendChild(loading());
@@ -13,6 +13,6 @@ export async function loadAgent(container, id) {
     return null;
   }
   container.innerHTML = '';
-  if (!agent) container.appendChild(emptyState('?', 'Agent not found', 'No agent with ID "' + esc(id) + '".'));
+  if (!agent) container.appendChild(emptyState('?', 'Agent not found', 'No agent with ID "' + id + '".'));
   return agent;
 }
