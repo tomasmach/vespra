@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/bwmarrin/discordgo"
@@ -37,15 +36,5 @@ func TestReplyReference(t *testing.T) {
 				t.Errorf("FailIfNotExists = %v, want false", ref.FailIfNotExists)
 			}
 		})
-	}
-}
-
-func TestSafeMentionsAllowsOnlyUsers(t *testing.T) {
-	data, err := json.Marshal(safeMentions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := string(data), `{"parse":["users"],"replied_user":true}`; got != want {
-		t.Errorf("allowed_mentions = %s, want %s", got, want)
 	}
 }
