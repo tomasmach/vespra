@@ -5,6 +5,7 @@ import { initMonitor } from './views/monitor.js';
 
 let agents = [];
 let currentAgentId;
+let activeServers = new Set();
 export let sseConnected = false;
 
 function agentPath(id) {
@@ -28,7 +29,7 @@ function renderSidebar() {
       className: 'sidebar-item' + (a.id === currentAgentId ? ' active' : ''),
       href: agentPath(a.id),
     },
-      el('span', { className: 'status-dot' }),
+      el('span', { className: 'status-dot' + (activeServers.has(a.server_id) ? ' online' : '') }),
       el('span', {}, a.id),
     );
     list.appendChild(item);
@@ -67,7 +68,7 @@ function connectSSE() {
 
 function updateSidebarStatus(statuses) {
   const items = document.querySelectorAll('#agent-list .sidebar-item');
-  const activeServers = new Set(statuses.map(s => s.server_id));
+  activeServers = new Set(statuses.map(s => s.server_id));
   items.forEach(item => {
     const dot = item.querySelector('.status-dot');
     const agent = agents.find(a => agentPath(a.id) === item.getAttribute('href'));
