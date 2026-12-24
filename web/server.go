@@ -40,6 +40,7 @@ type Server struct {
 	ssesMu     sync.Mutex
 	writeMu    sync.Mutex // guards config file writes
 	httpServer *http.Server
+	shutdown   <-chan struct{} // closed when Shutdown starts
 }
 
 func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Router, logStore *logstore.Store) *Server {
@@ -108,6 +109,9 @@ func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Rout
 		Addr:    addr,
 		Handler: mux,
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.shutdown = ctx.Done()
+	s.httpServer.RegisterOnShutdown(cancel)
 	return s
 }
 
@@ -436,6 +440,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shutdown:
 			return
 		case msg := <-ch:
 			fmt.Fprint(w, msg)
