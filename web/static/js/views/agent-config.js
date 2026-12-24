@@ -1,54 +1,28 @@
 import { API } from '../api.js';
-import { el, esc, toast, modePicker, providerPicker, confirmDialog, section, loading, emptyState } from '../components.js';
+import { loadAgent } from '../load-agent.js';
+import { el, esc, toast, modePicker, providerPicker, confirmDialog, section, safetyToggle, field } from '../components.js';
 import { navigate } from '../router.js';
 
 export async function render(container, params) {
   const wrap = el('div', { className: 'fade-in' });
   container.appendChild(wrap);
-  wrap.appendChild(loading());
+  const agent = await loadAgent(wrap, params.id);
+  if (!agent) return;
 
-  let agents;
-  try {
-    agents = await API.listAgents();
-  } catch (err) {
-    toast('Failed to load agents: ' + err.message, 'error');
-    wrap.innerHTML = '';
-    wrap.appendChild(emptyState('!', 'Failed to load', 'Could not fetch agent data.'));
-    return;
-  }
-
-  const agent = agents.find(a => a.id === params.id);
-  if (!agent) {
-    wrap.innerHTML = '';
-    wrap.appendChild(emptyState('?', 'Agent not found', 'No agent with ID "' + esc(params.id) + '".'));
-    return;
-  }
-
-  wrap.innerHTML = '';
-
-  // Mutable state for the form
   const state = {
     response_mode: agent.response_mode || '',
     provider: agent.provider || '',
     ignore_users: agent.ignore_users ? [...agent.ignore_users] : [],
   };
 
-  // ── IDENTITY section ──
   const identitySection = section('IDENTITY',
     el('div', { className: 'form-grid' },
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Agent ID'),
-        el('input', { className: 'input', type: 'text', value: agent.id, readonly: '', disabled: '' }),
-      ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Server ID'),
-        el('input', { className: 'input', type: 'text', value: agent.server_id, readonly: '', disabled: '' }),
-      ),
+      field('Agent ID', el('input', { className: 'input', type: 'text', value: agent.id, readonly: '', disabled: '' })),
+      field('Server ID', el('input', { className: 'input', type: 'text', value: agent.server_id, readonly: '', disabled: '' })),
     ),
   );
   wrap.appendChild(identitySection);
 
-  // ── CONNECTION section ──
   const tokenInput = el('input', {
     className: 'input',
     type: 'password',
@@ -56,16 +30,11 @@ export async function render(container, params) {
   });
   const connectionSection = section('CONNECTION',
     el('div', { className: 'form-grid' },
-      el('div', { className: 'input-group full' },
-        el('label', { className: 'input-label' }, 'Token'),
-        tokenInput,
-        el('span', { className: 'input-hint' }, 'Discord bot token. Leave blank to keep the existing token.'),
-      ),
+      field('Token', tokenInput, 'Discord bot token. Leave blank to keep the existing token.', true),
     ),
   );
   wrap.appendChild(connectionSection);
 
-  // ── LLM PROVIDER section ──
   const providerPickerEl = providerPicker(state.provider, (val) => { state.provider = val; });
   const modelInput = el('input', {
     className: 'input',
@@ -76,19 +45,12 @@ export async function render(container, params) {
 
   const llmSection = section('LLM PROVIDER',
     el('div', { style: { display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' } },
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Provider'),
-        providerPickerEl,
-      ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Model'),
-        modelInput,
-      ),
+      field('Provider', providerPickerEl),
+      field('Model', modelInput),
     ),
   );
   wrap.appendChild(llmSection);
 
-  // ── BEHAVIOR section ──
   const modePickerEl = modePicker(state.response_mode, '', (mode) => {
     state.response_mode = mode;
   });
@@ -102,19 +64,12 @@ export async function render(container, params) {
 
   const behaviorSection = section('BEHAVIOR',
     el('div', { style: { display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' } },
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Response Mode'),
-        modePickerEl,
-      ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Language'),
-        languageInput,
-      ),
+      field('Response Mode', modePickerEl),
+      field('Language', languageInput),
     ),
   );
   wrap.appendChild(behaviorSection);
 
-  // ── STORAGE section ──
   const dbPathInput = el('input', {
     className: 'input',
     type: 'text',
@@ -124,16 +79,11 @@ export async function render(container, params) {
 
   const storageSection = section('STORAGE',
     el('div', { className: 'form-grid' },
-      el('div', { className: 'input-group full' },
-        el('label', { className: 'input-label' }, 'DB Path'),
-        dbPathInput,
-        el('span', { className: 'input-hint' }, 'SQLite database file path. Leave blank for auto.'),
-      ),
+      field('DB Path', dbPathInput, 'SQLite database file path. Leave blank for auto.', true),
     ),
   );
   wrap.appendChild(storageSection);
 
-  // ── IGNORED USERS section ──
   const ignoreListContainer = el('div', { style: { display: 'flex', flexDirection: 'column', gap: 'var(--sp-2)' } });
   const ignoreAddInput = el('input', {
     className: 'input',
@@ -201,7 +151,6 @@ export async function render(container, params) {
   );
   wrap.appendChild(ignoreSection);
 
-  // ── IMAGE GENERATION section ──
   const agentImg = agent.image || {};
   const imgApiKeyInput = el('input', {
     className: 'input',
@@ -221,32 +170,8 @@ export async function render(container, params) {
     placeholder: 'Leave blank to use global edit model',
   });
 
-  const agentImgSafetyState = { value: agentImg.enable_safety_checker };
-  const agentImgSafetyBtn = el('button', {
-    className: 'btn btn-sm btn-secondary',
-    type: 'button',
-    style: { minWidth: '100px' },
-  });
-  function updateAgentSafetyBtn() {
-    if (agentImgSafetyState.value === null || agentImgSafetyState.value === undefined) {
-      agentImgSafetyBtn.textContent = 'Inherit';
-      agentImgSafetyBtn.style.opacity = '0.6';
-    } else {
-      agentImgSafetyBtn.textContent = agentImgSafetyState.value ? 'Enabled' : 'Disabled';
-      agentImgSafetyBtn.style.opacity = agentImgSafetyState.value ? '1' : '0.5';
-    }
-  }
-  agentImgSafetyBtn.addEventListener('click', () => {
-    if (agentImgSafetyState.value === null || agentImgSafetyState.value === undefined) {
-      agentImgSafetyState.value = true;
-    } else if (agentImgSafetyState.value === true) {
-      agentImgSafetyState.value = false;
-    } else {
-      agentImgSafetyState.value = null; // back to inherit
-    }
-    updateAgentSafetyBtn();
-  });
-  updateAgentSafetyBtn();
+  let agentImgSafety = agentImg.enable_safety_checker ?? null;
+  const agentImgSafetyBtn = safetyToggle(agentImgSafety, 'Inherit', (v) => { agentImgSafety = v; });
 
   const imageSection = section('IMAGE GENERATION',
     el('div', { style: { display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' } },
@@ -259,34 +184,20 @@ export async function render(container, params) {
             : 'Optional. Overrides the global fal.ai API key for this agent.'),
       ),
       el('div', { style: { display: 'flex', gap: 'var(--sp-6)', alignItems: 'flex-start' } },
-        el('div', { className: 'input-group' },
-          el('label', { className: 'input-label' }, 'Model Override'),
-          imgModelInput,
-        ),
-        el('div', { className: 'input-group' },
-          el('label', { className: 'input-label' }, 'Edit Model Override'),
-          imgEditModelInput,
-        ),
-        el('div', { className: 'input-group' },
-          el('label', { className: 'input-label' }, 'Safety Checker'),
-          agentImgSafetyBtn,
-          el('span', { className: 'input-hint' }, 'Inherit = use global setting'),
-        ),
+        field('Model Override', imgModelInput),
+        field('Edit Model Override', imgEditModelInput),
+        field('Safety Checker', agentImgSafetyBtn, 'Inherit = use global setting'),
       ),
     ),
   );
   wrap.appendChild(imageSection);
 
-  // ── Action buttons ──
   const saveBtn = el('button', {
     className: 'btn btn-primary',
     type: 'button',
     onClick: async () => {
       saveBtn.disabled = true;
       try {
-        const imgApiKeyVal = imgApiKeyInput.value.trim();
-        const imgModelVal = imgModelInput.value.trim();
-        const imgEditModelVal = imgEditModelInput.value.trim();
         const data = {
           server_id: agent.server_id,
           soul_file: agent.soul_file || '',
@@ -297,16 +208,13 @@ export async function render(container, params) {
           db_path: dbPathInput.value.trim(),
           ignore_users: state.ignore_users,
           image: {
-            ...(imgApiKeyVal && { api_key: imgApiKeyVal }),
-            ...(imgModelVal && { model: imgModelVal }),
-            ...(imgEditModelVal && { edit_model: imgEditModelVal }),
-            ...(agentImgSafetyState.value !== null && agentImgSafetyState.value !== undefined && { enable_safety_checker: agentImgSafetyState.value }),
+            api_key: imgApiKeyInput.value.trim(),
+            model: imgModelInput.value.trim(),
+            edit_model: imgEditModelInput.value.trim(),
+            enable_safety_checker: agentImgSafety,
           },
+          token: tokenInput.value.trim(),
         };
-        const tokenVal = tokenInput.value.trim();
-        if (tokenVal) {
-          data.token = tokenVal;
-        }
         await API.updateAgent(agent.id, data);
         toast('Agent config saved', 'success');
       } catch (err) {

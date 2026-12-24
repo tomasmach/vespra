@@ -1,13 +1,9 @@
-// Reusable UI components
-
-/** Escape HTML */
 export function esc(str) {
   const d = document.createElement('div');
   d.textContent = str ?? '';
   return d.innerHTML;
 }
 
-/** Create element shorthand */
 export function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -24,12 +20,10 @@ export function el(tag, attrs = {}, ...children) {
   return e;
 }
 
-/** Toast notifications */
 const TOAST_DURATION = 4000;
 
 export function toast(message, type = 'info') {
   const container = document.getElementById('toasts');
-  if (!container) return;
   const t = el('div', { className: `toast ${type}` }, message);
   container.appendChild(t);
   setTimeout(() => {
@@ -40,26 +34,24 @@ export function toast(message, type = 'info') {
   }, TOAST_DURATION);
 }
 
-/** Mode picker: smart / mention / all / none */
-export function modePicker(current, inherited, onChange) {
-  const modes = ['smart', 'mention', 'all', 'none'];
+export function optionPicker(options, current, onChange, inherited) {
   const wrap = el('div', { className: 'mode-picker' });
 
   function render() {
     wrap.innerHTML = '';
-    for (const m of modes) {
-      const isActive = current === m;
-      const isInherited = !current && inherited === m;
+    for (const [value, label] of options) {
       let cls = 'mode-picker-btn';
-      if (isActive) cls += ' active';
-      if (isInherited) cls += ' inherited';
-      const btn = el('button', { className: cls, type: 'button' }, m);
-      btn.addEventListener('click', () => {
-        current = m;
-        onChange(m);
-        render();
-      });
-      wrap.appendChild(btn);
+      if (current === value) cls += ' active';
+      if (!current && inherited === value) cls += ' inherited';
+      wrap.appendChild(el('button', {
+        className: cls,
+        type: 'button',
+        onClick: () => {
+          current = value;
+          onChange(value);
+          render();
+        },
+      }, label));
     }
   }
 
@@ -67,7 +59,27 @@ export function modePicker(current, inherited, onChange) {
   return wrap;
 }
 
-/** Confirmation dialog */
+export function modePicker(current, inherited, onChange) {
+  return optionPicker(['smart', 'mention', 'all', 'none'].map(m => [m, m]), current, onChange, inherited);
+}
+
+export function safetyToggle(value, unsetLabel, onChange) {
+  const btn = el('button', { className: 'btn btn-sm btn-secondary', type: 'button', style: { minWidth: '100px' } });
+
+  function update() {
+    btn.textContent = value == null ? unsetLabel : value ? 'Enabled' : 'Disabled';
+    btn.style.opacity = value == null ? '0.6' : value ? '1' : '0.5';
+  }
+
+  btn.addEventListener('click', () => {
+    value = value == null ? true : value ? false : null;
+    onChange(value);
+    update();
+  });
+  update();
+  return btn;
+}
+
 export function confirmDialog(title, message) {
   return new Promise((resolve) => {
     const dialog = el('dialog');
@@ -92,7 +104,6 @@ export function confirmDialog(title, message) {
   });
 }
 
-/** Pagination */
 export function pagination(total, offset, limit, onPage) {
   const pages = Math.ceil(total / limit);
   const current = Math.floor(offset / limit) + 1;
@@ -118,19 +129,23 @@ export function pagination(total, offset, limit, onPage) {
   return wrap;
 }
 
-/** Section with mono label */
 export function section(label, ...children) {
-  const s = el('div', { className: 'section' });
-  if (label) {
-    s.appendChild(el('div', { className: 'section-header' },
-      el('span', { className: 'mono-label' }, label)
-    ));
-  }
-  for (const c of children) if (c) s.appendChild(c);
-  return s;
+  return el('div', { className: 'section' },
+    el('div', { className: 'section-header' },
+      el('span', { className: 'mono-label' }, label),
+    ),
+    ...children,
+  );
 }
 
-/** Loading placeholder */
+export function field(label, control, hint, full) {
+  return el('div', { className: 'input-group' + (full ? ' full' : '') },
+    el('label', { className: 'input-label' }, label),
+    control,
+    hint ? el('span', { className: 'input-hint' }, hint) : null,
+  );
+}
+
 export function loading() {
   return el('div', { className: 'empty-state fade-in' },
     el('div', { className: 'empty-state-icon' }, '...'),
@@ -138,7 +153,6 @@ export function loading() {
   );
 }
 
-/** Empty state */
 export function emptyState(icon, title, subtitle) {
   return el('div', { className: 'empty-state fade-in' },
     el('div', { className: 'empty-state-icon' }, icon),
@@ -148,31 +162,9 @@ export function emptyState(icon, title, subtitle) {
 }
 
 export function providerPicker(current, onChange) {
-  const providers = ['', 'explabs', 'glm', 'kimi'];
-  const labels = { '': 'inherit', explabs: 'explabs', glm: 'glm', kimi: 'kimi' };
-  const wrap = el('div', { className: 'mode-picker' });
-
-  function render() {
-    wrap.innerHTML = '';
-    for (const p of providers) {
-      const isActive = current === p;
-      let cls = 'mode-picker-btn';
-      if (isActive) cls += ' active';
-      const btn = el('button', { className: cls, type: 'button' }, labels[p]);
-      btn.addEventListener('click', () => {
-        current = p;
-        onChange(p);
-        render();
-      });
-      wrap.appendChild(btn);
-    }
-  }
-
-  render();
-  return wrap;
+  return optionPicker([['', 'inherit'], ['explabs', 'explabs'], ['glm', 'glm'], ['kimi', 'kimi']], current, onChange);
 }
 
-/** Relative time */
 export function timeAgo(dateStr) {
   if (!dateStr) return '';
   const d = new Date(dateStr);

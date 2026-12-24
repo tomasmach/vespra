@@ -3,7 +3,6 @@ import { el, esc, emptyState, timeAgo } from '../components.js';
 export function initMonitor(container) {
   container.innerHTML = '';
 
-  // ── Header ──
   const header = el('div', { className: 'monitor-header' },
     el('span', { style: { fontFamily: 'var(--font-display)', fontSize: 'var(--text-lg)' } }, 'Live Monitor'),
     el('button', {
@@ -16,12 +15,10 @@ export function initMonitor(container) {
   );
   container.appendChild(header);
 
-  // ── Content area ──
   const content = el('div', { className: 'monitor-content' });
   content.appendChild(emptyState('~', 'Waiting for status', 'No status events received yet.'));
   container.appendChild(content);
 
-  // ── Listen for status events ──
   function handleStatus(e) {
     const status = e.detail;
     if (!status) return;
@@ -34,7 +31,6 @@ export function initMonitor(container) {
       return;
     }
 
-    // Group agents by server_id
     const grouped = {};
     for (const agent of agents) {
       const sid = agent.server_id || 'unknown';
@@ -46,7 +42,6 @@ export function initMonitor(container) {
       for (const agent of serverAgents) {
         const card = el('div', { className: 'monitor-agent' });
 
-        // Agent header
         const channels = agent.channels || [];
         const agentHeader = el('div', { className: 'monitor-agent-header' },
           el('span', {
@@ -56,7 +51,6 @@ export function initMonitor(container) {
         );
         card.appendChild(agentHeader);
 
-        // Channel list
         if (channels.length) {
           for (const ch of channels) {
             const depth = ch.queue_depth || 0;
@@ -89,9 +83,4 @@ export function initMonitor(container) {
   }
 
   document.addEventListener('vespra:status', handleStatus);
-
-  // Return cleanup function
-  return function cleanup() {
-    document.removeEventListener('vespra:status', handleStatus);
-  };
 }

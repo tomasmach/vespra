@@ -78,7 +78,6 @@
 }
 
 .sidebar-item .status-dot.online { background: var(--success); }
-.sidebar-item .status-dot.idle   { background: var(--warning); }
 
 .sidebar-footer {
   padding: var(--sp-3);

@@ -1,34 +1,15 @@
 import { API } from '../api.js';
-import { el, esc, toast, modePicker, loading, emptyState } from '../components.js';
+import { loadAgent } from '../load-agent.js';
+import { el, esc, toast, modePicker } from '../components.js';
 
 export async function render(container, params) {
   const wrap = el('div', { className: 'fade-in' });
   container.appendChild(wrap);
-  wrap.appendChild(loading());
+  const agent = await loadAgent(wrap, params.id);
+  if (!agent) return;
 
-  let agents;
-  try {
-    agents = await API.listAgents();
-  } catch (err) {
-    toast('Failed to load agents: ' + err.message, 'error');
-    wrap.innerHTML = '';
-    wrap.appendChild(emptyState('!', 'Failed to load', 'Could not fetch agent data.'));
-    return;
-  }
-
-  const agent = agents.find(a => a.id === params.id);
-  if (!agent) {
-    wrap.innerHTML = '';
-    wrap.appendChild(emptyState('?', 'Agent not found', 'No agent with ID "' + esc(params.id) + '".'));
-    return;
-  }
-
-  wrap.innerHTML = '';
-
-  // ── Overview grid ──
   const grid = el('div', { className: 'overview-grid' });
 
-  // 1. Response Mode card
   const modeCard = el('div', { className: 'card' });
   modeCard.appendChild(el('div', { className: 'mono-label overview-card-label' }, 'RESPONSE MODE'));
 
@@ -51,7 +32,6 @@ export async function render(container, params) {
   }
   grid.appendChild(modeCard);
 
-  // 2. Soul card
   const soulCard = el('div', { className: 'card' });
   soulCard.appendChild(el('div', { className: 'mono-label overview-card-label' }, 'ACTIVE SOUL'));
   soulCard.appendChild(
@@ -66,7 +46,6 @@ export async function render(container, params) {
   );
   grid.appendChild(soulCard);
 
-  // 3. Provider/Model card
   const llmCard = el('div', { className: 'card' });
   llmCard.appendChild(el('div', { className: 'mono-label overview-card-label' }, 'LLM'));
   const llmValue = [agent.provider, agent.model].filter(Boolean).join(' / ');
@@ -82,7 +61,6 @@ export async function render(container, params) {
   );
   grid.appendChild(llmCard);
 
-  // 4. Info card
   const infoCard = el('div', { className: 'card' });
   infoCard.appendChild(el('div', { className: 'mono-label overview-card-label' }, 'INFO'));
 

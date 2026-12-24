@@ -1,5 +1,5 @@
 import { API } from '../api.js';
-import { el, esc, toast, modePicker, loading, emptyState, section } from '../components.js';
+import { el, esc, toast, modePicker, loading, emptyState, section, safetyToggle, field } from '../components.js';
 
 export async function render(container, params) {
   const wrap = el('div', { className: 'fade-in' });
@@ -27,7 +27,6 @@ export async function render(container, params) {
 
   wrap.innerHTML = '';
 
-  // ── 1. Default Response Mode ──
   const modeSection = el('div', { className: 'settings-section' });
   modeSection.appendChild(el('span', { className: 'mono-label' }, 'DEFAULT RESPONSE MODE'));
 
@@ -45,17 +44,14 @@ export async function render(container, params) {
 
   wrap.appendChild(modeSection);
 
-  // ── 2. Global Soul ──
   const soulSection = el('div', { className: 'settings-section' });
   soulSection.appendChild(el('span', { className: 'mono-label' }, 'GLOBAL SOUL'));
-
-  const soulContent = (soulData && typeof soulData === 'object') ? (soulData.content || '') : (soulData || '');
 
   const soulTextarea = el('textarea', {
     className: 'code-editor',
     style: { width: '100%', minHeight: '200px' },
   });
-  soulTextarea.value = soulContent;
+  soulTextarea.value = soulData?.content || '';
   soulSection.appendChild(soulTextarea);
 
   if (soulData && soulData.path) {
@@ -88,7 +84,6 @@ export async function render(container, params) {
 
   wrap.appendChild(soulSection);
 
-  // ── 3. Image Generation ──
   const imgApiKeyInput = el('input', {
     className: 'input',
     type: 'password',
@@ -107,37 +102,8 @@ export async function render(container, params) {
     placeholder: 'fal-ai/nano-banana-2/edit',
   });
 
-  // Three states: null (inherit/default), true (enabled), false (disabled)
-  // Initialize from current config: null if not set, otherwise the boolean value
-  const imgSafetyState = {
-    value: (imageConfig && imageConfig.enable_safety_checker != null)
-      ? imageConfig.enable_safety_checker
-      : null
-  };
-  const imgSafetyBtn = el('button', {
-    className: 'btn btn-sm btn-secondary',
-    type: 'button',
-    style: { minWidth: '100px' },
-  });
-  function updateSafetyBtn() {
-    if (imgSafetyState.value === null) {
-      imgSafetyBtn.textContent = 'Default';
-      imgSafetyBtn.style.opacity = '0.6';
-    } else if (imgSafetyState.value === true) {
-      imgSafetyBtn.textContent = 'Enabled';
-      imgSafetyBtn.style.opacity = '1';
-    } else {
-      imgSafetyBtn.textContent = 'Disabled';
-      imgSafetyBtn.style.opacity = '0.5';
-    }
-  }
-  imgSafetyBtn.addEventListener('click', () => {
-    if (imgSafetyState.value === null) imgSafetyState.value = true;
-    else if (imgSafetyState.value === true) imgSafetyState.value = false;
-    else imgSafetyState.value = null;
-    updateSafetyBtn();
-  });
-  updateSafetyBtn();
+  let imgSafety = imageConfig?.enable_safety_checker ?? null;
+  const imgSafetyBtn = safetyToggle(imgSafety, 'Default', (v) => { imgSafety = v; });
 
   const imgTimeoutInput = el('input', {
     className: 'input',
@@ -164,7 +130,7 @@ export async function render(container, params) {
         const editModelVal = imgEditModelInput.value.trim();
         if (editModelVal) data.edit_model = editModelVal;
         // Always send enable_safety_checker: null means clear, true/false means set
-        data.enable_safety_checker = imgSafetyState.value;
+        data.enable_safety_checker = imgSafety;
         const timeoutVal = parseInt(imgTimeoutInput.value, 10);
         if (timeoutVal > 0) data.timeout_seconds = timeoutVal;
         await API.setImageConfig(data);
@@ -189,32 +155,17 @@ export async function render(container, params) {
             ? 'A key is configured. Enter a new value to replace it.'
             : 'Enter your fal.ai API key to enable image generation.'),
       ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Model'),
-        imgModelInput,
-        el('span', { className: 'input-hint' }, 'Default: fal-ai/flux/schnell'),
-      ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Edit Model'),
-        imgEditModelInput,
-        el('span', { className: 'input-hint' }, 'Default: fal-ai/nano-banana-2/edit'),
-      ),
+      field('Model', imgModelInput, 'Default: fal-ai/flux/schnell'),
+      field('Edit Model', imgEditModelInput, 'Default: fal-ai/nano-banana-2/edit'),
       el('div', { style: { display: 'flex', gap: 'var(--sp-6)', alignItems: 'flex-start' } },
-        el('div', { className: 'input-group' },
-          el('label', { className: 'input-label' }, 'Safety Checker'),
-          imgSafetyBtn,
-        ),
-        el('div', { className: 'input-group' },
-          el('label', { className: 'input-label' }, 'Timeout (seconds)'),
-          imgTimeoutInput,
-        ),
+        field('Safety Checker', imgSafetyBtn),
+        field('Timeout (seconds)', imgTimeoutInput),
       ),
       imgSaveBtn,
     ),
   );
   wrap.appendChild(imgSection);
 
-  // ── 4. Raw Config (collapsible) ──
   const configDetails = el('details', { className: 'settings-section', style: { marginTop: 'var(--sp-4)' } });
   const configSummary = el('summary', {
     className: 'mono-label',
@@ -232,7 +183,7 @@ export async function render(container, params) {
     className: 'code-editor',
     style: { width: '100%', minHeight: '300px' },
   });
-  configTextarea.value = typeof configData === 'string' ? configData : (configData ? JSON.stringify(configData, null, 2) : '');
+  configTextarea.value = configData || '';
   configDetails.appendChild(configTextarea);
 
   const configSaveBtn = el('button', {

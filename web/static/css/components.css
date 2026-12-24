@@ -51,7 +51,7 @@
 .btn-lg { padding: var(--sp-3) var(--sp-6); font-size: var(--text-base); }
 
 /* ── Inputs ── */
-.input, .textarea, .select {
+.input, .textarea {
   width: 100%;
   padding: var(--sp-2) var(--sp-3);
   background: var(--night);
@@ -64,7 +64,7 @@
   outline: none;
 }
 
-.input:focus, .textarea:focus, .select:focus {
+.input:focus, .textarea:focus {
   border-color: var(--amber);
   box-shadow: 0 0 0 2px var(--amber-dim);
 }
@@ -77,11 +77,8 @@
   resize: vertical;
   min-height: 80px;
   font-family: var(--font-mono);
-  font-size: var(--text-sm);
   line-height: 1.6;
 }
-
-.select { cursor: pointer; }
 
 .input-group {
   display: flex;
@@ -112,13 +109,6 @@
 .card:hover { border-color: var(--night-border-hover); }
 .card-clickable { cursor: pointer; }
 .card-clickable:hover { transform: translateY(-1px); box-shadow: var(--shadow-card); }
-
-.card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: var(--sp-4);
-}
 
 .card-grid {
   display: grid;
@@ -226,8 +216,6 @@ dialog::backdrop {
 .form-grid .full { grid-column: 1 / -1; }
 
 /* ── Table ── */
-.table-wrap { overflow-x: auto; }
-
 table {
   width: 100%;
   border-collapse: collapse;

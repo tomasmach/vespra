@@ -9,7 +9,6 @@
   --amber:             #d4a574;
   --amber-light:       #e8c9a0;
   --amber-dim:         rgba(212, 165, 116, 0.12);
-  --amber-glow:        rgba(212, 165, 116, 0.25);
   --lavender:          #8b7ec8;
   --lavender-dim:      rgba(139, 126, 200, 0.12);
 
@@ -45,7 +44,6 @@
   --sp-5:  20px;
   --sp-6:  24px;
   --sp-8:  32px;
-  --sp-10: 40px;
   --sp-12: 48px;
 
   /* Radii */
