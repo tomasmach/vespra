@@ -373,6 +373,22 @@ func TestWebSearchKeepsOtherModelsAwayFromGLM(t *testing.T) {
 	}
 }
 
+func TestReplySentBeforeTheModelFailedIsRemembered(t *testing.T) {
+	a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
+		`{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Midnight stojí 50 eur.\"}"}}]}`,
+		`"not a message, so the second step fails to decode"`)
+
+	a.handleMessage(context.Background(), guildMsg("100", "u2", "jacky32", "<@bot> kolik stojí midnight", time.Time{}))
+
+	if len(a.history) != 3 || a.history[0].Content != "jacky32 (<@u2>): @Vespra kolik stojí midnight" || !strings.Contains(fmt.Sprint(a.history[1].ToolCalls), "50 eur") {
+		t.Errorf("history = %+v, want the question and the reply that was sent", a.history)
+	}
+	logged, _, err := a.resources.Memory.ListConversations(context.Background(), "channel", 10, 0)
+	if err != nil || len(logged) != 1 || logged[0].Response != "Midnight stojí 50 eur." {
+		t.Errorf("conversation log = %+v, %v, want the reply that was sent", logged, err)
+	}
+}
+
 // The answer to a web search stays in history so a follow-up question finds
 // it; the raw search results do not.
 func TestWebSearchAnswerStaysInHistory(t *testing.T) {
