@@ -145,7 +145,11 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 
 	text := extractText(decodePage(body, resp.Header.Get("Content-Type")))
 	if len(text) > maxOutputChars {
-		text = text[:maxOutputChars] + "\n\n[content truncated]"
+		cut := maxOutputChars
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + "\n\n[content truncated]"
 	}
 	if text == "" {
 		return "No readable text content found on the page.", nil
