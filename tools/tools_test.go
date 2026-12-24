@@ -219,6 +219,10 @@ func TestReplyToolSendsMentionOnlyRepliesButDropsStageDirections(t *testing.T) {
 		"<IDLE/>":               false,
 		"(staying silent)":      false,
 		"[MLČÍM]":               false,
+		"(mlčí) … (odchází)":    false,
+		"[ticho (dál mlčím)]":   false,
+		"(1) pivo, (2) víno, (3) limonáda (nealko)": true,
+		"[Praha] 12 °C [slunečno]":                  true,
 	} {
 		var sent []string
 		send := func(c string) error { sent = append(sent, c); return nil }
