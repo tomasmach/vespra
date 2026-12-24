@@ -58,6 +58,7 @@ type Router struct {
 	agentsByServerID map[string]*AgentResources
 	scheduleStore    *schedule.Store
 	dmMemory         *memory.Store
+	images           *imageCache // shared by all channel agents
 	wg               sync.WaitGroup
 	spamMap          map[string]*spamRecord // key: "serverID:userID", protected by mu
 }
@@ -78,6 +79,7 @@ func NewRouter(ctx context.Context, cfgStore *config.Store, llmClient *llm.Clien
 		defaultSession:   defaultSession,
 		agentsByServerID: agentsByServerID,
 		dmMemory:         dmMem,
+		images:           &imageCache{},
 		spamMap:          make(map[string]*spamRecord),
 	}, nil
 }
@@ -198,7 +200,7 @@ func (r *Router) channelAgent(channelID, serverID string, resources *AgentResour
 		return a
 	}
 	agentCtx, agentCancel := context.WithCancel(r.ctx)
-	a := newChannelAgent(channelID, serverID, r.cfgStore, r.llm, resources)
+	a := newChannelAgent(channelID, serverID, r.cfgStore, r.llm, r.images, resources)
 	a.scheduleStore = r.scheduleStore
 	a.cancel = agentCancel
 	r.agents[channelID] = a

@@ -108,7 +108,7 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 	}
 	session.State.User = &discordgo.User{ID: "bot", Username: "Vespra"}
 	session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}, Timeout: 2 * time.Second}
-	a := newChannelAgent("channel", "server", cfgStore, client, &AgentResources{Memory: mem, Session: session})
+	a := newChannelAgent("channel", "server", cfgStore, client, &imageCache{}, &AgentResources{Memory: mem, Session: session})
 	a.httpClient = srv.Client()
 	return a, rec
 }
@@ -189,6 +189,69 @@ type countingTransport struct{ requests atomic.Int32 }
 func (c *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.requests.Add(1)
 	return http.DefaultTransport.RoundTrip(req)
+}
+
+type failFirstTransport struct{ countingTransport }
+
+func (f *failFirstTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := f.countingTransport.RoundTrip(req)
+	if err == nil && f.requests.Load() == 1 {
+		resp.StatusCode = http.StatusInternalServerError
+	}
+	return resp, err
+}
+
+// A failed download is tried again on the next turn. Once the image is here,
+// later turns reuse it even though Discord has signed its URL anew.
+func TestEarlierImageIsDownloadedOnce(t *testing.T) {
+	signed := func(signature string) string {
+		return fmt.Sprintf(`{"id":"090","content":"koukej","author":{"id":"u9","username":"roytak"},"attachments":[{"id":"a1","filename":"menza.png","content_type":"image/png","url":"{server}/menza.png?ex=%[1]s&is=%[1]s&hm=%[1]s"}]}`, signature)
+	}
+	reply := `{"role":"assistant","content":"Jasně."}`
+	channelMessages := []string{signed("1")}
+	a, rec := newContextTestAgent(t, config.ModeMention,
+		`{"data":[{"id":"main-model","architecture":{"input_modalities":["image","text"]}}]}`, channelMessages, reply, reply, reply)
+	downloads := &failFirstTransport{}
+	a.httpClient = &http.Client{Transport: downloads}
+
+	for i, turn := range []struct {
+		wantImage     bool
+		wantDownloads int32
+	}{{false, 1}, {true, 2}, {true, 2}} {
+		rec.mu.Lock()
+		channelMessages[0] = signed(fmt.Sprint(i + 1))
+		rec.mu.Unlock()
+		a.handleMessage(context.Background(), guildMsg(fmt.Sprint(101+i), "u2", "jacky32", "<@bot> co je na obrázku", time.Time{}))
+
+		if len(rec.requests) != i+1 {
+			t.Fatalf("turn %d: %d chat requests in total, want %d", i+1, len(rec.requests), i+1)
+		}
+		if got := strings.Contains(rec.requests[i][0], `"image_url"`); got != turn.wantImage {
+			t.Errorf("turn %d: model got the image = %v, want %v", i+1, got, turn.wantImage)
+		}
+		if n := downloads.requests.Load(); n != turn.wantDownloads {
+			t.Errorf("turn %d: %d downloads in total, want %d", i+1, n, turn.wantDownloads)
+		}
+	}
+}
+
+func TestImageCacheDropsLeastRecentlyUsedOverBudget(t *testing.T) {
+	image := strings.Repeat("x", maxCachedImageBytes/2)
+	cache := &imageCache{}
+	cache.add("a", image)
+	cache.add("b", image)
+	cache.get("a")
+	cache.add("too big", image+image+"x")
+	cache.add("c", image)
+
+	for key, want := range map[string]bool{"a": true, "b": false, "c": true, "too big": false} {
+		if _, got := cache.get(key); got != want {
+			t.Errorf("%q cached = %v, want %v", key, got, want)
+		}
+	}
+	if cache.size != maxCachedImageBytes {
+		t.Errorf("size = %d, want %d", cache.size, maxCachedImageBytes)
+	}
 }
 
 func TestEarlierImagesNobodyCanSeeAreNotDownloaded(t *testing.T) {

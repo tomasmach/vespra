@@ -60,7 +60,7 @@ func TestBuildUserMessageLabelsImageByItsBytes(t *testing.T) {
 	srv, cleanup := imageServer(t, png)
 	defer cleanup()
 
-	m := buildUserMessage(context.Background(), srv.Client(), msg("look", attachment("image/webp", srv.URL+"/shot.webp")), "", "")
+	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("look", attachment("image/webp", srv.URL+"/shot.webp")), "", "")
 
 	var got string
 	if len(m.ContentParts) == 2 && m.ContentParts[1].ImageURL != nil {
@@ -72,7 +72,7 @@ func TestBuildUserMessageLabelsImageByItsBytes(t *testing.T) {
 }
 
 func TestBuildUserMessageTextOnly(t *testing.T) {
-	m := buildUserMessage(context.Background(), nil, msg("hello"), "", "")
+	m := buildUserMessage(context.Background(), nil, &imageCache{}, msg("hello"), "", "")
 	if m.Role != "user" {
 		t.Errorf("expected role=user, got %q", m.Role)
 	}
@@ -90,7 +90,7 @@ func TestBuildUserMessageWithImage(t *testing.T) {
 	defer cleanup()
 
 	a := attachment("image/png", srv.URL+"/img.png")
-	m := buildUserMessage(context.Background(), srv.Client(), msg("look", a), "", "")
+	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("look", a), "", "")
 	if len(m.ContentParts) != 2 {
 		t.Fatalf("expected 2 content parts, got %d", len(m.ContentParts))
 	}
@@ -108,7 +108,7 @@ func TestBuildUserMessageWithImage(t *testing.T) {
 
 func TestBuildUserMessageNamesNonImageAttachment(t *testing.T) {
 	pdf := &discordgo.MessageAttachment{ContentType: "application/pdf", URL: "https://cdn.example.com/doc.pdf", Filename: "doc.pdf"}
-	m := buildUserMessage(context.Background(), nil, msg("file", pdf), "", "")
+	m := buildUserMessage(context.Background(), nil, &imageCache{}, msg("file", pdf), "", "")
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for non-image, got %d", len(m.ContentParts))
 	}
@@ -122,7 +122,7 @@ func TestBuildUserMessageMixedAttachments(t *testing.T) {
 	srv, cleanup := imageServer(t, fakeData)
 	defer cleanup()
 
-	m := buildUserMessage(context.Background(), srv.Client(), msg("mixed",
+	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("mixed",
 		attachment("image/jpeg", srv.URL+"/photo.jpg"),
 		attachment("application/pdf", "https://cdn.example.com/doc.pdf"),
 		attachment("image/webp", srv.URL+"/pic.webp"),
@@ -135,7 +135,7 @@ func TestBuildUserMessageMixedAttachments(t *testing.T) {
 func TestBuildUserMessageImageDownloadFails(t *testing.T) {
 	// Use an unreachable URL to simulate download failure
 	a := attachment("image/png", "http://127.0.0.1:1") // nothing listening
-	m := buildUserMessage(context.Background(), &http.Client{}, msg("look", a), "", "")
+	m := buildUserMessage(context.Background(), &http.Client{}, &imageCache{}, msg("look", a), "", "")
 	// All images failed → falls back to plain text
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts when download fails, got %d", len(m.ContentParts))
@@ -150,7 +150,7 @@ func TestBuildUserMessageEmptyText(t *testing.T) {
 	srv, cleanup := imageServer(t, fakeData)
 	defer cleanup()
 
-	m := buildUserMessage(context.Background(), srv.Client(), msg("", attachment("image/gif", srv.URL+"/anim.gif")), "", "")
+	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("", attachment("image/gif", srv.URL+"/anim.gif")), "", "")
 	if len(m.ContentParts) != 2 {
 		t.Fatalf("expected 2 parts, got %d", len(m.ContentParts))
 	}
@@ -245,7 +245,7 @@ func TestBuildUserMessageReferencedImage(t *testing.T) {
 			ReferencedMessage: refMsg,
 		},
 	}
-	result := buildUserMessage(context.Background(), srv.Client(), m, "", "")
+	result := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, m, "", "")
 	if len(result.ContentParts) != 2 {
 		t.Fatalf("expected 2 content parts (text + ref image), got %d", len(result.ContentParts))
 	}
@@ -299,7 +299,7 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 		ReferencedMessage: refMsg,
 	}
 
-	downloaded := downloadMediaParts(context.Background(), srv.Client(), true, refMsg)
+	downloaded := downloadMediaParts(context.Background(), srv.Client(), &imageCache{}, true, refMsg)
 	got := collectImageDataURLs(context.Background(), srv.Client(), m, downloaded)
 
 	wantCurrent := fmt.Sprintf("data:image/png;base64,%s", base64.StdEncoding.EncodeToString(currentData))
@@ -453,7 +453,7 @@ func TestBuildUserMessageWithVideo(t *testing.T) {
 	defer cleanup()
 
 	a := attachment("video/mp4", srv.URL+"/clip.mp4")
-	m := buildUserMessage(context.Background(), srv.Client(), msg("watch this", a), "", "")
+	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("watch this", a), "", "")
 	if len(m.ContentParts) != 2 {
 		t.Fatalf("expected 2 content parts, got %d", len(m.ContentParts))
 	}
@@ -488,7 +488,7 @@ func TestBuildUserMessageReferencedVideo(t *testing.T) {
 			ReferencedMessage: refMsg,
 		},
 	}
-	result := buildUserMessage(context.Background(), srv.Client(), m, "", "")
+	result := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, m, "", "")
 	if len(result.ContentParts) != 2 {
 		t.Fatalf("expected 2 content parts (text + ref video), got %d", len(result.ContentParts))
 	}
@@ -509,7 +509,7 @@ func TestBuildUserMessageVideoSkippedWhenTooLarge(t *testing.T) {
 	defer cleanup()
 
 	a := attachmentWithSize("video/mp4", srv.URL+"/huge.mp4", maxVideoBytes+1)
-	m := buildUserMessage(context.Background(), srv.Client(), msg("big video", a), "", "")
+	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("big video", a), "", "")
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for oversized video, got %d", len(m.ContentParts))
 	}
@@ -591,7 +591,7 @@ func TestBuildUserMessageWithGifEmbed(t *testing.T) {
 			},
 		},
 	}
-	m := buildUserMessage(context.Background(), srv.Client(), gifMsg, "", "")
+	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, gifMsg, "", "")
 	if len(m.ContentParts) != 2 {
 		t.Fatalf("expected 2 content parts (text + gif thumbnail), got %d", len(m.ContentParts))
 	}
@@ -619,7 +619,7 @@ func TestBuildUserMessageGifEmbedNoThumbnail(t *testing.T) {
 			},
 		},
 	}
-	m := buildUserMessage(context.Background(), nil, gifMsg, "", "")
+	m := buildUserMessage(context.Background(), nil, &imageCache{}, gifMsg, "", "")
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for gifv embed with nil thumbnail, got %d", len(m.ContentParts))
 	}
@@ -655,7 +655,7 @@ func TestBuildCombinedUserMessageWithGifEmbed(t *testing.T) {
 		},
 	}
 
-	a := &ChannelAgent{httpClient: srv.Client()}
+	a := &ChannelAgent{httpClient: srv.Client(), images: &imageCache{}}
 	m := a.buildCombinedUserMessage(context.Background(), []*discordgo.MessageCreate{gifMsg, plainMsg}, "", "")
 
 	if len(m.ContentParts) == 0 {
@@ -702,7 +702,7 @@ func TestBuildCombinedUserMessageIncludesReferencedImageOnce(t *testing.T) {
 		}}
 	}
 
-	a := &ChannelAgent{httpClient: srv.Client()}
+	a := &ChannelAgent{httpClient: srv.Client(), images: &imageCache{}}
 	m := a.buildCombinedUserMessage(context.Background(), []*discordgo.MessageCreate{
 		msg(":DDDDD"),
 		reply("read the comments in the picture"),
@@ -1729,7 +1729,7 @@ func TestEarlierMediaPartsIncludesAllRecentMedia(t *testing.T) {
 		replied,
 	}
 
-	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), messagesWithEarlierMedia(msgs, []*discordgo.Message{nil, replied}), "bot", "Machmonstrum"))
+	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), &imageCache{}, messagesWithEarlierMedia(msgs, []*discordgo.Message{nil, replied}), "bot", "Machmonstrum"))
 
 	want := []string{
 		"text:imagebot (<@b2>): [image]", "image:/other-bot.png", "image:/other-bot-2.png",
@@ -1758,7 +1758,7 @@ func TestEarlierMediaPartsSkipsVideos(t *testing.T) {
 		channelMsg("1", roytak, "photo and clip", attachment("image/png", srv.URL+"/photo.png"), attachment("video/mp4", srv.URL+"/clip2.mp4")),
 	}
 
-	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), messagesWithEarlierMedia(msgs, nil), "bot", "Machmonstrum"))
+	got := partSummaries(t, earlierMediaParts(context.Background(), srv.Client(), &imageCache{}, messagesWithEarlierMedia(msgs, nil), "bot", "Machmonstrum"))
 
 	want := []string{"text:roytak (<@u1>): photo and clip [image], [video]", "image:/photo.png"}
 	if !slices.Equal(got, want) {
