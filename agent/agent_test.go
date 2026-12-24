@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,16 +264,21 @@ func TestBuildUserMessageReferencedImage(t *testing.T) {
 func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.T) {
 	currentData := []byte("current image")
 	refData := []byte("referenced image")
+	var refDownloads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/current.png":
 			w.Header().Set("Content-Type", "image/png")
 			w.Write(currentData)
 		case "/ref.jpg":
+			if refDownloads.Add(1) > 1 {
+				t.Error("an image the user message already has was downloaded again")
+			}
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Write(refData)
+		case "/ignored.mp4":
 		default:
-			t.Fatalf("unexpected image request path %q", r.URL.Path)
+			t.Errorf("unexpected image request path %q", r.URL.Path)
 		}
 	}))
 	defer srv.Close()
@@ -293,7 +299,8 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 		ReferencedMessage: refMsg,
 	}
 
-	got := collectImageDataURLs(context.Background(), srv.Client(), m)
+	downloaded := downloadMediaParts(context.Background(), srv.Client(), true, refMsg)
+	got := collectImageDataURLs(context.Background(), srv.Client(), m, downloaded)
 
 	wantCurrent := fmt.Sprintf("data:image/png;base64,%s", base64.StdEncoding.EncodeToString(currentData))
 	wantRef := fmt.Sprintf("data:image/jpeg;base64,%s", base64.StdEncoding.EncodeToString(refData))

@@ -333,7 +333,7 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, withVideos
 		if partType == "video_url" {
 			part.VideoURL = &llm.VideoURL{URL: dataURL}
 		} else {
-			part.ImageURL = &llm.ImageURL{URL: dataURL}
+			part.ImageURL = &llm.ImageURL{URL: dataURL, SourceURL: url}
 		}
 		parts = append(parts, part)
 	}
@@ -499,9 +499,22 @@ func downloadImageAsDataURL(ctx context.Context, client *http.Client, a *discord
 	return downloadURLAsDataURL(ctx, client, a.URL, ct)
 }
 
-// collectImageDataURLs downloads image attachments from a message and its
-// referenced message for use as fal.ai edit inputs.
-func collectImageDataURLs(ctx context.Context, client *http.Client, msg *discordgo.Message) []string {
+// downloadedImage returns the data URL of the image in parts that was
+// downloaded from sourceURL, or "" when there is none.
+func downloadedImage(parts []llm.ContentPart, sourceURL string) string {
+	for _, p := range parts {
+		if p.ImageURL != nil && p.ImageURL.SourceURL == sourceURL {
+			return p.ImageURL.URL
+		}
+	}
+	return ""
+}
+
+// collectImageDataURLs returns the image attachments of a message and its
+// referenced message for use as fal.ai edit inputs. It takes them from
+// downloaded, the media parts of the user message, and downloads only those
+// that are missing there.
+func collectImageDataURLs(ctx context.Context, client *http.Client, msg *discordgo.Message, downloaded []llm.ContentPart) []string {
 	if msg == nil {
 		return nil
 	}
@@ -512,6 +525,10 @@ func collectImageDataURLs(ctx context.Context, client *http.Client, msg *discord
 				return
 			}
 			if !strings.HasPrefix(a.ContentType, "image/") {
+				continue
+			}
+			if dataURL := downloadedImage(downloaded, a.URL); dataURL != "" {
+				urls = append(urls, dataURL)
 				continue
 			}
 			dataURL, err := downloadImageAsDataURL(ctx, client, a)
@@ -529,13 +546,13 @@ func collectImageDataURLs(ctx context.Context, client *http.Client, msg *discord
 	return urls
 }
 
-func collectImageDataURLsFromMessages(ctx context.Context, client *http.Client, msgs []*discordgo.MessageCreate) []string {
+func collectImageDataURLsFromMessages(ctx context.Context, client *http.Client, msgs []*discordgo.MessageCreate, downloaded []llm.ContentPart) []string {
 	var urls []string
 	for _, m := range msgs {
 		if len(urls) >= maxImageEditSourceImages {
 			return urls
 		}
-		urls = append(urls, collectImageDataURLs(ctx, client, m.Message)...)
+		urls = append(urls, collectImageDataURLs(ctx, client, m.Message, downloaded)...)
 		if len(urls) > maxImageEditSourceImages {
 			urls = urls[:maxImageEditSourceImages]
 		}
@@ -1102,9 +1119,10 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	reactFn := func(emoji string) error {
 		return a.resources.Session.MessageReactionAdd(msg.ChannelID, msg.ID, emoji)
 	}
+	userMsg := buildUserMessage(ctx, a.httpClient, msg, botID, botName)
 	var sourceImageURLs []string
 	if a.imageGenConfigured(cfg) {
-		sourceImageURLs = collectImageDataURLs(ctx, a.httpClient, msg.Message)
+		sourceImageURLs = collectImageDataURLs(ctx, a.httpClient, msg.Message, userMsg.ContentParts)
 	}
 	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(msg.ChannelID), sendFn, sourceImageURLs, msg.ChannelID, msg.ID), cfg.Agent.MaxReplyParts)
 	if a.scheduleStore != nil {
@@ -1115,7 +1133,6 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 		tools.RegisterPoll(reg, a.resources.Session, msg.ChannelID)
 	}
 
-	userMsg := buildUserMessage(ctx, a.httpClient, msg, botID, botName)
 	earlierMedia := a.earlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), recent, botID, botName, msg.ReferencedMessage)
 	mediaDescription := a.prepareMedia(ctx, cfg, &userMsg)
 	systemPrompt := a.buildSystemPrompt(cfg, mode, msg.ChannelID, <-memories, botName, addressed, directedAtOther)
@@ -1362,9 +1379,10 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	reactFn := func(emoji string) error {
 		return a.resources.Session.MessageReactionAdd(lastMsg.ChannelID, lastMsg.ID, emoji)
 	}
+	combinedUserMsg := a.buildCombinedUserMessage(ctx, msgs, botID, botName)
 	var sourceImageURLs []string
 	if a.imageGenConfigured(cfg) {
-		sourceImageURLs = collectImageDataURLsFromMessages(ctx, a.httpClient, msgs)
+		sourceImageURLs = collectImageDataURLsFromMessages(ctx, a.httpClient, msgs, combinedUserMsg.ContentParts)
 	}
 	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(lastMsg.ChannelID), sendFn, sourceImageURLs, lastMsg.ChannelID, lastMsg.ID), cfg.Agent.MaxReplyParts)
 	if a.scheduleStore != nil {
@@ -1384,7 +1402,6 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		tools.RegisterPoll(reg, a.resources.Session, lastMsg.ChannelID)
 	}
 
-	combinedUserMsg := a.buildCombinedUserMessage(ctx, msgs, botID, botName)
 	attached := make([]*discordgo.Message, 0, 2*len(msgs))
 	for _, m := range msgs {
 		attached = append(attached, m.Message, m.ReferencedMessage)

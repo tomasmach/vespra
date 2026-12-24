@@ -86,9 +86,11 @@ type ContentPart struct {
 	VideoURL *VideoURL `json:"video_url,omitempty"`
 }
 
-// ImageURL holds the URL for an image content part.
+// ImageURL holds the URL for an image content part. SourceURL is where the
+// image was downloaded from when URL is a data URL; it is never sent.
 type ImageURL struct {
-	URL string `json:"url"`
+	URL       string `json:"url"`
+	SourceURL string `json:"-"`
 }
 
 // VideoURL holds the URL for a video content part.
