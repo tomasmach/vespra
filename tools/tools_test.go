@@ -23,6 +23,19 @@ func TestDispatchUnknownToolReturnsGuidance(t *testing.T) {
 	}
 }
 
+func TestDefinitionsKeepOneOrder(t *testing.T) {
+	noop := func(string) error { return nil }
+	r := tools.NewDefaultRegistry(nil, "", 0, 0, noop, noop, &tools.WebSearchDeps{}, nil, 2)
+	first := r.Definitions()
+	for range 20 {
+		for i, def := range r.Definitions() {
+			if def.Function.Name != first[i].Function.Name {
+				t.Fatalf("tool %d is %s, was %s in the previous request", i, def.Function.Name, first[i].Function.Name)
+			}
+		}
+	}
+}
+
 func TestSplitMessageRespects2000CharLimit(t *testing.T) {
 	long := strings.Repeat("a", 4500)
 	parts := tools.SplitMessage(long, 2000)

@@ -40,6 +40,7 @@ type Tool interface {
 // Registry holds registered tools and provides dispatch.
 type Registry struct {
 	tools           map[string]Tool
+	names           []string
 	Replied         bool   // set to true when the reply tool is called
 	ReplyText       string // the content argument passed to the reply tool
 	ReplyCount      int    // number of reply tool calls in this turn
@@ -57,13 +58,19 @@ func NewRegistry() *Registry {
 
 // Register adds a tool to the registry.
 func (r *Registry) Register(t Tool) {
+	if _, ok := r.tools[t.Name()]; !ok {
+		r.names = append(r.names, t.Name())
+	}
 	r.tools[t.Name()] = t
 }
 
-// Definitions returns all registered tools as LLM tool definitions.
+// Definitions returns all registered tools as LLM tool definitions in
+// registration order. Providers cache a prompt by its prefix, which includes
+// the tools, so every request of a turn must list them in the same order.
 func (r *Registry) Definitions() []llm.ToolDefinition {
 	defs := make([]llm.ToolDefinition, 0, len(r.tools))
-	for _, t := range r.tools {
+	for _, name := range r.names {
+		t := r.tools[name]
 		defs = append(defs, llm.ToolDefinition{
 			Type: "function",
 			Function: llm.FunctionDef{
