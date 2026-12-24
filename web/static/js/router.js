@@ -13,6 +13,7 @@ export function initRouter(handler) {
   viewHandler = handler;
   window.addEventListener('popstate', () => resolve());
   document.addEventListener('click', (e) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
     const a = e.target.closest('a[href]');
     if (!a || a.target || a.origin !== location.origin) return;
     if (a.pathname.startsWith('/api/')) return;
