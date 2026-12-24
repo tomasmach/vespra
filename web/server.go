@@ -1184,45 +1184,11 @@ func (s *Server) handlePutImageConfig(w http.ResponseWriter, r *http.Request) {
 
 // writeAgents replaces the [[agents]] section in the config file and reloads.
 func (s *Server) writeAgents(agents []config.AgentConfig) error {
-	// Build token and image key maps before marshaling — both have json:"-" so Marshal drops them
-	tokenByID := make(map[string]string, len(agents))
-	imageKeyByID := make(map[string]string, len(agents))
-	for _, a := range agents {
-		tokenByID[a.ID] = a.Token
-		imageKeyByID[a.ID] = a.Image.APIKey
-	}
-
-	agentsJSON, err := json.Marshal(agents)
-	if err != nil {
-		return err
-	}
-	var agentsRaw []any
-	if err := json.Unmarshal(agentsJSON, &agentsRaw); err != nil {
-		return err
-	}
-	// Restore fields dropped by json:"-"
-	for _, item := range agentsRaw {
-		if m, ok := item.(map[string]any); ok {
-			id, _ := m["id"].(string)
-			if tok := tokenByID[id]; tok != "" {
-				m["token"] = tok
-			}
-			if key := imageKeyByID[id]; key != "" {
-				img, _ := m["image"].(map[string]any)
-				if img == nil {
-					img = make(map[string]any)
-				}
-				img["api_key"] = key
-				m["image"] = img
-			}
-		}
-	}
-
 	return s.patchConfig(func(raw map[string]any) {
-		if len(agentsRaw) == 0 {
+		if len(agents) == 0 {
 			delete(raw, "agents")
 		} else {
-			raw["agents"] = agentsRaw
+			raw["agents"] = agents
 		}
 	})
 }

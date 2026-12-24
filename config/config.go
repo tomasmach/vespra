@@ -116,25 +116,25 @@ type SearchConfig struct {
 type AgentConfig struct {
 	ID           string           `toml:"id" json:"id"`
 	ServerID     string           `toml:"server_id" json:"server_id"`
-	Token        string           `toml:"token" json:"-"`
-	SoulFile     string           `toml:"soul_file" json:"soul_file,omitempty"`
-	DBPath       string           `toml:"db_path" json:"db_path,omitempty"`
-	ResponseMode string           `toml:"response_mode" json:"response_mode,omitempty"`
-	Language     string           `toml:"language" json:"language,omitempty"`
-	Provider     string           `toml:"provider" json:"provider,omitempty"` // "explabs" | "glm" | "fireworks" | "" (inherit global)
-	Model        string           `toml:"model" json:"model,omitempty"`       // model name override; "" = use global
+	Token        string           `toml:"token,omitempty" json:"-"`
+	SoulFile     string           `toml:"soul_file,omitempty" json:"soul_file,omitempty"`
+	DBPath       string           `toml:"db_path,omitempty" json:"db_path,omitempty"`
+	ResponseMode string           `toml:"response_mode,omitempty" json:"response_mode,omitempty"`
+	Language     string           `toml:"language,omitempty" json:"language,omitempty"`
+	Provider     string           `toml:"provider,omitempty" json:"provider,omitempty"` // "explabs" | "glm" | "fireworks" | "" (inherit global)
+	Model        string           `toml:"model,omitempty" json:"model,omitempty"`       // model name override; "" = use global
 	IgnoreUsers  []string         `toml:"ignore_users,omitempty" json:"ignore_users,omitempty"`
-	Channels     []ChannelConfig  `toml:"channels" json:"channels,omitempty"`
-	Image        AgentImageConfig `toml:"image" json:"image,omitempty"`
+	Channels     []ChannelConfig  `toml:"channels,omitempty" json:"channels,omitempty"`
+	Image        AgentImageConfig `toml:"image,omitempty" json:"image,omitempty"`
 }
 
 // AgentImageConfig holds per-agent image generation overrides.
 // Non-zero fields override the global [tools.image] settings.
 type AgentImageConfig struct {
-	APIKey              string `toml:"api_key" json:"-"`
-	Model               string `toml:"model" json:"model,omitempty"`
-	EditModel           string `toml:"edit_model" json:"edit_model,omitempty"`
-	Resolution          string `toml:"resolution" json:"resolution,omitempty"`
+	APIKey              string `toml:"api_key,omitempty" json:"-"`
+	Model               string `toml:"model,omitempty" json:"model,omitempty"`
+	EditModel           string `toml:"edit_model,omitempty" json:"edit_model,omitempty"`
+	Resolution          string `toml:"resolution,omitempty" json:"resolution,omitempty"`
 	EnableSafetyChecker *bool  `toml:"enable_safety_checker" json:"enable_safety_checker,omitempty"`
 }
 
@@ -150,7 +150,7 @@ func (a *AgentConfig) ResolveDBPath(defaultDBPath string) string {
 
 type ChannelConfig struct {
 	ID           string `toml:"id" json:"id"`
-	ResponseMode string `toml:"response_mode" json:"response_mode,omitempty"`
+	ResponseMode string `toml:"response_mode,omitempty" json:"response_mode,omitempty"`
 }
 
 // ResolveDataDir returns the directory that should contain all DB files.
