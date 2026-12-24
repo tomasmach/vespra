@@ -502,13 +502,23 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		case "agent id already exists", "server_id already configured":
 			http.Error(w, msg, http.StatusConflict)
 		default:
-			slog.Error("write agents", "error", err)
-			http.Error(w, "failed to save agent", http.StatusInternalServerError)
+			respondSaveAgentError(w, err)
 		}
 		return
 	}
 
 	w.WriteHeader(http.StatusCreated)
+}
+
+// respondSaveAgentError tells the client why the agent was not saved: 400 for
+// settings the config validation refuses, 500 for anything else.
+func respondSaveAgentError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errInvalidConfig) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	slog.Error("write agents", "error", err)
+	http.Error(w, fmt.Sprintf("failed to save agent: %v", err), http.StatusInternalServerError)
 }
 
 func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
@@ -532,6 +542,10 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oldServerID := cfg.Agents[idx].ServerID
+	if input.ServerID != oldServerID && findAgentByServerID(cfg.Agents, input.ServerID) != -1 {
+		http.Error(w, "server_id already configured", http.StatusConflict)
+		return
+	}
 
 	newAgents := slices.Clone(cfg.Agents)
 	if input.Token == "" {
@@ -550,8 +564,7 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	newAgents[idx] = input
 
 	if err := s.writeAgents(newAgents); err != nil {
-		slog.Error("write agents", "error", err)
-		http.Error(w, "failed to save agent", http.StatusInternalServerError)
+		respondSaveAgentError(w, err)
 		return
 	}
 	s.router.UnloadAgent(oldServerID)
