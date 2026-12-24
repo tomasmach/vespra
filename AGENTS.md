@@ -30,7 +30,7 @@ Change one of these only when the task asks for it, and update the line here in 
 
 ### Conversation and history
 
-- One goroutine per active Discord channel; idle timeout after `IdleTimeoutMinutes`
+- One goroutine per active Discord channel; idle timeout after `IdleTimeoutMinutes`, put off while a memory extraction is still running
 - Threads are treated as independent channels; a thread without its own override inherits its parent channel's response mode (forum posts are threads too)
 - Conversation history is in-memory only (not persisted across restarts)
 - At the start of every turn the agent loads from Discord the channel messages its history does not cover yet (up to `history_backfill_limit`) and adds them as lines, so a turn in a `mention` channel knows what people said since the bot's last turn. A message nobody addressed to the bot costs no LLM or Discord call, and the lines carry the text as it stands at the start of the turn, without messages deleted since. Messages from other bots and from ignored users are left out
@@ -42,7 +42,7 @@ Change one of these only when the task asks for it, and update the line here in 
 
 ### Images and names
 
-- Images go straight to the main model when the gateway's `/models` list shows image input for it (cached per model); videos and text-only models get the `vision_model` description instead. The vision model also describes images in the background so history keeps their content without base64
+- Images go straight to the main model when the gateway's `/models` list shows image input for it (cached per model); videos and text-only models get the `vision_model` description instead. The vision model also describes images in the background so history keeps their content without base64. The turn that saw the image does not wait for that description, which is added to the message in history at the start of a later turn; that later turn waits for it only when it does not show the model the image again
 - Every turn also gets the images and GIFs from the last 30 channel messages, each labelled with its time, author and text, so the bot sees every recent image without anyone replying to it. They go to the model as a separate message in front of the conversation and are not kept in history; a text-only main model gets the vision model's description of them, or nothing when `media_descriptions` is off. Videos from earlier messages are left out because a few of them push a request past OpenRouter's 30 MB media limit. The message list comes from Discord every turn, but a downloaded PNG, JPEG, GIF or WebP stays in memory, so later turns do not download it again; other types, such as HEIC, are downloaded every turn. All channels share 64 MB for this and the least recently used images go first
 - The model sees every message author and mentioned user as `Name (<@ID>)`, using the server nickname when Discord sends it, so it can ping people by writing the tag
 - In server channels the system prompt lists up to 50 of the server's custom emoji as `<:name:id>` (`<a:name:id>` for animated), taken from the gateway state cache with a REST fallback and cached per agent for 10 minutes. The `react` tool accepts the same tags. Discord shows a tag whose animated flag does not match the emoji (`<:name:id>` for an animated one) as plain `:name:` text, so before a bot message goes out each tag of a server emoji is rewritten by its ID to that emoji's own tag, unless the fixed tags would push the message over 2000 characters
