@@ -194,13 +194,19 @@ type Client struct {
 	explabsBaseURL string // for testing: overrides explabsBaseURL
 
 	mu         sync.Mutex
-	imageInput map[string]bool // whether a model takes image input, keyed by API base and model
+	imageInput map[string]*imageInputLookup // keyed by API base and model
+}
+
+type imageInputLookup struct {
+	done       chan struct{}
+	sees       bool
+	retryAfter time.Time
 }
 
 func New(cfgStore *config.Store) *Client {
 	return &Client{
 		cfgStore:   cfgStore,
-		imageInput: make(map[string]bool),
+		imageInput: make(map[string]*imageInputLookup),
 	}
 }
 
@@ -276,10 +282,13 @@ func (c *Client) LookUpImageSupport(ctx context.Context) {
 	}
 }
 
+var failedLookupMemory = time.Minute
+
 // seesImages reports whether the model behind r takes image input, according
-// to the endpoint's model list. Answers are cached per API base and model.
-// GLM and Fireworks publish no such metadata, and a failed lookup counts as no,
-// so media then goes through the vision model.
+// to the endpoint's model list. Answers are cached per API base and model, and
+// callers that ask at the same time share one lookup. GLM and Fireworks publish
+// no such metadata, and a failed lookup counts as no for failedLookupMemory, so
+// media then goes through the vision model.
 func (c *Client) seesImages(ctx context.Context, r route) bool {
 	cfg := c.cfgStore.Get().LLM
 	if r.apiBase == "" || r.apiBase == cfg.GLMBaseURL || r.apiBase == cfg.FireworksBaseURL {
@@ -287,21 +296,33 @@ func (c *Client) seesImages(ctx context.Context, r route) bool {
 	}
 	key := r.apiBase + " " + r.model
 	c.mu.Lock()
-	sees, ok := c.imageInput[key]
-	c.mu.Unlock()
-	if ok {
-		return sees
+	lookup := c.imageInput[key]
+	if lookup == nil || !lookup.retryAfter.IsZero() && time.Now().After(lookup.retryAfter) {
+		lookup = &imageInputLookup{done: make(chan struct{})}
+		c.imageInput[key] = lookup
+		go c.lookUpImageInput(context.WithoutCancel(ctx), r, lookup)
 	}
+	c.mu.Unlock()
+	select {
+	case <-lookup.done:
+		return lookup.sees
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (c *Client) lookUpImageInput(ctx context.Context, r route, lookup *imageInputLookup) {
+	defer close(lookup.done)
 	sees, err := c.fetchImageInput(ctx, r)
 	if err != nil {
 		slog.Warn("model metadata lookup failed; media goes through the vision model", "model", r.model, "error", err)
-		return false
+		c.mu.Lock()
+		lookup.retryAfter = time.Now().Add(failedLookupMemory)
+		c.mu.Unlock()
+		return
 	}
 	slog.Info("model image input", "model", r.model, "base_url", r.apiBase, "sees_images", sees)
-	c.mu.Lock()
-	c.imageInput[key] = sees
-	c.mu.Unlock()
-	return sees
+	lookup.sees = sees
 }
 
 // fetchImageInput reads the model's input modalities from the endpoint's
