@@ -201,11 +201,14 @@ func extractText(htmlContent string) string {
 		case html.ErrorToken:
 			return strings.TrimSpace(collapseWhitespace(sb.String()))
 
-		case html.StartTagToken:
+		case html.StartTagToken, html.SelfClosingTagToken:
 			tn, _ := tokenizer.TagName()
 			tag := string(tn)
-			if skipTags[tag] {
+			if skipTags[tag] && tt == html.StartTagToken {
 				skipStack = append(skipStack, tag)
+			}
+			if tag == "br" && len(skipStack) == 0 {
+				sb.WriteByte('\n')
 			}
 
 		case html.EndTagToken:
