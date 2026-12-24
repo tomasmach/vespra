@@ -33,11 +33,26 @@ export async function render(container, params) {
   const modeSection = el('div', { className: 'settings-section' });
   modeSection.appendChild(el('span', { className: 'mono-label' }, 'DEFAULT RESPONSE MODE'));
 
-  const currentMode = (status && status.default_mode) || '';
-  const picker = modePicker(currentMode, '', () => {
-    // Read-only display; changes require TOML edit
-  });
+  function readOnlyModePicker(mode) {
+    const picker = modePicker(mode, '', () => {});
+    for (const btn of picker.children) btn.disabled = true;
+    return picker;
+  }
+  let picker = readOnlyModePicker(status?.config.Response.DefaultMode);
   modeSection.appendChild(picker);
+
+  async function refreshDefaultMode() {
+    if (!wrap.isConnected) {
+      document.removeEventListener('vespra:config-changed', refreshDefaultMode);
+      return;
+    }
+    const latest = await API.getStatus().catch(() => null);
+    if (!latest) return;
+    const updated = readOnlyModePicker(latest.config.Response.DefaultMode);
+    picker.replaceWith(updated);
+    picker = updated;
+  }
+  document.addEventListener('vespra:config-changed', refreshDefaultMode);
 
   modeSection.appendChild(
     el('div', {
