@@ -211,7 +211,7 @@ func TestEarlierImagesNobodyCanSeeAreNotDownloaded(t *testing.T) {
 // The answer to a web search stays in history so a follow-up question finds
 // it; the raw search results do not.
 func TestWebSearchAnswerStaysInHistory(t *testing.T) {
-	a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
 		`{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Midnight stojí 50 eur.\"}"}}]}`)
 	a.history = []llm.Message{
 		{Role: "user", Content: "jacky32 (<@u2>): @Vespra kolik stojí midnight"},
@@ -219,6 +219,10 @@ func TestWebSearchAnswerStaysInHistory(t *testing.T) {
 	}
 
 	a.handleInternalMessage(context.Background(), "[Web search results]\nMidnight: 49.99 EUR")
+
+	if len(rec.requests) != 1 {
+		t.Errorf("%d chat requests, want 1: nothing is left to do once the answer is sent", len(rec.requests))
+	}
 
 	want := []llm.Message{
 		{Role: "user", Content: "jacky32 (<@u2>): @Vespra kolik stojí midnight"},

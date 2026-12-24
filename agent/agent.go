@@ -2067,6 +2067,11 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			break
 		}
 
+		searchAnswerSent := tp.internal && tp.reg.Replied && !readsContent
+		if searchAnswerSent {
+			break
+		}
+
 		// General post-reply cap: allow 1 more iteration for react/memory, then stop.
 		if tp.reg.Replied && postReplyIter < 0 {
 			postReplyIter = iter
