@@ -1,5 +1,5 @@
 import { API } from '../api.js';
-import { el, esc, toast, emptyState, loading } from '../components.js';
+import { el, toast, emptyState, loading } from '../components.js';
 import { navigate } from '../router.js';
 import { sseConnected } from '../app.js';
 
@@ -70,10 +70,10 @@ export async function render(container, params) {
         onClick: () => navigate('/agents/' + encodeURIComponent(agent.id)),
       },
         el('h3', { style: { fontFamily: 'var(--font-display)', marginBottom: 'var(--sp-2)' } },
-          esc(agent.id),
+          agent.id,
         ),
         el('div', { className: 'mono-label', style: { marginBottom: 'var(--sp-3)' } },
-          esc(agent.server_id),
+          agent.server_id,
         ),
         el('div', { style: { display: 'flex', alignItems: 'center', gap: 'var(--sp-2)', flexWrap: 'wrap' } },
           el('span', { style: { fontSize: 'var(--text-xs)', color: 'var(--cream-muted)' } }, soulDisplay),

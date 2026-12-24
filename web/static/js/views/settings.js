@@ -1,5 +1,5 @@
 import { API } from '../api.js';
-import { el, esc, toast, modePicker, loading, emptyState, section, safetyToggle, field } from '../components.js';
+import { el, toast, modePicker, loading, emptyState, section, safetyToggle, field } from '../components.js';
 
 export async function render(container, params) {
   const wrap = el('div', { className: 'fade-in' });
@@ -77,7 +77,7 @@ export async function render(container, params) {
     soulSection.appendChild(
       el('div', {
         style: { marginTop: 'var(--sp-2)', fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)', color: 'var(--cream-muted)' },
-      }, 'Path: ' + esc(soulData.path)),
+      }, 'Path: ' + soulData.path),
     );
   }
 
