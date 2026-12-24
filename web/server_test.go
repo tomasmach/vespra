@@ -1,6 +1,7 @@
 package web_test
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -567,4 +568,62 @@ func TestUpdateAgentLanguage(t *testing.T) {
 			t.Errorf("language = %q, want empty", cfg.Agents[0].Language)
 		}
 	})
+}
+
+func getWithHeaders(t *testing.T, url string, headers map[string]string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body io.Reader = resp.Body
+	if resp.Header.Get("Content-Encoding") == "gzip" && resp.StatusCode == http.StatusOK {
+		if body, err = gzip.NewReader(resp.Body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, string(data)
+}
+
+func TestStaticFilesRevalidateWithETag(t *testing.T) {
+	ts := newTestServer(t, "")
+	for _, path := range []string{"/", "/js/app.js", "/agents/some-agent/logs"} {
+		_, plain := getWithHeaders(t, ts.URL+path, map[string]string{"Accept-Encoding": "identity"})
+		for _, encoding := range []string{"identity", "gzip"} {
+			t.Run(path+" "+encoding, func(t *testing.T) {
+				resp, body := getWithHeaders(t, ts.URL+path, map[string]string{"Accept-Encoding": encoding})
+				if compressed := resp.Header.Get("Content-Encoding") == "gzip"; compressed != (encoding == "gzip") {
+					t.Errorf("Content-Encoding = %q", resp.Header.Get("Content-Encoding"))
+				}
+				if resp.Header.Get("Vary") != "Accept-Encoding" {
+					t.Errorf("Vary = %q", resp.Header.Get("Vary"))
+				}
+				if body == "" || body != plain {
+					t.Errorf("body differs from the plain file (%d and %d bytes)", len(body), len(plain))
+				}
+
+				etag := resp.Header.Get("ETag")
+				resp, body = getWithHeaders(t, ts.URL+path, map[string]string{"Accept-Encoding": encoding, "If-None-Match": etag})
+				if resp.StatusCode != http.StatusNotModified || body != "" {
+					t.Errorf("revalidation with %q: status %d, %d bytes", etag, resp.StatusCode, len(body))
+				}
+				resp, _ = getWithHeaders(t, ts.URL+path, map[string]string{"Accept-Encoding": encoding, "If-None-Match": `W/"outdated"`})
+				if resp.StatusCode != http.StatusOK {
+					t.Errorf("revalidation of an outdated file: status %d", resp.StatusCode)
+				}
+			})
+		}
+	}
 }

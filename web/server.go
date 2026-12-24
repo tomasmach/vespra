@@ -2,13 +2,14 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -54,10 +55,10 @@ func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Rout
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/config", s.handleGetConfig)
 	mux.HandleFunc("POST /api/config", s.handlePostConfig)
-	mux.HandleFunc("GET /api/memories", s.handleListMemories)
+	mux.HandleFunc("GET /api/memories", compressed(s.handleListMemories))
 	mux.HandleFunc("DELETE /api/memories/{id}", s.handleDeleteMemory)
 	mux.HandleFunc("PATCH /api/memories/{id}", s.handlePatchMemory)
-	mux.HandleFunc("GET /api/visual-memories", s.handleListVisualMemories)
+	mux.HandleFunc("GET /api/visual-memories", compressed(s.handleListVisualMemories))
 	mux.HandleFunc("GET /api/visual-memories/{id}/image", s.handleGetVisualMemoryImage)
 	mux.HandleFunc("DELETE /api/visual-memories/{id}", s.handleDeleteVisualMemory)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
@@ -75,36 +76,14 @@ func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Rout
 	mux.HandleFunc("DELETE /api/agents/{id}/souls/{name}", s.handleDeleteAgentSoulByName)
 	mux.HandleFunc("POST /api/agents/{id}/souls/{name}/activate", s.handleActivateAgentSoul)
 	mux.HandleFunc("POST /api/agents/{id}/restart", s.handleRestartAgent)
-	mux.HandleFunc("GET /api/agents/{id}/logs", s.handleGetAgentLogs)
-	mux.HandleFunc("GET /api/agents/{id}/conversations", s.handleGetAgentConversations)
+	mux.HandleFunc("GET /api/agents/{id}/logs", compressed(s.handleGetAgentLogs))
+	mux.HandleFunc("GET /api/agents/{id}/conversations", compressed(s.handleGetAgentConversations))
 	mux.HandleFunc("GET /api/soul", s.handleGetGlobalSoul)
 	mux.HandleFunc("PUT /api/soul", s.handlePutGlobalSoul)
 	mux.HandleFunc("GET /api/config/image", s.handleGetImageConfig)
 	mux.HandleFunc("PUT /api/config/image", s.handlePutImageConfig)
 	mux.HandleFunc("/api/", http.NotFound)
-	sub, _ := fs.Sub(staticFiles, "static")
-	fileServer := http.FileServer(http.FS(sub))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// SPA fallback: serve static file if it exists and is a regular file, else index.html.
-		// We must check IsDir() because embed.FS.Open succeeds for directories too,
-		// which would cause directory requests like /css or /js to bypass the SPA fallback.
-		path := r.URL.Path
-		if path != "/" {
-			if f, err := sub.Open(path[1:]); err == nil {
-				stat, statErr := f.Stat()
-				f.Close()
-				if statErr == nil && !stat.IsDir() {
-					fileServer.ServeHTTP(w, r)
-					return
-				}
-			}
-		}
-		// Serve index.html for SPA routes. Clone the request to avoid mutating
-		// the shared URL object, which could affect other middleware or logging.
-		r2 := r.Clone(r.Context())
-		r2.URL.Path = "/"
-		fileServer.ServeHTTP(w, r2)
-	})
+	mux.HandleFunc("/", compressed(serveStatic))
 
 	s.httpServer = &http.Server{
 		Addr:    addr,
@@ -124,6 +103,57 @@ func absPath(path string) string {
 		return path
 	}
 	return abs
+}
+
+// serveStatic serves an embedded file, or index.html for the client-side routes of the UI.
+// The ETag is weak because the compressed and the plain body share it.
+func serveStatic(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/")
+	content, err := staticFiles.ReadFile("static/" + name)
+	if err != nil {
+		name = "index.html"
+		content, err = staticFiles.ReadFile("static/index.html")
+	}
+	if err != nil {
+		slog.Error("read static file", "error", err)
+		http.Error(w, "failed to read static file", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("ETag", fmt.Sprintf(`W/"%x"`, sha256.Sum256(content)))
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(content))
+}
+
+// compressed gzips the body next writes when the client accepts it. It buffers
+// output, so it must not wrap a streaming handler such as handleSSE.
+func compressed(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if r.Header.Get("Range") != "" || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next(w, r)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		next(gw, r)
+		if gw.gzip != nil {
+			gw.gzip.Close()
+		}
+	}
+}
+
+// gzipResponseWriter starts the gzip stream with the first body byte, so a
+// response without a body (304, HEAD) stays empty.
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gzip *gzip.Writer
+}
+
+func (w *gzipResponseWriter) Write(data []byte) (int, error) {
+	if w.gzip == nil {
+		w.gzip = gzip.NewWriter(w.ResponseWriter)
+	}
+	return w.gzip.Write(data)
 }
 
 func (s *Server) Start() error {
