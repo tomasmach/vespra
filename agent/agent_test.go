@@ -257,7 +257,7 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 		ReferencedMessage: refMsg,
 	}
 
-	downloaded := downloadMediaParts(context.Background(), srv.Client(), &imageCache{}, true, refMsg)
+	downloaded := downloadMediaParts(context.Background(), srv.Client(), &imageCache{}, newDownloadSlots(), true, refMsg)
 	got := collectImageDataURLs(context.Background(), srv.Client(), []*discordgo.MessageCreate{{Message: m}}, downloaded)
 
 	wantCurrent := fmt.Sprintf("data:image/png;base64,%s", base64.StdEncoding.EncodeToString(currentData))
@@ -1498,5 +1498,52 @@ func TestTurnAnswersWhenToolRoundsRunOut(t *testing.T) {
 				t.Errorf("history = %+v, want the request and the answer", a.history)
 			}
 		})
+	}
+}
+
+// Attached images download several at once, but the model gets them in the
+// order they were posted, each once, without the one that failed.
+func TestAttachedImagesDownloadTogetherInOrder(t *testing.T) {
+	var running, most atomic.Int32
+	allSlotsTaken := make(chan struct{})
+	reportOnce := sync.OnceFunc(func() { close(allSlotsTaken) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		now := running.Add(1)
+		defer running.Add(-1)
+		for seen := most.Load(); now > seen && !most.CompareAndSwap(seen, now); seen = most.Load() {
+		}
+		if now == maxImageDownloads {
+			reportOnce()
+		}
+		select {
+		case <-allSlotsTaken:
+		case <-time.After(2 * time.Second):
+		}
+		if r.URL.Path == "/2.png" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprint(w, "\x89PNG\r\n\x1a\n"+r.URL.Path)
+	}))
+	defer srv.Close()
+	image := func(i int) *discordgo.MessageAttachment {
+		return attachment("image/png", fmt.Sprintf("%s/%d.png", srv.URL, i))
+	}
+	m := msg("look", image(0), image(1), image(2), image(1), image(3))
+	m.ReferencedMessage = &discordgo.Message{Attachments: []*discordgo.MessageAttachment{image(4), image(0)}}
+
+	parts := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, m, "", "").ContentParts
+
+	var got []string
+	for _, p := range parts {
+		if p.ImageURL != nil {
+			got = append(got, strings.TrimPrefix(p.ImageURL.SourceURL, srv.URL))
+		}
+	}
+	if want := []string{"/0.png", "/1.png", "/3.png", "/4.png"}; !slices.Equal(got, want) {
+		t.Errorf("images = %q, want %q", got, want)
+	}
+	if most.Load() != maxImageDownloads {
+		t.Errorf("%d downloads ran at once, want %d", most.Load(), maxImageDownloads)
 	}
 }
