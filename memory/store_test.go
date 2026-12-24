@@ -120,11 +120,8 @@ func TestForgetHidesFromRecall(t *testing.T) {
 }
 
 func TestSaveWithEmbeddingFailure(t *testing.T) {
-	// Embedding server always returns 500; Save must still succeed and create
-	// a keyword-only memory (no embedding row) so the bot remains functional
-	// when the embedding service is degraded.
 	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusBadRequest)
 	}))
 	t.Cleanup(failSrv.Close)
 
