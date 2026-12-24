@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -47,6 +48,81 @@ func clientWithBaseURL(t *testing.T, baseURL string) *llm.Client {
 	}
 	cfgStore := config.NewStoreFromConfig(cfg)
 	return llm.New(cfgStore)
+}
+
+// silentLink forwards TCP connections to addr until silence is called, which
+// makes the connections open at that time drop everything without closing.
+func silentLink(t *testing.T, addr string) (link string, silence func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	var silenced, opened atomic.Int32
+	forward := func(dst, src net.Conn, number int32) {
+		defer dst.Close()
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := src.Read(buf)
+			if err != nil {
+				return
+			}
+			if number > silenced.Load() {
+				dst.Write(buf[:n])
+			}
+		}
+	}
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", addr)
+			if err != nil {
+				client.Close()
+				return
+			}
+			number := opened.Add(1)
+			go forward(server, client, number)
+			go forward(client, server, number)
+		}
+	}()
+	return listener.Addr().String(), func() { silenced.Store(opened.Load()) }
+}
+
+func TestChatLeavesDeadConnection(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("expected HTTP/2, got %s", r.Proto)
+		}
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	addr, silence := silentLink(t, srv.Listener.Addr().String())
+	client := clientWithBaseURL(t, "https://"+addr)
+	transport := llm.Transport(client)
+	t.Cleanup(transport.CloseIdleConnections)
+	transport.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	transport.HTTP2.SendPingTimeout /= 100
+	transport.HTTP2.PingTimeout /= 100
+	messages := []llm.Message{{Role: "user", Content: "hi"}}
+	if _, err := client.Chat(context.Background(), messages, nil, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	silence()
+
+	start := time.Now()
+	if _, err := client.Chat(context.Background(), messages, nil, nil); err != nil {
+		t.Fatalf("expected an answer over a new connection, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("answer took %v, as long as a request timeout", elapsed)
+	}
 }
 
 func TestChatRetriesTransientStatus(t *testing.T) {
