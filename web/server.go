@@ -430,6 +430,14 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	// The web UI saves the whole agent it got here, so an old copy would undo
+	// edits made by hand in the file.
+	s.writeMu.Lock()
+	_, err := s.cfgStore.Reload()
+	s.writeMu.Unlock()
+	if err != nil {
+		slog.Warn("config file is invalid, listing agents loaded before", "error", err)
+	}
 	cfg := s.cfgStore.Get()
 	type agentImageView struct {
 		HasAPIKey           bool   `json:"has_api_key"`
@@ -514,6 +522,9 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	if !s.reloadForWrite(w) {
+		return
+	}
 	cfg := s.cfgStore.Get()
 	idx := findAgentIndex(cfg.Agents, id)
 	if idx == -1 {
@@ -556,6 +567,9 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	if !s.reloadForWrite(w) {
+		return
+	}
 	cfg := s.cfgStore.Get()
 	idx := findAgentIndex(cfg.Agents, id)
 	if idx == -1 {
@@ -714,6 +728,9 @@ func (s *Server) handlePutAgentSoul(w http.ResponseWriter, r *http.Request) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	if !s.reloadForWrite(w) {
+		return
+	}
 	cfg := s.cfgStore.Get()
 	agentIdx := findAgentIndex(cfg.Agents, id)
 	if agentIdx == -1 {
@@ -802,6 +819,9 @@ func (s *Server) handlePutGlobalSoul(w http.ResponseWriter, r *http.Request) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	if !s.reloadForWrite(w) {
+		return
+	}
 	cfg := s.cfgStore.Get()
 	var soulPath string
 	needsConfigUpdate := false
@@ -1060,6 +1080,9 @@ func (s *Server) handleDeleteAgentSoulByName(w http.ResponseWriter, r *http.Requ
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	if !s.reloadForWrite(w) {
+		return
+	}
 	agents, agentIdx, soulPath, ok := s.soulForRequest(w, r)
 	if !ok {
 		return
@@ -1091,6 +1114,9 @@ func (s *Server) handleActivateAgentSoul(w http.ResponseWriter, r *http.Request)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	if !s.reloadForWrite(w) {
+		return
+	}
 	agents, agentIdx, soulPath, ok := s.soulForRequest(w, r)
 	if !ok {
 		return
@@ -1183,6 +1209,18 @@ func (s *Server) handlePutImageConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// reloadForWrite loads the config file again, so that a write keeps edits made
+// by hand while the bot runs. If the file is invalid, it writes the HTTP error
+// and returns false. Must be called with s.writeMu held.
+func (s *Server) reloadForWrite(w http.ResponseWriter) bool {
+	if _, err := s.cfgStore.Reload(); err != nil {
+		slog.Error("reload config before write", "error", err)
+		http.Error(w, fmt.Sprintf("reload config: %v", err), http.StatusInternalServerError)
+		return false
+	}
+	return true
 }
 
 // writeAgents replaces the [[agents]] section in the config file and reloads.

@@ -325,6 +325,49 @@ func TestUpdateAgentPreservesImageResolution(t *testing.T) {
 	}
 }
 
+func TestAgentWritesKeepManualConfigEdits(t *testing.T) {
+	const base = "[bot]\ntoken=\"x\"\n[llm]\nexplabs_key=\"test\"\n[[agents]]\nid=\"a\"\nserver_id=\"100\"\n"
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := web.New(":0", store, cfgPath, &agent.Router{}, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	edited := base + "language=\"cs\"\n[[agents]]\nid=\"b\"\nserver_id=\"200\"\n"
+	if err := os.WriteFile(cfgPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.UpdateAgentMode("100", "all"); err != nil {
+		t.Fatalf("UpdateAgentMode: %v", err)
+	}
+	agents := store.Get().Agents
+	if len(agents) != 2 || agents[0].Language != "cs" || agents[0].ResponseMode != "all" {
+		t.Fatalf("after UpdateAgentMode: agents = %+v", agents)
+	}
+
+	if err := os.WriteFile(cfgPath, []byte(strings.Replace(edited, `"cs"`, `"sk"`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var listed []config.AgentConfig
+	if err := json.Unmarshal(callAPI(t, "GET", ts.URL+"/api/agents", "", http.StatusOK), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 2 || listed[0].Language != "sk" {
+		t.Fatalf("GET after a manual edit: agents = %+v", listed)
+	}
+
+	callAPI(t, "DELETE", ts.URL+"/api/agents/a", "", http.StatusNoContent)
+	if agents := store.Get().Agents; len(agents) != 1 || agents[0].ID != "b" {
+		t.Fatalf("after DELETE: agents = %+v", agents)
+	}
+}
+
 func TestUpsertAgent(t *testing.T) {
 	t.Run("valid input creates agent", func(t *testing.T) {
 		srv := newTestWebServer(t, "")

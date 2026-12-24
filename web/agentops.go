@@ -27,7 +27,10 @@ func (s *Server) UpsertAgent(input config.AgentConfig) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	cfg := s.cfgStore.Get()
+	cfg, err := s.cfgStore.Reload()
+	if err != nil {
+		return fmt.Errorf("reload config: %w", err)
+	}
 	if findAgentIndex(cfg.Agents, input.ID) != -1 {
 		return fmt.Errorf("agent id already exists")
 	}
@@ -45,7 +48,11 @@ func (s *Server) updateServerAgent(serverID string, create bool, mutate func(*co
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	agents := slices.Clone(s.cfgStore.Get().Agents)
+	cfg, err := s.cfgStore.Reload()
+	if err != nil {
+		return fmt.Errorf("reload config: %w", err)
+	}
+	agents := slices.Clone(cfg.Agents)
 	idx := findAgentByServerID(agents, serverID)
 	isNew := idx == -1
 	if isNew {
