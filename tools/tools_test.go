@@ -37,6 +37,41 @@ func TestDefinitionsKeepOneOrder(t *testing.T) {
 	}
 }
 
+func TestMemorySaveStoresWhatRecallFinds(t *testing.T) {
+	ctx := context.Background()
+	store := newToolTestStore(t)
+	r := tools.NewMemoryOnlyRegistry(store, "server", 0, 10)
+	for _, args := range []string{
+		`{"content":"plain ID","user_id":"555"}`,
+		`{"content":"tag","user_id":"<@555>"}`,
+		`{"content":"nickname tag","user_id":"<@!555>"}`,
+		`{"content":"name and tag","user_id":"Petr (<@555>)"}`,
+		`{"content":"too important","user_id":"555","importance":10}`,
+		`{"content":"negative","user_id":"555","importance":-3}`,
+	} {
+		if _, err := r.Dispatch(ctx, "memory_save", json.RawMessage(args)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := r.Dispatch(ctx, "memory_save", json.RawMessage(`{"content":" ","user_id":"555"}`))
+	if err != nil || !strings.Contains(result, "content is required") {
+		t.Errorf("saving empty content = %q, %v", result, err)
+	}
+
+	rows, err := store.RecallByUser(ctx, "server", "555", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 6 {
+		t.Errorf("recall found %d memories of the user, want 6", len(rows))
+	}
+	for _, row := range rows {
+		if row.Importance < 0 || row.Importance > 1 {
+			t.Errorf("%q has importance %v", row.Content, row.Importance)
+		}
+	}
+}
+
 func utf16Units(s string) int {
 	return len(utf16.Encode([]rune(s)))
 }
