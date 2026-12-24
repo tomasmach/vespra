@@ -52,6 +52,7 @@ function connectSSE() {
     document.dispatchEvent(new CustomEvent('vespra:config-changed'));
   };
   sseSource.onerror = () => { sseConnected = false; dot.className = 'status-dot-sm error'; };
+  window.addEventListener('pagehide', () => sseSource.close(), { once: true });
 }
 
 function updateSidebarStatus(statuses) {
@@ -147,6 +148,7 @@ document.addEventListener('keydown', (e) => {
 async function init() {
   await loadAgents();
   connectSSE();
+  window.addEventListener('pageshow', (e) => { if (e.persisted) connectSSE(); });
   setupMonitor();
   initRouter(handleView);
 }
