@@ -173,6 +173,11 @@ func (s *Server) broadcast(msg string) {
 	}
 }
 
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	data, err := os.ReadFile(s.cfgPath)
 	if err != nil {
@@ -194,32 +199,20 @@ func (s *Server) handlePostConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Write to temp file and fully validate (including required fields) before touching the real config.
-	tmpPath := s.cfgPath + ".tmp"
-	if err := os.WriteFile(tmpPath, body, 0o644); err != nil {
-		slog.Error("write temp config", "error", err)
+	if err := s.replaceConfigFile(body); err != nil {
+		if errors.Is(err, errInvalidConfig) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		slog.Error("write config file", "error", err)
 		http.Error(w, "failed to write config", http.StatusInternalServerError)
 		return
 	}
-	if _, err := config.Load(tmpPath); err != nil {
-		os.Remove(tmpPath)
-		http.Error(w, fmt.Sprintf("invalid config: %v", err), http.StatusBadRequest)
-		return
-	}
-	if err := os.Rename(tmpPath, s.cfgPath); err != nil {
-		os.Remove(tmpPath)
-		slog.Error("rename config file", "error", err)
-		http.Error(w, "failed to write config", http.StatusInternalServerError)
-		return
-	}
-
-	if _, err := s.cfgStore.Reload(); err != nil {
+	if err := s.reloadConfig(); err != nil {
 		slog.Error("reload config", "error", err)
 		http.Error(w, fmt.Sprintf("reload failed: %v", err), http.StatusInternalServerError)
 		return
 	}
-
-	s.broadcast("event: config_reloaded\ndata: {}\n\n")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -268,8 +261,7 @@ func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 		rows = []memory.MemoryRow{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"memories": rows,
 		"total":    total,
 	})
@@ -349,8 +341,7 @@ func (s *Server) handleListVisualMemories(w http.ResponseWriter, r *http.Request
 		rows = []memory.VisualMemoryRow{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"visual_memories": rows,
 		"total":           total,
 	})
@@ -407,8 +398,7 @@ func (s *Server) handleDeleteVisualMemory(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"agents": s.router.Status(),
 		"config": s.cfgStore.Get(),
 	})
@@ -483,8 +473,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(views)
+	writeJSON(w, views)
 }
 
 // Note: tokenless agents are hot-loaded on the next incoming message via tryHotLoad.
@@ -514,8 +503,6 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// Note: tokenless agents are hot-loaded on the next incoming message via tryHotLoad.
-// Agents with custom tokens require a restart to open a new Discord session.
 func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var input config.AgentConfig
@@ -597,20 +584,14 @@ func (s *Server) handleRestartAgent(w http.ResponseWriter, r *http.Request) {
 	a := cfg.Agents[idx]
 	slog.Info("restart agent", "agent_id", id)
 	s.router.RestartAgent(a.ServerID)
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"discord_session_restarted": a.Token == "",
 	})
 }
 
 // findAgentIndex returns the index of the agent with the given ID, or -1 if not found.
 func findAgentIndex(agents []config.AgentConfig, id string) int {
-	for i, a := range agents {
-		if a.ID == id {
-			return i
-		}
-	}
-	return -1
+	return slices.IndexFunc(agents, func(a config.AgentConfig) bool { return a.ID == id })
 }
 
 // agentServerID resolves an agent ID to its server_id from config.
@@ -665,8 +646,7 @@ func (s *Server) handleGetAgentLogs(w http.ResponseWriter, r *http.Request) {
 		rows = []logstore.LogRow{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"logs":  rows,
 		"total": total,
 	})
@@ -701,8 +681,7 @@ func (s *Server) handleGetAgentConversations(w http.ResponseWriter, r *http.Requ
 		rows = []memory.ConversationRow{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"conversations": rows,
 		"total":         total,
 	})
@@ -775,8 +754,7 @@ func (s *Server) handlePutAgentSoul(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"path": soulPath})
+	writeJSON(w, map[string]any{"path": soulPath})
 }
 
 func (s *Server) handleGetGlobalSoul(w http.ResponseWriter, r *http.Request) {
@@ -858,11 +836,10 @@ func (s *Server) handlePutGlobalSoul(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"path": soulPath})
+	writeJSON(w, map[string]any{"path": soulPath})
 }
 
-var safeNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var soulNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 // validAgentID reports whether id is a safe agent identifier.
 // Allows Unicode and spaces but rejects slashes, null bytes, ".", "..", and IDs over 128 runes.
@@ -876,33 +853,12 @@ func validAgentID(id string) bool {
 	return len([]rune(id)) <= 128
 }
 
-// validSoulName reports whether name is a safe soul file stem.
-func validSoulName(name string) bool {
-	return safeNameRe.MatchString(name)
-}
-
-// agentSoulDir returns the directory where an agent's named souls are stored.
-// Returns an empty string if agentID fails validation; callers must check for this.
-func (s *Server) agentSoulDir(agentID string) string {
-	if agentID == "" {
-		return ""
-	}
-	base := filepath.Join(filepath.Dir(s.cfgPath), "souls")
-	dir := filepath.Join(base, agentID)
-	// Prevent path traversal: clean dir must start with base/
-	cleanDir := filepath.Clean(dir)
-	cleanBase := filepath.Clean(base)
-	if cleanDir == cleanBase || !strings.HasPrefix(cleanDir, cleanBase+string(filepath.Separator)) {
-		return ""
-	}
-	return dir
-}
-
-// requireAgentSoulDir returns the soul directory for the agent and true,
+// requireAgentSoulDir returns the directory of the agent's named souls and true,
 // or writes an HTTP 400 error and returns "", false.
 func (s *Server) requireAgentSoulDir(w http.ResponseWriter, agentID string) (string, bool) {
-	dir := s.agentSoulDir(agentID)
-	if dir == "" {
+	base := filepath.Join(filepath.Dir(s.cfgPath), "souls")
+	dir := filepath.Join(base, agentID)
+	if !strings.HasPrefix(dir, base+string(filepath.Separator)) {
 		http.Error(w, "invalid agent id", http.StatusBadRequest)
 		return "", false
 	}
@@ -950,8 +906,7 @@ func (s *Server) handleListAgentSouls(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"souls":     souls,
 		"soul_file": agent.SoulFile,
 	})
@@ -973,7 +928,7 @@ func (s *Server) handleCreateAgentSoul(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
-	if !validSoulName(body.Name) {
+	if !soulNameRe.MatchString(body.Name) {
 		http.Error(w, "invalid soul name: use letters, digits, - and _ only (max 64 chars)", http.StatusBadRequest)
 		return
 	}
@@ -1017,25 +972,29 @@ func (s *Server) handleCreateAgentSoul(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"path": soulPath})
 }
 
-func (s *Server) handleGetAgentSoulByName(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+// soulForRequest resolves the {id} and {name} path values to the agent's index
+// and soul file path, or writes the HTTP error and returns false.
+func (s *Server) soulForRequest(w http.ResponseWriter, r *http.Request) ([]config.AgentConfig, int, string, bool) {
 	name := r.PathValue("name")
-	if !validSoulName(name) {
+	if !soulNameRe.MatchString(name) {
 		http.Error(w, "invalid soul name", http.StatusBadRequest)
-		return
+		return nil, -1, "", false
 	}
-
-	cfg := s.cfgStore.Get()
-	if findAgentIndex(cfg.Agents, id) == -1 {
+	agents := s.cfgStore.Get().Agents
+	idx := findAgentIndex(agents, r.PathValue("id"))
+	if idx == -1 {
 		http.Error(w, "agent not found", http.StatusNotFound)
-		return
+		return nil, -1, "", false
 	}
+	dir, ok := s.requireAgentSoulDir(w, agents[idx].ID)
+	return agents, idx, filepath.Join(dir, name+".md"), ok
+}
 
-	soulDir, ok := s.requireAgentSoulDir(w, id)
+func (s *Server) handleGetAgentSoulByName(w http.ResponseWriter, r *http.Request) {
+	_, _, soulPath, ok := s.soulForRequest(w, r)
 	if !ok {
 		return
 	}
-	soulPath := filepath.Join(soulDir, name+".md")
 	data, err := os.ReadFile(soulPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1047,25 +1006,16 @@ func (s *Server) handleGetAgentSoulByName(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"name":    name,
+	writeJSON(w, map[string]any{
+		"name":    r.PathValue("name"),
 		"content": string(data),
 		"path":    soulPath,
 	})
 }
 
 func (s *Server) handlePutAgentSoulByName(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	name := r.PathValue("name")
-	if !validSoulName(name) {
-		http.Error(w, "invalid soul name", http.StatusBadRequest)
-		return
-	}
-
-	cfg := s.cfgStore.Get()
-	if findAgentIndex(cfg.Agents, id) == -1 {
-		http.Error(w, "agent not found", http.StatusNotFound)
+	_, _, soulPath, ok := s.soulForRequest(w, r)
+	if !ok {
 		return
 	}
 
@@ -1077,11 +1027,6 @@ func (s *Server) handlePutAgentSoulByName(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	soulDir, ok := s.requireAgentSoulDir(w, id)
-	if !ok {
-		return
-	}
-	soulPath := filepath.Join(soulDir, name+".md")
 	f, err := os.OpenFile(soulPath, os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1109,28 +1054,13 @@ func (s *Server) handlePutAgentSoulByName(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDeleteAgentSoulByName(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	name := r.PathValue("name")
-	if !validSoulName(name) {
-		http.Error(w, "invalid soul name", http.StatusBadRequest)
-		return
-	}
-
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	cfg := s.cfgStore.Get()
-	agentIdx := findAgentIndex(cfg.Agents, id)
-	if agentIdx == -1 {
-		http.Error(w, "agent not found", http.StatusNotFound)
-		return
-	}
-
-	soulDir, ok := s.requireAgentSoulDir(w, id)
+	agents, agentIdx, soulPath, ok := s.soulForRequest(w, r)
 	if !ok {
 		return
 	}
-	soulPath := filepath.Join(soulDir, name+".md")
 	if err := os.Remove(soulPath); err != nil {
 		if os.IsNotExist(err) {
 			http.Error(w, "soul not found", http.StatusNotFound)
@@ -1142,8 +1072,8 @@ func (s *Server) handleDeleteAgentSoulByName(w http.ResponseWriter, r *http.Requ
 	}
 
 	// If the deleted soul was the active one, clear the soul_file from config to avoid a dangling reference.
-	if config.ExpandPath(cfg.Agents[agentIdx].SoulFile) == soulPath {
-		newAgents := slices.Clone(cfg.Agents)
+	if config.ExpandPath(agents[agentIdx].SoulFile) == soulPath {
+		newAgents := slices.Clone(agents)
 		newAgents[agentIdx].SoulFile = ""
 		if err := s.writeAgents(newAgents); err != nil {
 			slog.Error("clear soul_file after delete", "error", err)
@@ -1155,28 +1085,13 @@ func (s *Server) handleDeleteAgentSoulByName(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleActivateAgentSoul(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	name := r.PathValue("name")
-	if !validSoulName(name) {
-		http.Error(w, "invalid soul name", http.StatusBadRequest)
-		return
-	}
-
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	cfg := s.cfgStore.Get()
-	agentIdx := findAgentIndex(cfg.Agents, id)
-	if agentIdx == -1 {
-		http.Error(w, "agent not found", http.StatusNotFound)
-		return
-	}
-
-	soulDir, ok := s.requireAgentSoulDir(w, id)
+	agents, agentIdx, soulPath, ok := s.soulForRequest(w, r)
 	if !ok {
 		return
 	}
-	soulPath := filepath.Join(soulDir, name+".md")
 	if _, err := os.Stat(soulPath); err != nil {
 		if os.IsNotExist(err) {
 			http.Error(w, "soul not found", http.StatusNotFound)
@@ -1187,7 +1102,7 @@ func (s *Server) handleActivateAgentSoul(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	newAgents := slices.Clone(cfg.Agents)
+	newAgents := slices.Clone(agents)
 	newAgents[agentIdx].SoulFile = soulPath
 	if err := s.writeAgents(newAgents); err != nil {
 		slog.Error("write agents config", "error", err)
@@ -1200,8 +1115,7 @@ func (s *Server) handleActivateAgentSoul(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleGetImageConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Get()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"has_api_key":           cfg.Tools.Image.APIKey != "",
 		"model":                 cfg.Tools.Image.Model,
 		"edit_model":            cfg.Tools.Image.EditModel,
@@ -1313,8 +1227,7 @@ func (s *Server) writeAgents(agents []config.AgentConfig) error {
 	})
 }
 
-// patchConfig reads the config TOML into a generic map, applies mutate to modify it,
-// then validates, writes atomically, reloads the store, and broadcasts a config_reloaded event.
+// patchConfig reads the config TOML into a generic map, applies mutate and saves the result.
 func (s *Server) patchConfig(mutate func(raw map[string]any)) error {
 	data, err := os.ReadFile(s.cfgPath)
 	if err != nil {
@@ -1331,21 +1244,38 @@ func (s *Server) patchConfig(mutate func(raw map[string]any)) error {
 	if err := toml.NewEncoder(&buf).Encode(raw); err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}
+	if err := s.replaceConfigFile(buf.Bytes()); err != nil {
+		return err
+	}
+	if err := s.reloadConfig(); err != nil {
+		return fmt.Errorf("reload: %w", err)
+	}
+	return nil
+}
 
+var errInvalidConfig = errors.New("invalid config")
+
+// replaceConfigFile validates data in a temp file before it replaces the config file.
+func (s *Server) replaceConfigFile(data []byte) error {
 	tmpPath := s.cfgPath + ".tmp"
-	if err := os.WriteFile(tmpPath, buf.Bytes(), 0o644); err != nil {
+	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
 		return err
 	}
 	if _, err := config.Load(tmpPath); err != nil {
 		os.Remove(tmpPath)
-		return fmt.Errorf("invalid config: %w", err)
+		return fmt.Errorf("%w: %w", errInvalidConfig, err)
 	}
 	if err := os.Rename(tmpPath, s.cfgPath); err != nil {
 		os.Remove(tmpPath)
 		return err
 	}
+	return nil
+}
+
+// reloadConfig loads the config file into the store and broadcasts a config_reloaded event.
+func (s *Server) reloadConfig() error {
 	if _, err := s.cfgStore.Reload(); err != nil {
-		return fmt.Errorf("reload: %w", err)
+		return err
 	}
 	s.broadcast("event: config_reloaded\ndata: {}\n\n")
 	return nil
