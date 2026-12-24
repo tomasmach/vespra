@@ -1,0 +1,21 @@
+name: Cache keepalive
+
+on:
+  schedule:
+    - cron: "17 3 */5 * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read the newest CI build cache so GitHub does not evict it
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-keepalive
+          restore-keys: go-
