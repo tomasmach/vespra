@@ -283,23 +283,6 @@ const scheduledTaskMinIter = 4
 
 const toolLimitNote = "[SYSTEM:tool_limit] You have used every tool round of this turn. Answer now with the reply tool from what you already found; no other tool is available. If you could not find everything, say what you found and what is missing."
 
-// classifyAttachments partitions attachments into images that models take and
-// videos, skipping videos that exceed maxVideoBytes.
-func classifyAttachments(attachments []*discordgo.MessageAttachment) (images, videos []*discordgo.MessageAttachment) {
-	for _, a := range attachments {
-		if isModelImage(a.ContentType) {
-			images = append(images, a)
-		} else if strings.HasPrefix(a.ContentType, "video/") {
-			if a.Size > maxVideoBytes {
-				slog.Warn("skipping oversized video attachment", "size", a.Size, "url", a.URL)
-				continue
-			}
-			videos = append(videos, a)
-		}
-	}
-	return images, videos
-}
-
 func userMessageWithMedia(text string, media []llm.ContentPart) llm.Message {
 	if len(media) == 0 {
 		return llm.Message{Role: "user", Content: text}
@@ -353,14 +336,17 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, cache *ima
 		if m == nil {
 			continue
 		}
-		images, videos := classifyAttachments(m.Attachments)
-		for _, a := range images {
-			// Discord signs attachment URLs anew over time; the path alone identifies the file.
-			unsignedURL, _, _ := strings.Cut(a.URL, "?")
-			add("image_url", a.URL, a.ContentType, unsignedURL)
-		}
-		if withVideos {
-			for _, a := range videos {
+		for _, a := range m.Attachments {
+			switch {
+			case isModelImage(a.ContentType):
+				// Discord signs attachment URLs anew over time; the path alone identifies the file.
+				unsignedURL, _, _ := strings.Cut(a.URL, "?")
+				add("image_url", a.URL, a.ContentType, unsignedURL)
+			case withVideos && strings.HasPrefix(a.ContentType, "video/"):
+				if a.Size > maxVideoBytes {
+					slog.Warn("skipping oversized video attachment", "size", a.Size, "url", a.URL)
+					continue
+				}
 				add("video_url", a.URL, a.ContentType, a.URL)
 			}
 		}
