@@ -173,13 +173,18 @@ var keywordStopwords = map[string]bool{
 	"there": true, "they": true, "just": true, "like": true, "about": true, "your": true,
 }
 
+// splitWords returns the runs of letters and digits in text.
+func splitWords(text string) []string {
+	return strings.FieldsFunc(text, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r)
+	})
+}
+
 // keywordTokens splits a query into distinct words of letters and digits.
 // Everything else, including FTS5 operators and quotes, separates words. Case is
 // kept because SQLite LIKE folds only ASCII case; FTS5 folds case on its own.
 func keywordTokens(query string) []string {
-	words := strings.FieldsFunc(query, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r)
-	})
+	words := splitWords(query)
 	seen := make(map[string]bool, len(words))
 	var tokens []string
 	for _, w := range words {
