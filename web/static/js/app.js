@@ -4,7 +4,12 @@ import { el, toast } from './components.js';
 import { initMonitor } from './views/monitor.js';
 
 let agents = [];
+let currentAgentId;
 export let sseConnected = false;
+
+function agentPath(id) {
+  return '/agents/' + encodeURIComponent(id);
+}
 
 async function loadAgents() {
   try {
@@ -20,8 +25,8 @@ function renderSidebar() {
   list.innerHTML = '';
   for (const a of agents) {
     const item = el('a', {
-      className: 'sidebar-item' + (location.pathname.includes(`/agents/${a.id}`) ? ' active' : ''),
-      href: `/agents/${a.id}`,
+      className: 'sidebar-item' + (a.id === currentAgentId ? ' active' : ''),
+      href: agentPath(a.id),
     },
       el('span', { className: 'status-dot' }),
       el('span', {}, a.id),
@@ -65,7 +70,7 @@ function updateSidebarStatus(statuses) {
   const activeServers = new Set(statuses.map(s => s.server_id));
   items.forEach(item => {
     const dot = item.querySelector('.status-dot');
-    const agent = agents.find(a => `/agents/${a.id}` === item.getAttribute('href'));
+    const agent = agents.find(a => agentPath(a.id) === item.getAttribute('href'));
     if (agent && activeServers.has(agent.server_id)) {
       dot.classList.add('online');
     } else {
@@ -91,7 +96,7 @@ function renderTabs(agentId, activeTab) {
   for (const tab of agentTabs) {
     const a = el('a', {
       className: 'tab-item' + (tab.id === activeTab ? ' active' : ''),
-      href: `/agents/${agentId}${tab.path}`,
+      href: agentPath(agentId) + tab.path,
     }, tab.label);
     nav.appendChild(a);
   }
@@ -119,6 +124,7 @@ async function handleView(view, params) {
   const page = el('div');
   document.getElementById('content').replaceChildren(page);
 
+  currentAgentId = params.id;
   renderSidebar();
 
   const home = { label: 'Dashboard', href: '/' };
@@ -127,7 +133,7 @@ async function handleView(view, params) {
     'new-agent': ['new-agent', [home, { label: 'New Agent' }]],
     'settings': ['settings', [home, { label: 'Settings' }]],
     'agent-overview': ['agent-overview', [home, { label: params.id }]],
-    'agent-tab': [`agent-${params.tab}`, [home, { label: params.id, href: `/agents/${params.id}` }, { label: params.tab }]],
+    'agent-tab': [`agent-${params.tab}`, [home, { label: params.id, href: agentPath(params.id) }, { label: params.tab }]],
   }[view];
 
   if (params.id) renderTabs(params.id, params.tab || 'overview');
