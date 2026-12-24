@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -180,6 +181,30 @@ func TestEarlierMediaStaysOutOfTheNewMessageAndHistory(t *testing.T) {
 	}
 	if n := len(a.history); n != 3 || a.history[n-1].Content != "Mám se dobře." {
 		t.Errorf("history = %+v, want backfill, the new message and the reply", a.history)
+	}
+}
+
+type countingTransport struct{ requests atomic.Int32 }
+
+func (c *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.requests.Add(1)
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func TestEarlierImagesNobodyCanSeeAreNotDownloaded(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[{"id":"main-model","architecture":{"input_modalities":["text"]}}]}`,
+		[]string{`{"id":"090","content":"koukej","author":{"id":"u9","username":"roytak"},"attachments":[{"id":"a1","filename":"menza.png","content_type":"image/png","url":"{server}/menza.png"}]}`},
+		`{"role":"assistant","content":"Mám se dobře."}`)
+	downloads := &countingTransport{}
+	a.httpClient = &http.Client{Transport: downloads}
+
+	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> jak se máš", time.Time{}))
+
+	if n := downloads.requests.Load(); n != 0 {
+		t.Errorf("downloaded %d images for a text-only model without a vision model, want 0", n)
+	}
+	if len(rec.requests) != 1 {
+		t.Errorf("%d chat requests, want 1", len(rec.requests))
 	}
 }
 

@@ -357,7 +357,10 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, withVideos
 	return parts
 }
 
-const earlierMediaLookback = 30
+const (
+	earlierMediaLookback    = 30
+	maxEarlierMediaRequests = 4
+)
 
 // earlierMediaHeader and earlierMediaDescribedHeader open the message that
 // carries media from earlier channel messages, so the model does not take that
@@ -367,24 +370,49 @@ const (
 	earlierMediaDescribedHeader = "[What the images and GIFs in recent messages of this channel show. They belong to the conversation below; use this when the conversation refers to them.]"
 )
 
-// earlierMediaParts returns the images and GIFs in msgs, the channel messages
-// before the current one, newest first as Discord returns them. Videos are left
-// out because a few of them push a request past OpenRouter's 30 MB media limit.
-// Messages in attached are skipped because the user message already has their media.
-// Each message's media follows a text part with its time, author and text, and
-// messages are in chronological order.
-func earlierMediaParts(ctx context.Context, httpClient *http.Client, msgs, attached []*discordgo.Message, botID, botName string) []llm.ContentPart {
-	var parts []llm.ContentPart
-	for _, m := range slices.Backward(msgs) {
+// messagesWithEarlierMedia returns those of msgs that carry an image or GIF.
+// Videos are left out because a few of them push a request past OpenRouter's
+// 30 MB media limit. Messages in attached are skipped because the user message
+// already has their media.
+func messagesWithEarlierMedia(msgs, attached []*discordgo.Message) []*discordgo.Message {
+	var withMedia []*discordgo.Message
+	for _, m := range msgs {
 		if m.Author == nil || slices.ContainsFunc(attached, func(a *discordgo.Message) bool { return a != nil && a.ID == m.ID }) {
 			continue
 		}
-		media := downloadMediaParts(ctx, httpClient, false, m)
-		if len(media) == 0 {
+		if hasImageAttachments(m) || hasGifEmbeds(m) {
+			withMedia = append(withMedia, m)
+		}
+	}
+	return withMedia
+}
+
+// earlierMediaParts downloads the images and GIFs in msgs, which are newest
+// first as Discord returns them, from up to maxEarlierMediaRequests messages
+// at once. Each message's media follows a text part with its time, author and
+// text, and messages are in chronological order.
+func earlierMediaParts(ctx context.Context, httpClient *http.Client, msgs []*discordgo.Message, botID, botName string) []llm.ContentPart {
+	media := make([][]llm.ContentPart, len(msgs))
+	slots := make(chan struct{}, maxEarlierMediaRequests)
+	var wg sync.WaitGroup
+	for i, m := range msgs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			media[i] = downloadMediaParts(ctx, httpClient, false, m)
+		}()
+	}
+	wg.Wait()
+
+	var parts []llm.ContentPart
+	for i, m := range slices.Backward(msgs) {
+		if len(media[i]) == 0 {
 			continue
 		}
 		parts = append(parts, llm.ContentPart{Type: "text", Text: historyUserContent(m, botID, botName)})
-		parts = append(parts, media...)
+		parts = append(parts, media[i]...)
 	}
 	return parts
 }
@@ -399,15 +427,19 @@ func earlierMediaParts(ctx context.Context, httpClient *http.Client, msgs, attac
 // written with question, the user message, in view. The result is nil when
 // there is nothing to show.
 func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, question string, recent []*discordgo.Message, botID, botName string, attached ...*discordgo.Message) *llm.Message {
-	parts := earlierMediaParts(ctx, a.httpClient, recent[:min(len(recent), earlierMediaLookback)], attached, botID, botName)
+	msgs := messagesWithEarlierMedia(recent[:min(len(recent), earlierMediaLookback)], attached)
+	if len(msgs) == 0 {
+		return nil
+	}
+	if !describesMedia(cfg) && !a.llm.SeesImages(ctx, a.chatOptions()) {
+		return nil
+	}
+	parts := earlierMediaParts(ctx, a.httpClient, msgs, botID, botName)
 	if len(parts) == 0 {
 		return nil
 	}
 	if a.llm.SeesImages(ctx, a.chatOptions()) {
 		return &llm.Message{Role: "user", ContentParts: append([]llm.ContentPart{{Type: "text", Text: earlierMediaHeader}}, parts...)}
-	}
-	if !describesMedia(cfg) {
-		return nil
 	}
 	desc := a.describeMedia(ctx, cfg, append([]llm.ContentPart{{Type: "text", Text: question}}, parts...))
 	if desc == "" {
@@ -1059,14 +1091,12 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	}
 	defer stopTyping()
 
-	recent := a.catchUp(ctx, cfg, msg.ID, msg.ID, 0)
-
 	var userID string
 	if msg.Author != nil {
 		userID = msg.Author.ID
 	}
-	memories := a.recallMemories(ctx, cfg, userID, msg.Content)
-	systemPrompt := a.buildSystemPrompt(cfg, mode, msg.ChannelID, memories, botName, addressed, directedAtOther)
+	memories := a.startRecall(ctx, cfg, userID, msg.Content)
+	recent := a.catchUp(ctx, cfg, msg.ID, msg.ID, 0)
 
 	sendFn := a.rateLimitedSendFn(a.channelSendFn(msg.ChannelID, msg.Message))
 	reactFn := func(emoji string) error {
@@ -1088,6 +1118,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	userMsg := buildUserMessage(ctx, a.httpClient, msg, botID, botName)
 	earlierMedia := a.earlierMedia(ctx, cfg, historyUserContent(msg.Message, botID, botName), recent, botID, botName, msg.ReferencedMessage)
 	mediaDescription := a.prepareMedia(ctx, cfg, &userMsg)
+	systemPrompt := a.buildSystemPrompt(cfg, mode, msg.ChannelID, <-memories, botName, addressed, directedAtOther)
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
 	copy(llmMsgs, a.history)
 	llmMsgs = append(llmMsgs, userMsg)
@@ -1311,10 +1342,6 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	defer stopTyping()
 
-	// Fetching back from the last message also covers media posted between the
-	// batch messages that never reached the agent, such as other bots'.
-	recent := a.catchUp(ctx, cfg, msgs[0].ID, lastMsg.ID, len(msgs)-1)
-
 	recallParts := make([]string, 0, len(msgs))
 	for _, m := range msgs {
 		recallParts = append(recallParts, m.Content)
@@ -1325,9 +1352,11 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	if lastMsg.Author != nil {
 		lastAuthorID = lastMsg.Author.ID
 	}
-	memories := a.recallMemories(ctx, cfg, lastAuthorID, recallQuery)
+	memories := a.startRecall(ctx, cfg, lastAuthorID, recallQuery)
 
-	systemPrompt := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, memories, botName, anyAddressed, allDirectedAtOther)
+	// Fetching back from the last message also covers media posted between the
+	// batch messages that never reached the agent, such as other bots'.
+	recent := a.catchUp(ctx, cfg, msgs[0].ID, lastMsg.ID, len(msgs)-1)
 
 	sendFn := a.rateLimitedSendFn(a.channelSendFn(lastMsg.ChannelID, lastMsg.Message))
 	reactFn := func(emoji string) error {
@@ -1362,6 +1391,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	earlierMedia := a.earlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
 	mediaDescription := a.prepareMedia(ctx, cfg, &combinedUserMsg)
+	systemPrompt := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed, allDirectedAtOther)
 
 	llmMsgs := make([]llm.Message, len(a.history), len(a.history)+1)
 	copy(llmMsgs, a.history)
@@ -1529,6 +1559,15 @@ func (a *ChannelAgent) recallMemories(ctx context.Context, cfg *config.Config, u
 		a.logger.Warn("content memory recall error", "error", err)
 	}
 	return mergeMemories(userMems, contentMems, limit)
+}
+
+// startRecall runs recallMemories in the background, so a turn does not wait
+// for it and for Discord one after the other. The caller must receive the
+// result before the turn ends.
+func (a *ChannelAgent) startRecall(ctx context.Context, cfg *config.Config, userID, contentQuery string) <-chan []memory.MemoryRow {
+	memories := make(chan []memory.MemoryRow, 1)
+	go func() { memories <- a.recallMemories(ctx, cfg, userID, contentQuery) }()
+	return memories
 }
 
 // mergeMemories combines user-specific and content-relevant memories,
