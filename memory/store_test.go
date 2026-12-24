@@ -286,6 +286,29 @@ func TestListUnderscoreEscaping(t *testing.T) {
 	}
 }
 
+func TestListIgnoresCaseOfAccentedLetters(t *testing.T) {
+	store := newTestStore(t, fakeEmbeddingServer(t, 4))
+	ctx := context.Background()
+
+	if _, err := store.Save(ctx, "Šimon miluje svíčkovou", "srv1", "user1", "", 0.5, 0); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+	if _, err := store.SaveVisual(ctx, VisualSaveOptions{
+		Label: "Bob", Description: "Šimonův bratr", ServerID: "srv1", ContentType: "image/png", Data: []byte("image"),
+	}); err != nil {
+		t.Fatalf("SaveVisual() error: %v", err)
+	}
+
+	for _, query := range []string{"Šimon", "šimon", "ŠIMON"} {
+		if _, total, err := store.List(ctx, ListOptions{ServerID: "srv1", Query: query}); err != nil || total != 1 {
+			t.Errorf("List(%q) found %d memories, err %v, want 1", query, total, err)
+		}
+		if _, total, err := store.ListVisual(ctx, VisualListOptions{ServerID: "srv1", Query: query}); err != nil || total != 1 {
+			t.Errorf("ListVisual(%q) found %d memories, err %v, want 1", query, total, err)
+		}
+	}
+}
+
 func TestSaveDedupSkipsIdentical(t *testing.T) {
 	embSrv := fakeEmbeddingServer(t, 4)
 	store := newTestStore(t, embSrv)

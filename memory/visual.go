@@ -207,7 +207,7 @@ func (s *Store) ListVisual(ctx context.Context, opts VisualListOptions) ([]Visua
 	}
 	if opts.Query != "" {
 		q := "%" + escapeLIKE(normalizeVisualLabel(opts.Query)) + "%"
-		where += ` AND (normalized_label LIKE ? ESCAPE '\' OR lower(description) LIKE ? ESCAPE '\')`
+		where += ` AND (normalized_label LIKE ? ESCAPE '\' OR unicode_lower(COALESCE(description, '')) LIKE ? ESCAPE '\')`
 		args = append(args, q, q)
 	}
 

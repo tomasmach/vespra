@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 
 	"github.com/tomasmach/vespra/config"
 	"github.com/tomasmach/vespra/llm"
@@ -80,6 +80,18 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE INDEX IF NOT EXISTS idx_conv_channel ON conversations(channel_id);
 `
 
+// driverName is SQLite with a unicode_lower function, because SQLite's own
+// lower and LIKE fold the case of ASCII letters only.
+const driverName = "sqlite3_unicode"
+
+func init() {
+	sql.Register(driverName, &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			return conn.RegisterFunc("unicode_lower", strings.ToLower, true)
+		},
+	})
+}
+
 type Store struct {
 	db          *sql.DB
 	llm         *llm.Client
@@ -93,7 +105,7 @@ func New(cfg *config.MemoryConfig, llmClient *llm.Client) (*Store, error) {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
 	dsn := path + "?_foreign_keys=on&_journal_mode=WAL"
-	db, err := sql.Open("sqlite3", dsn)
+	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
@@ -329,8 +341,8 @@ func (s *Store) List(ctx context.Context, opts ListOptions) ([]MemoryRow, int, e
 		args = append(args, opts.UserID)
 	}
 	if opts.Query != "" {
-		where += ` AND content LIKE ? ESCAPE '\'`
-		args = append(args, "%"+escapeLIKE(opts.Query)+"%")
+		where += ` AND unicode_lower(content) LIKE ? ESCAPE '\'`
+		args = append(args, "%"+escapeLIKE(strings.ToLower(opts.Query))+"%")
 	}
 
 	var total int
