@@ -334,7 +334,7 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, cache *ima
 				slog.Warn("failed to download media, skipping", "error", err, "url", url)
 				return
 			}
-			if strings.HasPrefix(dataURL, "data:image/") {
+			if holdsImage(dataURL) {
 				cache.add(cacheKey, dataURL)
 			}
 		}

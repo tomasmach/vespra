@@ -1,7 +1,10 @@
 package agent
 
 import (
+	"encoding/base64"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -48,4 +51,14 @@ func (c *imageCache) add(key, dataURL string) {
 		c.size -= len(c.images[0].dataURL)
 		c.images = slices.Delete(c.images, 0, 1)
 	}
+}
+
+const sniffedBase64Bytes = 684 // the 512 bytes http.DetectContentType looks at
+
+// holdsImage reports whether the content of dataURL is an image, whatever type
+// it declares. An error page served as an image must be downloaded again.
+func holdsImage(dataURL string) bool {
+	_, payload, _ := strings.Cut(dataURL, ",")
+	head, err := base64.StdEncoding.DecodeString(payload[:min(len(payload), sniffedBase64Bytes)])
+	return err == nil && strings.HasPrefix(http.DetectContentType(head), "image/")
 }

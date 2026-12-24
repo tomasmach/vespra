@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -86,7 +87,7 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 			fmt.Fprint(w, `{"id":"reply"}`)
 		case strings.HasSuffix(req.URL.Path, ".png"):
 			w.Header().Set("Content-Type", "image/png")
-			fmt.Fprint(w, "PIXELS")
+			fmt.Fprint(w, "\x89PNG\r\n\x1a\nPIXELS")
 		default:
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -232,6 +233,19 @@ func TestEarlierImageIsDownloadedOnce(t *testing.T) {
 		if n := downloads.requests.Load(); n != turn.wantDownloads {
 			t.Errorf("turn %d: %d downloads in total, want %d", i+1, n, turn.wantDownloads)
 		}
+	}
+}
+
+func TestErrorPageServedAsImageIsNotKept(t *testing.T) {
+	encode := func(data string) string {
+		return "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(data))
+	}
+	long := strings.Repeat("x", 2000)
+	if holdsImage(encode("<html><body>Bad gateway</body></html>" + long)) {
+		t.Error("an HTML page declared as image/png counts as an image")
+	}
+	if !holdsImage(encode("\x89PNG\r\n\x1a\n" + long)) {
+		t.Error("a PNG does not count as an image")
 	}
 }
 
