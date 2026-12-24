@@ -99,6 +99,7 @@ type ChannelAgent struct {
 	cfgStore      *config.Store
 	llm           *llm.Client
 	httpClient    *http.Client
+	images        *imageCache
 	scheduleStore *schedule.Store
 	resources     *AgentResources
 	logger        *slog.Logger
@@ -295,9 +296,9 @@ func classifyAttachments(attachments []*discordgo.MessageAttachment) (images, vi
 	return images, videos
 }
 
-func buildUserMessage(ctx context.Context, httpClient *http.Client, msg *discordgo.MessageCreate, botID, botName string) llm.Message {
+func buildUserMessage(ctx context.Context, httpClient *http.Client, cache *imageCache, msg *discordgo.MessageCreate, botID, botName string) llm.Message {
 	text := historyUserContent(msg.Message, botID, botName)
-	return userMessageWithMedia(text, downloadMediaParts(ctx, httpClient, true, msg.Message, msg.ReferencedMessage))
+	return userMessageWithMedia(text, downloadMediaParts(ctx, httpClient, cache, true, msg.Message, msg.ReferencedMessage))
 }
 
 func userMessageWithMedia(text string, media []llm.ContentPart) llm.Message {
@@ -315,19 +316,27 @@ func userMessageWithMedia(text string, media []llm.ContentPart) llm.Message {
 // content parts. Discord CDN URLs require authentication, so media must be
 // fetched server-side. Media shared by several messages (e.g. two replies to
 // the same message) is included once, and media that fails to download is
-// skipped. Nil messages are ignored.
-func downloadMediaParts(ctx context.Context, httpClient *http.Client, withVideos bool, msgs ...*discordgo.Message) []llm.ContentPart {
+// skipped. Images in cache are not downloaded, and downloaded ones are added to
+// it. Nil messages are ignored.
+func downloadMediaParts(ctx context.Context, httpClient *http.Client, cache *imageCache, withVideos bool, msgs ...*discordgo.Message) []llm.ContentPart {
 	var parts []llm.ContentPart
 	seen := make(map[string]bool)
-	add := func(partType, url, contentType string) {
+	add := func(partType, url, contentType, cacheKey string) {
 		if seen[url] {
 			return
 		}
 		seen[url] = true
-		dataURL, err := downloadURLAsDataURL(ctx, httpClient, url, contentType)
-		if err != nil {
-			slog.Warn("failed to download media, skipping", "error", err, "url", url)
-			return
+		dataURL, cached := cache.get(cacheKey)
+		if !cached {
+			var err error
+			dataURL, err = downloadURLAsDataURL(ctx, httpClient, url, contentType)
+			if err != nil {
+				slog.Warn("failed to download media, skipping", "error", err, "url", url)
+				return
+			}
+			if holdsImage(dataURL) {
+				cache.add(cacheKey, dataURL)
+			}
 		}
 		part := llm.ContentPart{Type: partType}
 		if partType == "video_url" {
@@ -343,15 +352,17 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, withVideos
 		}
 		images, videos := classifyAttachments(m.Attachments)
 		for _, a := range images {
-			add("image_url", a.URL, a.ContentType)
+			// Discord signs attachment URLs anew over time; the path alone identifies the file.
+			unsignedURL, _, _ := strings.Cut(a.URL, "?")
+			add("image_url", a.URL, a.ContentType, unsignedURL)
 		}
 		if withVideos {
 			for _, a := range videos {
-				add("video_url", a.URL, a.ContentType)
+				add("video_url", a.URL, a.ContentType, a.URL)
 			}
 		}
 		for _, u := range gifEmbedURLs(m) {
-			add("image_url", u, "")
+			add("image_url", u, "", u)
 		}
 	}
 	return parts
@@ -391,7 +402,7 @@ func messagesWithEarlierMedia(msgs, attached []*discordgo.Message) []*discordgo.
 // first as Discord returns them, from up to maxEarlierMediaRequests messages
 // at once. Each message's media follows a text part with its time, author and
 // text, and messages are in chronological order.
-func earlierMediaParts(ctx context.Context, httpClient *http.Client, msgs []*discordgo.Message, botID, botName string) []llm.ContentPart {
+func earlierMediaParts(ctx context.Context, httpClient *http.Client, cache *imageCache, msgs []*discordgo.Message, botID, botName string) []llm.ContentPart {
 	media := make([][]llm.ContentPart, len(msgs))
 	slots := make(chan struct{}, maxEarlierMediaRequests)
 	var wg sync.WaitGroup
@@ -401,7 +412,7 @@ func earlierMediaParts(ctx context.Context, httpClient *http.Client, msgs []*dis
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			media[i] = downloadMediaParts(ctx, httpClient, false, m)
+			media[i] = downloadMediaParts(ctx, httpClient, cache, false, m)
 		}()
 	}
 	wg.Wait()
@@ -434,7 +445,7 @@ func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, que
 	if !describesMedia(cfg) && !a.llm.SeesImages(ctx, a.chatOptions()) {
 		return nil
 	}
-	parts := earlierMediaParts(ctx, a.httpClient, msgs, botID, botName)
+	parts := earlierMediaParts(ctx, a.httpClient, a.images, msgs, botID, botName)
 	if len(parts) == 0 {
 		return nil
 	}
@@ -646,13 +657,14 @@ func (a *ChannelAgent) channelSendFn(channelID string, replyTo *discordgo.Messag
 	}
 }
 
-func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClient *llm.Client, resources *AgentResources) *ChannelAgent {
+func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClient *llm.Client, images *imageCache, resources *AgentResources) *ChannelAgent {
 	return &ChannelAgent{
 		channelID:  channelID,
 		serverID:   serverID,
 		cfgStore:   cfgStore,
 		llm:        llmClient,
 		httpClient: &http.Client{Timeout: 30 * time.Second},
+		images:     images,
 		resources:  resources,
 		soulText:   soul.Load(cfgStore.Get(), serverID),
 		msgCh:      make(chan *discordgo.MessageCreate, 100),
@@ -1128,7 +1140,7 @@ func (a *ChannelAgent) handleMessage(ctx context.Context, msg *discordgo.Message
 	reactFn := func(emoji string) error {
 		return a.resources.Session.MessageReactionAdd(msg.ChannelID, msg.ID, emoji)
 	}
-	userMsg := buildUserMessage(ctx, a.httpClient, msg, botID, botName)
+	userMsg := buildUserMessage(ctx, a.httpClient, a.images, msg, botID, botName)
 	var sourceImageURLs []string
 	if a.imageGenConfigured(cfg) {
 		sourceImageURLs = collectImageDataURLs(ctx, a.httpClient, msg.Message, userMsg.ContentParts)
@@ -1790,7 +1802,7 @@ func (a *ChannelAgent) buildCombinedUserMessage(ctx context.Context, msgs []*dis
 	for _, m := range msgs {
 		sources = append(sources, m.Message, m.ReferencedMessage)
 	}
-	return userMessageWithMedia(buildCombinedContent(msgs, botID, botName), downloadMediaParts(ctx, a.httpClient, true, sources...))
+	return userMessageWithMedia(buildCombinedContent(msgs, botID, botName), downloadMediaParts(ctx, a.httpClient, a.images, true, sources...))
 }
 
 // currentAgentConfig looks up the current per-agent config from the live

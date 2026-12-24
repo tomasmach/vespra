@@ -558,7 +558,7 @@ func TestScheduledTaskSearchesHistoryInDisabledChannel(t *testing.T) {
 	}
 	session.State.User = &discordgo.User{ID: "bot", Username: "Vespra"}
 	session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}, Timeout: 2 * time.Second}
-	a := newChannelAgent("channel", "server", cfgStore, client, &AgentResources{Memory: mem, Session: session})
+	a := newChannelAgent("channel", "server", cfgStore, client, &imageCache{}, &AgentResources{Memory: mem, Session: session})
 	a.scheduleStore = openTestScheduleStore(t)
 	task, err := a.scheduleStore.Create(context.Background(), "server", "channel", "user", "recap this week", time.Now().Add(time.Hour).Format("2006-01-02 15:04"), "")
 	if err != nil {
@@ -578,7 +578,7 @@ func TestScheduledTaskSearchesHistoryInDisabledChannel(t *testing.T) {
 func TestScheduledTaskCancelledInQueueDoesNotRun(t *testing.T) {
 	r := newTestRouter(t)
 	// nil resources: running the turn would panic, so returning early is the proof.
-	a := newChannelAgent("channel", "server", r.cfgStore, r.llm, nil)
+	a := newChannelAgent("channel", "server", r.cfgStore, r.llm, &imageCache{}, nil)
 	a.scheduleStore = openTestScheduleStore(t)
 	task, err := a.scheduleStore.Create(context.Background(), "server", "channel", "user", "daily news", "", "0 8 * * *")
 	if err != nil {
