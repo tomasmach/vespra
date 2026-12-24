@@ -258,7 +258,7 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 	}
 
 	downloaded := downloadMediaParts(context.Background(), srv.Client(), &imageCache{}, true, refMsg)
-	got := collectImageDataURLs(context.Background(), srv.Client(), m, downloaded)
+	got := collectImageDataURLs(context.Background(), srv.Client(), []*discordgo.MessageCreate{{Message: m}}, downloaded)
 
 	wantCurrent := fmt.Sprintf("data:image/png;base64,%s", base64.StdEncoding.EncodeToString(currentData))
 	wantRef := fmt.Sprintf("data:image/jpeg;base64,%s", base64.StdEncoding.EncodeToString(refData))
@@ -271,6 +271,11 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 	if got[1] != wantRef {
 		t.Errorf("second image URL = %q, want %q", got[1], wantRef)
 	}
+}
+
+func buildUserMessage(ctx context.Context, client *http.Client, cache *imageCache, m *discordgo.MessageCreate, botID, botName string) llm.Message {
+	a := &ChannelAgent{httpClient: client, images: cache}
+	return a.buildCombinedUserMessage(ctx, []*discordgo.MessageCreate{m}, botID, botName)
 }
 
 func msgAt(username, content string, ts time.Time) *discordgo.MessageCreate {
@@ -303,7 +308,7 @@ func TestBuildCombinedContent(t *testing.T) {
 func TestBuildCombinedContentSingleMessage(t *testing.T) {
 	sent := time.Now()
 	got := buildCombinedContent([]*discordgo.MessageCreate{msgAt("alice", "solo", sent)}, "", "")
-	want := "[1 messages arrived rapidly in quick succession]\n\n[" + sent.Format(messageTimeLayout) + "] alice (<@alice>): solo"
+	want := "[" + sent.Format(messageTimeLayout) + "] alice (<@alice>): solo"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
