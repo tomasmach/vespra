@@ -147,7 +147,10 @@ export async function render(container, params) {
   }
 
   async function pollNewLogs() {
-    if (!liveTail) return;
+    if (!wrap.isConnected) {
+      stopPolling();
+      return;
+    }
 
     const apiParams = { limit: POLL_LIMIT, offset: 0 };
     if (currentLevel !== 'all') apiParams.level = currentLevel;
@@ -226,15 +229,6 @@ export async function render(container, params) {
 
     return row;
   }
-
-  // ── Cleanup on navigation ──
-  const observer = new MutationObserver(() => {
-    if (!container.contains(wrap)) {
-      stopPolling();
-      observer.disconnect();
-    }
-  });
-  observer.observe(container, { childList: true });
 
   await fetchLogs();
 }
