@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -258,6 +259,36 @@ func newTestWebServer(t *testing.T, agentsTOML string) *web.Server {
 		t.Fatal(err)
 	}
 	return web.New(":0", store, cfgPath, &agent.Router{}, nil)
+}
+
+func TestAgentWritesKeepTokensAndImageKeys(t *testing.T) {
+	entry := func(id, server string) string {
+		return fmt.Sprintf("[[agents]]\n%sserver_id = %q\ntoken = \"token-%s\"\n[agents.image]\napi_key = \"key-%s\"\n", id, server, server, server)
+	}
+	keyless := "[[agents]]\nserver_id = \"300\"\n"
+	for name, agentsTOML := range map[string]string{
+		"with id":    entry("id = \"a\"\n", "100") + entry("id = \"b\"\n", "200") + "[[agents]]\nid = \"c\"\nserver_id = \"300\"\n",
+		"without id": entry("", "100") + entry("", "200") + keyless,
+		"mixed":      entry("", "100") + entry("id = \"b\"\n", "200") + keyless,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestWebServer(t, agentsTOML)
+			if err := srv.UpdateAgentMode("100", "all"); err != nil {
+				t.Fatalf("UpdateAgentMode: %v", err)
+			}
+			if err := srv.UpdateAgentChannel("300", "chan-1", "all"); err != nil {
+				t.Fatalf("UpdateAgentChannel: %v", err)
+			}
+			got := map[string][2]string{}
+			for _, a := range srv.CfgStore().Get().Agents {
+				got[a.ServerID] = [2]string{a.Token, a.Image.APIKey}
+			}
+			want := map[string][2]string{"100": {"token-100", "key-100"}, "200": {"token-200", "key-200"}, "300": {}}
+			if !maps.Equal(got, want) {
+				t.Errorf("token and image key per server = %v, want %v", got, want)
+			}
+		})
+	}
 }
 
 func TestUpdateAgentPreservesChannels(t *testing.T) {
