@@ -42,6 +42,30 @@ type scored struct {
 	score float32
 }
 
+// similar returns the server's memories by descending cosine similarity to vec,
+// leaving out those below threshold when it is positive.
+func (s *Store) similar(ctx context.Context, serverID string, vec []float32, threshold float64) ([]scored, error) {
+	embeddings, err := s.allEmbeddings(ctx, serverID)
+	if err != nil {
+		return nil, fmt.Errorf("load embeddings: %w", err)
+	}
+	results := make([]scored, 0, len(embeddings))
+	for id, emb := range embeddings {
+		if len(emb) != len(vec) {
+			continue
+		}
+		sim := cosine(vec, emb)
+		if threshold > 0 && float64(sim) < threshold {
+			continue
+		}
+		results = append(results, scored{id, sim})
+	}
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].score > results[j].score
+	})
+	return results, nil
+}
+
 func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, simThreshold float64) ([]MemoryRow, error) {
 	var semanticIDs []string
 
@@ -49,24 +73,10 @@ func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, si
 	if err != nil {
 		slog.Warn("embed failed, falling back to keyword-only search", "error", err)
 	} else {
-		embeddings, err := s.allEmbeddings(ctx, serverID)
+		results, err := s.similar(ctx, serverID, vec, simThreshold)
 		if err != nil {
-			return nil, fmt.Errorf("load embeddings: %w", err)
+			return nil, err
 		}
-		results := make([]scored, 0, len(embeddings))
-		for id, emb := range embeddings {
-			if len(emb) != len(vec) {
-				continue
-			}
-			sim := cosine(vec, emb)
-			if simThreshold > 0 && float64(sim) < simThreshold {
-				continue
-			}
-			results = append(results, scored{id, sim})
-		}
-		sort.Slice(results, func(i, j int) bool {
-			return results[i].score > results[j].score
-		})
 		semanticIDs = make([]string, len(results))
 		for i, r := range results {
 			semanticIDs[i] = r.id
@@ -79,12 +89,9 @@ func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, si
 		keywordIDs, err = s.ftsSearch(ctx, query, serverID, topN)
 		if err != nil {
 			slog.Warn("fts search failed, falling back to LIKE", "error", err)
-			keywordIDs, err = s.likeSearch(ctx, query, serverID, topN)
-			if err != nil {
-				return nil, fmt.Errorf("keyword search: %w", err)
-			}
 		}
-	} else {
+	}
+	if !s.fts5Enabled || err != nil {
 		keywordIDs, err = s.likeSearch(ctx, query, serverID, topN)
 		if err != nil {
 			return nil, fmt.Errorf("keyword search: %w", err)
@@ -119,7 +126,7 @@ func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, si
 // importance (descending) then recency. Used for user-specific recall pass.
 func (s *Store) RecallByUser(ctx context.Context, serverID, userID string, limit int) ([]MemoryRow, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, content, importance, COALESCE(user_id, ''), COALESCE(channel_id, ''), created_at
+		`SELECT id, content, importance, server_id, COALESCE(user_id, ''), COALESCE(channel_id, ''), created_at
 		 FROM memories
 		 WHERE server_id = ? AND user_id = ? AND forgotten = 0
 		 ORDER BY importance DESC, updated_at DESC
@@ -129,12 +136,16 @@ func (s *Store) RecallByUser(ctx context.Context, serverID, userID string, limit
 	if err != nil {
 		return nil, fmt.Errorf("recall by user: %w", err)
 	}
-	defer rows.Close()
+	return scanMemories(rows)
+}
 
+// scanMemories collects memory rows and closes rows.
+func scanMemories(rows *sql.Rows) ([]MemoryRow, error) {
+	defer rows.Close()
 	var out []MemoryRow
 	for rows.Next() {
 		var row MemoryRow
-		if err := rows.Scan(&row.ID, &row.Content, &row.Importance, &row.UserID, &row.ChannelID, &row.CreatedAt); err != nil {
+		if err := rows.Scan(&row.ID, &row.Content, &row.Importance, &row.ServerID, &row.UserID, &row.ChannelID, &row.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan memory: %w", err)
 		}
 		out = append(out, row)

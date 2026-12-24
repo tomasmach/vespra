@@ -82,12 +82,6 @@ func visualFileExtension(contentType string) (string, error) {
 func (s *Store) SaveVisual(ctx context.Context, opts VisualSaveOptions) (SaveResult, error) {
 	label := strings.TrimSpace(opts.Label)
 	normalizedLabel := normalizeVisualLabel(label)
-	if label == "" || normalizedLabel == "" {
-		return SaveResult{}, fmt.Errorf("label is required")
-	}
-	if opts.ServerID == "" {
-		return SaveResult{}, fmt.Errorf("serverID is required")
-	}
 	if len(opts.Data) == 0 {
 		return SaveResult{}, fmt.Errorf("image data is required")
 	}
@@ -119,10 +113,7 @@ func (s *Store) SaveVisual(ctx context.Context, opts VisualSaveOptions) (SaveRes
 		return SaveResult{}, fmt.Errorf("check visual duplicate: %w", err)
 	}
 
-	id, err := newID()
-	if err != nil {
-		return SaveResult{}, fmt.Errorf("generate id: %w", err)
-	}
+	id := newID()
 	if err := os.MkdirAll(s.mediaDir, 0o755); err != nil {
 		return SaveResult{}, fmt.Errorf("create visual media dir: %w", err)
 	}
@@ -203,9 +194,6 @@ func (s *Store) pruneVisualLabel(ctx context.Context, serverID, normalizedLabel 
 
 // ListVisual returns visual memories, optionally filtered by user and query.
 func (s *Store) ListVisual(ctx context.Context, opts VisualListOptions) ([]VisualMemoryRow, int, error) {
-	if opts.ServerID == "" {
-		return nil, 0, fmt.Errorf("ServerID is required")
-	}
 	if opts.Limit == 0 {
 		opts.Limit = 50
 	}
@@ -300,40 +288,29 @@ func (s *Store) ForgetVisual(ctx context.Context, serverID, id string) error {
 	return nil
 }
 
-type visualScanner interface {
-	Scan(dest ...any) error
-}
-
 func scanVisualRows(rows *sql.Rows) ([]VisualMemoryRow, error) {
 	var out []VisualMemoryRow
 	for rows.Next() {
 		var row VisualMemoryRow
-		if err := scanVisualRow(rows, &row); err != nil {
-			return nil, err
+		if err := rows.Scan(
+			&row.ID,
+			&row.Label,
+			&row.NormalizedLabel,
+			&row.Description,
+			&row.Importance,
+			&row.ServerID,
+			&row.UserID,
+			&row.ChannelID,
+			&row.MessageID,
+			&row.ContentType,
+			&row.FilePath,
+			&row.SHA256,
+			&row.SizeBytes,
+			&row.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan visual memory: %w", err)
 		}
 		out = append(out, row)
 	}
 	return out, rows.Err()
-}
-
-func scanVisualRow(scanner visualScanner, row *VisualMemoryRow) error {
-	if err := scanner.Scan(
-		&row.ID,
-		&row.Label,
-		&row.NormalizedLabel,
-		&row.Description,
-		&row.Importance,
-		&row.ServerID,
-		&row.UserID,
-		&row.ChannelID,
-		&row.MessageID,
-		&row.ContentType,
-		&row.FilePath,
-		&row.SHA256,
-		&row.SizeBytes,
-		&row.CreatedAt,
-	); err != nil {
-		return fmt.Errorf("scan visual memory: %w", err)
-	}
-	return nil
 }

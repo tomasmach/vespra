@@ -143,12 +143,10 @@ func New(cfg *config.MemoryConfig, llmClient *llm.Client) (*Store, error) {
 	return s, nil
 }
 
-func newID() (string, error) {
+func newID() string {
 	b := make([]byte, 16)
-	if _, err := crand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
+	crand.Read(b) // never returns an error
+	return hex.EncodeToString(b)
 }
 
 func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID string, importance float64, dedupThreshold float64) (SaveResult, error) {
@@ -159,10 +157,11 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 
 	// Dedup check: find existing similar memory if embedding succeeded and threshold > 0.
 	if embedErr == nil && dedupThreshold > 0 {
-		match, err := s.findSimilar(ctx, serverID, vec, dedupThreshold)
+		matches, err := s.similar(ctx, serverID, vec, dedupThreshold)
 		if err != nil {
 			slog.Warn("dedup check failed, saving as new", "error", err)
-		} else if match != nil {
+		} else if len(matches) > 0 {
+			match := matches[0]
 			var existingContent string
 			err := s.db.QueryRowContext(ctx,
 				`SELECT content FROM memories WHERE id = ? AND server_id = ? AND forgotten = 0`,
@@ -172,7 +171,7 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 				slog.Warn("dedup fetch failed, saving as new", "error", err)
 			} else if err == nil {
 				if len(content) > len(existingContent) {
-					if err := s.updateForDedup(ctx, match.id, serverID, content, importance, vec); err != nil {
+					if err := s.update(ctx, match.id, serverID, content, &importance, vec); err != nil {
 						return SaveResult{}, fmt.Errorf("dedup update: %w", err)
 					}
 					return SaveResult{ID: match.id, Status: SaveStatusUpdated}, nil
@@ -182,10 +181,7 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 		}
 	}
 
-	id, err := newID()
-	if err != nil {
-		return SaveResult{}, fmt.Errorf("generate id: %w", err)
-	}
+	id := newID()
 	now := time.Now().UTC()
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -226,8 +222,8 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 	return SaveResult{ID: id, Status: SaveStatusSaved}, nil
 }
 
-// updateForDedup updates an existing memory's content, importance, embedding, and FTS entry.
-func (s *Store) updateForDedup(ctx context.Context, id, serverID, content string, importance float64, vec []float32) error {
+// update replaces a memory's content, embedding, and FTS entry, and its importance unless nil.
+func (s *Store) update(ctx context.Context, id, serverID, content string, importance *float64, vec []float32) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
@@ -235,7 +231,7 @@ func (s *Store) updateForDedup(ctx context.Context, id, serverID, content string
 	defer tx.Rollback() //nolint:errcheck
 
 	result, err := tx.ExecContext(ctx,
-		`UPDATE memories SET content = ?, importance = ?, updated_at = ? WHERE id = ? AND server_id = ? AND forgotten = 0`,
+		`UPDATE memories SET content = ?, importance = COALESCE(?, importance), updated_at = ? WHERE id = ? AND server_id = ? AND forgotten = 0`,
 		content, importance, time.Now().UTC(), id, serverID,
 	)
 	if err != nil {
@@ -315,9 +311,6 @@ type ListOptions struct {
 }
 
 func (s *Store) List(ctx context.Context, opts ListOptions) ([]MemoryRow, int, error) {
-	if opts.ServerID == "" {
-		return nil, 0, fmt.Errorf("ServerID is required")
-	}
 	if opts.Limit == 0 {
 		opts.Limit = 50
 	}
@@ -346,17 +339,8 @@ func (s *Store) List(ctx context.Context, opts ListOptions) ([]MemoryRow, int, e
 	if err != nil {
 		return nil, 0, fmt.Errorf("list memories: %w", err)
 	}
-	defer rows.Close()
-
-	var out []MemoryRow
-	for rows.Next() {
-		var row MemoryRow
-		if err := rows.Scan(&row.ID, &row.Content, &row.Importance, &row.ServerID, &row.UserID, &row.ChannelID, &row.CreatedAt); err != nil {
-			return nil, 0, fmt.Errorf("scan memory: %w", err)
-		}
-		out = append(out, row)
-	}
-	return out, total, rows.Err()
+	out, err := scanMemories(rows)
+	return out, total, err
 }
 
 func (s *Store) UpdateContent(ctx context.Context, id, serverID, content string) error {
@@ -364,53 +348,7 @@ func (s *Store) UpdateContent(ctx context.Context, id, serverID, content string)
 	if err != nil {
 		return fmt.Errorf("embed content: %w", err)
 	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	result, err := tx.ExecContext(ctx,
-		`UPDATE memories SET content = ?, updated_at = ? WHERE id = ? AND server_id = ? AND forgotten = 0`,
-		content, time.Now().UTC(), id, serverID,
-	)
-	if err != nil {
-		return fmt.Errorf("update memory: %w", err)
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check rows affected: %w", err)
-	}
-	if n == 0 {
-		return ErrMemoryNotFound
-	}
-
-	if _, err = tx.ExecContext(ctx,
-		`INSERT INTO embeddings (memory_id, vector) VALUES (?, ?)
-		 ON CONFLICT(memory_id) DO UPDATE SET vector = excluded.vector`,
-		id, llm.VectorToBlob(vec),
-	); err != nil {
-		return fmt.Errorf("upsert embedding: %w", err)
-	}
-
-	if s.fts5Enabled {
-		if _, err = tx.ExecContext(ctx,
-			`DELETE FROM memories_fts WHERE memory_id = ?`, id,
-		); err != nil {
-			return fmt.Errorf("delete old fts: %w", err)
-		}
-		if _, err = tx.ExecContext(ctx,
-			`INSERT INTO memories_fts(memory_id, content) VALUES (?, ?)`, id, content,
-		); err != nil {
-			return fmt.Errorf("insert new fts: %w", err)
-		}
-	}
-
-	if err = tx.Commit(); err != nil {
-		return fmt.Errorf("commit transaction: %w", err)
-	}
-	return nil
+	return s.update(ctx, id, serverID, content, nil, vec)
 }
 
 // ConversationRow holds a single persisted conversation turn returned by ListConversations.
@@ -452,10 +390,6 @@ func (s *Store) LogConversation(ctx context.Context, channelID, userMsg, toolCal
 // Pass an empty channelID to list across all channels. Returns the total row count
 // (before pagination) alongside the page of results.
 func (s *Store) ListConversations(ctx context.Context, channelID string, limit, offset int) ([]ConversationRow, int, error) {
-	if limit == 0 {
-		limit = 50
-	}
-
 	var (
 		where string
 		args  []any
@@ -520,31 +454,4 @@ func (s *Store) allEmbeddings(ctx context.Context, serverID string) (map[string]
 		result[memID] = llm.BlobToVector(blob)
 	}
 	return result, rows.Err()
-}
-
-// similarMatch holds a memory ID and its cosine similarity score.
-type similarMatch struct {
-	id    string
-	score float32
-}
-
-// findSimilar returns the single best matching memory above the threshold
-// for the given server. Returns nil if no match exceeds the threshold.
-func (s *Store) findSimilar(ctx context.Context, serverID string, vec []float32, threshold float64) (*similarMatch, error) {
-	embeddings, err := s.allEmbeddings(ctx, serverID)
-	if err != nil {
-		return nil, fmt.Errorf("load embeddings: %w", err)
-	}
-
-	var best *similarMatch
-	for id, emb := range embeddings {
-		if len(emb) != len(vec) {
-			continue
-		}
-		sim := cosine(vec, emb)
-		if float64(sim) >= threshold && (best == nil || sim > best.score) {
-			best = &similarMatch{id: id, score: sim}
-		}
-	}
-	return best, nil
 }

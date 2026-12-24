@@ -16,11 +16,7 @@ func cosine(a, b []float32) float32 {
 	if normA == 0 || normB == 0 {
 		return 0
 	}
-	return dot / (sqrt32(normA) * sqrt32(normB))
-}
-
-func sqrt32(x float32) float32 {
-	return float32(math.Sqrt(float64(x)))
+	return dot / float32(math.Sqrt(float64(normA)*float64(normB)))
 }
 
 // rrfMerge merges two ranked ID lists using Reciprocal Rank Fusion with k=60.
