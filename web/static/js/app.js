@@ -134,9 +134,8 @@ async function handleView(view, params) {
 
 function setupMonitor() {
   const overlay = document.getElementById('monitor-overlay');
-  const btn = document.getElementById('monitor-btn');
-  btn.addEventListener('click', () => initMonitor(document.getElementById('monitor-content')), { once: true });
-  btn.addEventListener('click', () => overlay.classList.toggle('open'));
+  initMonitor(document.getElementById('monitor-content'));
+  document.getElementById('monitor-btn').addEventListener('click', () => overlay.classList.toggle('open'));
 }
 
 document.addEventListener('keydown', (e) => {

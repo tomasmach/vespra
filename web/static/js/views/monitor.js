@@ -20,65 +20,53 @@ export function initMonitor(container) {
   container.appendChild(content);
 
   function handleStatus(e) {
-    const status = e.detail;
-    if (!status) return;
-
-    const agents = status.agents || [];
+    const channels = e.detail;
     content.innerHTML = '';
 
-    if (!agents.length) {
+    if (!channels.length) {
       content.appendChild(emptyState('~', 'No active agents', 'No agents are currently running.'));
       return;
     }
 
     const grouped = {};
-    for (const agent of agents) {
-      const sid = agent.server_id || 'unknown';
-      if (!grouped[sid]) grouped[sid] = [];
-      grouped[sid].push(agent);
+    for (const ch of channels.toSorted((a, b) => a.channel_id.localeCompare(b.channel_id))) {
+      (grouped[ch.server_id] ??= []).push(ch);
     }
 
-    for (const [serverId, serverAgents] of Object.entries(grouped)) {
-      for (const agent of serverAgents) {
-        const card = el('div', { className: 'monitor-agent' });
-
-        const channels = agent.channels || [];
-        const agentHeader = el('div', { className: 'monitor-agent-header' },
+    for (const [serverId, serverChannels] of Object.entries(grouped).sort()) {
+      const card = el('div', { className: 'monitor-agent' },
+        el('div', { className: 'monitor-agent-header' },
           el('span', {
             style: { fontFamily: 'var(--font-mono)', fontSize: 'var(--text-sm)' },
           }, esc(serverId)),
-          el('span', { className: 'badge badge-lavender' }, String(channels.length) + ' channels'),
-        );
-        card.appendChild(agentHeader);
+          el('span', { className: 'badge badge-lavender' }, String(serverChannels.length) + ' channels'),
+        ),
+      );
 
-        if (channels.length) {
-          for (const ch of channels) {
-            const depth = ch.queue_depth || 0;
-            const maxDepth = 5;
-            const fillPct = Math.min(100, (depth / maxDepth) * 100);
-            let barColor;
-            if (depth === 0) barColor = 'var(--success)';
-            else if (depth <= 2) barColor = 'var(--warning)';
-            else barColor = 'var(--danger)';
+      for (const ch of serverChannels) {
+        const depth = ch.queue_depth;
+        const maxDepth = 5;
+        const fillPct = Math.min(100, (depth / maxDepth) * 100);
+        let barColor;
+        if (depth === 0) barColor = 'var(--success)';
+        else if (depth <= 2) barColor = 'var(--warning)';
+        else barColor = 'var(--danger)';
 
-            const channelRow = el('div', { className: 'monitor-channel' },
-              el('span', {
-                style: { fontFamily: 'var(--font-mono)', minWidth: '120px' },
-              }, esc(ch.channel_id || '')),
-              el('span', {}, timeAgo(ch.last_active)),
-              el('div', { className: 'queue-bar' },
-                el('div', {
-                  className: 'queue-bar-fill',
-                  style: { width: fillPct + '%', background: barColor },
-                }),
-              ),
-            );
-            card.appendChild(channelRow);
-          }
-        }
-
-        content.appendChild(card);
+        card.appendChild(el('div', { className: 'monitor-channel' },
+          el('span', {
+            style: { fontFamily: 'var(--font-mono)', minWidth: '120px' },
+          }, esc(ch.channel_id)),
+          el('span', {}, timeAgo(ch.last_active)),
+          el('div', { className: 'queue-bar' },
+            el('div', {
+              className: 'queue-bar-fill',
+              style: { width: fillPct + '%', background: barColor },
+            }),
+          ),
+        ));
       }
+
+      content.appendChild(card);
     }
   }
 

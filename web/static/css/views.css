@@ -253,6 +253,13 @@
 .settings-section .mono-label { margin-bottom: var(--sp-4); display: block; }
 
 /* ── Monitor ── */
+#monitor-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .monitor-header {
   padding: var(--sp-4) var(--sp-5);
   border-bottom: 1px solid var(--night-border);
