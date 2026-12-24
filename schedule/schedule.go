@@ -99,6 +99,9 @@ func (s *Store) Create(ctx context.Context, serverID, channelID, userID, prompt,
 		}
 		for run, i := task.NextRun, 0; i < 100; i++ {
 			next := parsed.Next(run)
+			if next.IsZero() {
+				break
+			}
 			if next.Sub(run) < 15*time.Minute {
 				return task, fmt.Errorf("cron runs must be at least 15 minutes apart")
 			}
