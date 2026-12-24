@@ -101,6 +101,18 @@ func TestChatFailsFastOn4xx(t *testing.T) {
 	}
 }
 
+func TestChatReportsErrorSentWithStatus200(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"error":{"code":502,"message":"Provider returned error"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := clientWithBaseURL(t, srv.URL).Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "Provider returned error") {
+		t.Errorf("error = %v, want the provider's message", err)
+	}
+}
+
 func TestRequestLogsLeaveOutMedia(t *testing.T) {
 	const image, video, quoted = "SU1BR0U=", "VklERU8=", `napsal "url":"data:text/plain;base64,TEXT"`
 	var sent string

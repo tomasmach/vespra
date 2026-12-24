@@ -114,11 +114,12 @@ type FunctionDef struct {
 }
 
 type ChatResponse struct {
-	ID       string   `json:"id"`
-	Model    string   `json:"model"`
-	Provider string   `json:"provider"`
-	Choices  []Choice `json:"choices"`
-	Usage    Usage    `json:"usage"`
+	ID       string          `json:"id"`
+	Model    string          `json:"model"`
+	Provider string          `json:"provider"`
+	Choices  []Choice        `json:"choices"`
+	Usage    Usage           `json:"usage"`
+	Error    json.RawMessage `json:"error"` // sent instead of choices when the request failed after a 200 status
 }
 
 type Usage struct {
@@ -409,6 +410,9 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 		return Choice{}, fmt.Errorf("decode response: %w", err)
 	}
 	if len(result.Choices) == 0 {
+		if len(result.Error) > 0 && string(result.Error) != "null" {
+			return Choice{}, fmt.Errorf("error in response: %.512s", result.Error)
+		}
 		return Choice{}, fmt.Errorf("no choices in response")
 	}
 	choice := result.Choices[0]
