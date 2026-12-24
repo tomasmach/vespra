@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -179,14 +180,17 @@ func main() {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
 	_ = webServer.Shutdown(shutCtx)
-	if err := defaultBot.Stop(); err != nil {
-		slog.Warn("failed to stop default bot", "error", err)
+	var stopping sync.WaitGroup
+	for _, b := range append(customBots, defaultBot) {
+		stopping.Add(1)
+		go func() {
+			defer stopping.Done()
+			if err := b.Stop(); err != nil {
+				slog.Warn("failed to stop bot", "error", err)
+			}
+		}()
 	}
-	for _, b := range customBots {
-		if err := b.Stop(); err != nil {
-			slog.Warn("failed to stop custom bot", "error", err)
-		}
-	}
+	stopping.Wait()
 	cancel()
 	router.WaitForDrain()
 	if err := scheduleStore.Close(); err != nil {
