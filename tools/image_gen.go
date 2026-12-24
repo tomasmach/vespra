@@ -218,6 +218,7 @@ func (e *falHTTPError) promptRefused() bool {
 var (
 	errFalResponseDecode = errors.New("could not parse response")
 	errImageRead         = errors.New("could not read image")
+	errImageTooLarge     = errors.New("image is too large")
 )
 
 func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImageURLs []string) {
@@ -312,6 +313,9 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 		if errors.Is(err, errImageRead) {
 			message = "Failed to read generated image."
 		}
+		if errors.Is(err, errImageTooLarge) {
+			message = "The generated image is larger than 20 MB and was not sent."
+		}
 		t.notify(message)
 		return
 	}
@@ -351,9 +355,12 @@ func downloadImage(ctx context.Context, url string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxGeneratedImageBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxGeneratedImageBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errImageRead, err)
+	}
+	if len(data) > maxGeneratedImageBytes {
+		return nil, errImageTooLarge
 	}
 	return data, nil
 }
