@@ -71,7 +71,7 @@ func TestExtractText(t *testing.T) {
 <div>Visible content here.</div>
 </body></html>`
 
-	text := extractText(html)
+	text, _ := extractText(strings.NewReader(html))
 
 	for _, want := range []string{"Hello World", "test paragraph", "Visible content"} {
 		if !strings.Contains(text, want) {
@@ -90,7 +90,7 @@ func TestExtractTextNestedSkipTags(t *testing.T) {
 	// the skip region — "nav content" should still be suppressed.
 	htmlInput := `<html><body><nav><aside>ad content</aside>nav content</nav>visible text</body></html>`
 
-	text := extractText(htmlInput)
+	text, _ := extractText(strings.NewReader(htmlInput))
 
 	if strings.Contains(text, "ad content") {
 		t.Errorf("expected nested aside content to be stripped, got: %s", text)
@@ -108,7 +108,7 @@ func TestExtractTextSelfClosingSkipTag(t *testing.T) {
 	// so text that follows it should still be visible.
 	htmlInput := `<html><body><p>before</p><svg/><p>after</p></body></html>`
 
-	text := extractText(htmlInput)
+	text, _ := extractText(strings.NewReader(htmlInput))
 
 	if !strings.Contains(text, "before") {
 		t.Errorf("expected 'before' in output, got: %s", text)
@@ -198,5 +198,28 @@ func TestWebFetchToolTruncation(t *testing.T) {
 	})
 	if !strings.HasSuffix(result, "[content truncated]") {
 		t.Errorf("expected truncation marker, got suffix: %s", result[len(result)-50:])
+	}
+}
+
+func TestWebFetchToolStopsDownloadingOnceItHasEnoughText(t *testing.T) {
+	result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte("<p>" + strings.Repeat("word ", 3000) + "</p>"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	if want := strings.Repeat("word ", 1600) + "\n\n[content truncated]"; result != want {
+		t.Errorf("result = %q, want the first 8000 characters", result)
+	}
+}
+
+func TestWebFetchToolKeepsUTF8OfLongPageDeclaredAsAnotherCharset(t *testing.T) {
+	const want = "Příliš žluťoučký kůň"
+	result := fetchFromLocalServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`<meta charset="windows-1250"><p>` + want + strings.Repeat(" word", 3000) + "</p>"))
+	})
+	if !strings.HasPrefix(result, want) {
+		t.Errorf("result starts with %q, want %q", result[:50], want)
 	}
 }

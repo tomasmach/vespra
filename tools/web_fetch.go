@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +23,8 @@ import (
 const (
 	maxFetchBytes  = 2 << 20 // 2 MB
 	maxOutputChars = 8000
+
+	encodingHeadBytes = 1024 // charset.DetermineEncoding looks no further
 )
 
 // skipTags is the set of HTML elements whose subtrees are skipped during text extraction.
@@ -135,20 +139,21 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		return fmt.Sprintf("Error: HTTP %s", resp.Status), nil
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
-	if err != nil {
+	page := bufio.NewReader(io.LimitReader(resp.Body, maxFetchBytes))
+	head, err := page.Peek(encodingHeadBytes)
+	if err != nil && err != io.EOF {
 		return fmt.Sprintf("Error: failed to read response: %s", err), nil
-	}
-	if len(body) == maxFetchBytes {
-		body = dropPartialRune(body)
 	}
 
 	contentType := resp.Header.Get("Content-Type")
-	if detected := http.DetectContentType(body); !strings.HasPrefix(contentType, "text/") && !strings.HasPrefix(detected, "text/") {
+	if detected := http.DetectContentType(head); !strings.HasPrefix(contentType, "text/") && !strings.HasPrefix(detected, "text/") {
 		return fmt.Sprintf("Error: the URL is a file without readable text (%s).", detected), nil
 	}
 
-	text := extractText(decodePage(body, contentType))
+	text, err := readPageText(page, head, contentType)
+	if err != nil {
+		return fmt.Sprintf("Error: failed to read response: %s", err), nil
+	}
 	if len(text) > maxOutputChars {
 		cut := maxOutputChars
 		for cut > 0 && !utf8.RuneStart(text[cut]) {
@@ -160,6 +165,46 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		return "No readable text content found on the page.", nil
 	}
 	return text, nil
+}
+
+// readPageText returns the text of a page, or more than maxOutputChars of its
+// beginning. It stops downloading there when the head of the page settles the
+// encoding; otherwise the encoding depends on every byte of the page.
+func readPageText(page io.Reader, head []byte, contentType string) (string, error) {
+	download := &recordedReader{source: page}
+	encoding, name, declared := charset.DetermineEncoding(head, contentType)
+	if declared || name == "utf-8" {
+		if text, stopped := extractText(encoding.NewDecoder().Reader(download)); stopped {
+			return text, nil
+		}
+	}
+	if _, err := io.Copy(io.Discard, download); err != nil {
+		return "", err
+	}
+	whole := download.data.Bytes()
+	if len(whole) == maxFetchBytes {
+		whole = dropPartialRune(whole)
+	}
+	text, _ := extractText(strings.NewReader(decodePage(whole, contentType)))
+	return text, nil
+}
+
+// recordedReader keeps everything it read and repeats its first error, because
+// a response body can report another error when it is read again.
+type recordedReader struct {
+	source io.Reader
+	data   bytes.Buffer
+	err    error
+}
+
+func (r *recordedReader) Read(p []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	n, err := r.source.Read(p)
+	r.data.Write(p[:n])
+	r.err = err
+	return n, err
 }
 
 // dropPartialRune removes a UTF-8 character that the size limit cut off at the
@@ -189,17 +234,22 @@ func decodePage(body []byte, contentType string) string {
 	return string(decoded)
 }
 
-// extractText parses HTML and returns visible text, skipping non-content elements.
-func extractText(htmlContent string) string {
-	tokenizer := html.NewTokenizer(strings.NewReader(htmlContent))
-	var sb strings.Builder
+// extractText parses HTML and returns visible text, skipping non-content
+// elements. It stops, and says so, at the first complete token after more than
+// maxOutputChars of text, so a text cut off by a failed download never counts.
+func extractText(page io.Reader) (text string, stopped bool) {
+	tokenizer := html.NewTokenizer(page)
+	var pageText textBuilder
 	var skipStack []string
 
 	for {
 		tt := tokenizer.Next()
+		if tt != html.ErrorToken && pageText.Len() > maxOutputChars {
+			return pageText.String(), true
+		}
 		switch tt {
 		case html.ErrorToken:
-			return strings.TrimSpace(collapseWhitespace(sb.String()))
+			return pageText.String(), false
 
 		case html.StartTagToken, html.SelfClosingTagToken:
 			tn, _ := tokenizer.TagName()
@@ -208,7 +258,7 @@ func extractText(htmlContent string) string {
 				skipStack = append(skipStack, tag)
 			}
 			if tag == "br" && len(skipStack) == 0 {
-				sb.WriteByte('\n')
+				pageText.lineBreaks++
 			}
 
 		case html.EndTagToken:
@@ -223,16 +273,12 @@ func extractText(htmlContent string) string {
 				}
 			}
 			if isBlockTag(tag) && len(skipStack) == 0 {
-				sb.WriteByte('\n')
+				pageText.lineBreaks++
 			}
 
 		case html.TextToken:
 			if len(skipStack) == 0 {
-				text := strings.TrimSpace(tokenizer.Token().Data)
-				if text != "" {
-					sb.WriteString(text)
-					sb.WriteByte(' ')
-				}
+				pageText.add(tokenizer.Token().Data)
 			}
 		}
 	}
@@ -250,23 +296,28 @@ func isBlockTag(tag string) bool {
 	return false
 }
 
-// collapseWhitespace reduces runs of whitespace to a single space per line
-// and collapses multiple blank lines into at most two newlines.
-func collapseWhitespace(s string) string {
-	lines := strings.Split(s, "\n")
-	var result []string
-	blankCount := 0
-	for _, line := range lines {
-		trimmed := strings.Join(strings.Fields(line), " ")
-		if trimmed == "" {
-			blankCount++
-			if blankCount <= 1 {
-				result = append(result, "")
-			}
-			continue
+// textBuilder joins text with single spaces and keeps line breaks, with at most
+// one blank line in a row.
+type textBuilder struct {
+	strings.Builder
+	lineBreaks int // seen since the last word
+}
+
+func (b *textBuilder) add(text string) {
+	for i, line := range strings.Split(strings.TrimSpace(text), "\n") {
+		if i > 0 {
+			b.lineBreaks++
 		}
-		blankCount = 0
-		result = append(result, trimmed)
+		for _, word := range strings.Fields(line) {
+			switch {
+			case b.Len() == 0:
+			case b.lineBreaks == 0:
+				b.WriteByte(' ')
+			default:
+				b.WriteString("\n\n"[:min(b.lineBreaks, 2)])
+			}
+			b.WriteString(word)
+			b.lineBreaks = 0
+		}
 	}
-	return strings.Join(result, "\n")
 }
