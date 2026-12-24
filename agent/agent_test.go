@@ -1209,6 +1209,20 @@ func TestBuildSystemPromptNonSmart(t *testing.T) {
 	}
 }
 
+func TestBuildSystemPromptKeepsChangingPartsLast(t *testing.T) {
+	a := &ChannelAgent{serverID: "server", soulText: "You are a test bot."}
+	got := a.buildSystemPrompt(&config.Config{}, config.ModeMention, "test-chan", []memory.MemoryRow{{ID: "m1", Content: "likes beer", CreatedAt: time.Now()}}, "TestBot", true)
+	fixed, changing, found := strings.Cut(got, "Current date and time:")
+	if !found || !strings.Contains(changing, "likes beer") {
+		t.Fatalf("prompt lacks the time or the memory after it:\n%s", got)
+	}
+	for _, part := range []string{a.soulText, soul.Humanizer, soul.DiscordFormatting, channelContextPrompt} {
+		if !strings.Contains(fixed, part) {
+			t.Errorf("fixed text must come before the time, found after it or missing: %.60q", part)
+		}
+	}
+}
+
 func TestBuildSystemPromptServerChannelAnswersLatestMessage(t *testing.T) {
 	const rule = "Answer only the last message."
 	for _, tc := range []struct {
