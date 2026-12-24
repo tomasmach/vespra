@@ -389,6 +389,20 @@ func TestReplySentBeforeTheModelFailedIsRemembered(t *testing.T) {
 	}
 }
 
+func TestBotRemembersItsOwnPostsAfterARestart(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`,
+		[]string{`{"id":"090","content":"Připomínka: tramvaj v 16:06","author":{"id":"bot","username":"Vespra","bot":true}}`},
+		`{"role":"assistant","content":"V 16:06."}`, `{"role":"assistant","content":"Není zač."}`)
+
+	a.handleMessage(context.Background(), guildMsg("100", "u1", "roytak", "<@bot> v kolik že to jede?", time.Time{}))
+	a.handleMessage(context.Background(), guildMsg("101", "u1", "roytak", "<@bot> dík", time.Time{}))
+
+	want := []string{ownPostsNote, "Připomínka: tramvaj v 16:06", "roytak (<@u1>): @Vespra v kolik že to jede?", "V 16:06.", "roytak (<@u1>): @Vespra dík"}
+	if len(rec.requests) != 2 || !slices.Equal(rec.requests[1], want) {
+		t.Errorf("model got %q, want the second request to be %q", rec.requests, want)
+	}
+}
+
 // The answer to a web search stays in history so a follow-up question finds
 // it; the raw search results do not.
 func TestWebSearchAnswerStaysInHistory(t *testing.T) {
