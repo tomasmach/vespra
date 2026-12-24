@@ -7,16 +7,11 @@ export async function render(container, params) {
   const wrap = el('div', { className: 'fade-in' });
   container.appendChild(wrap);
 
-  // Show loading state
   wrap.appendChild(loading());
 
   let agents;
-  let status;
   try {
-    [agents, status] = await Promise.all([
-      API.listAgents(),
-      API.getStatus().catch(() => null),
-    ]);
+    agents = await API.listAgents();
   } catch (err) {
     toast('Failed to load dashboard: ' + err.message, 'error');
     wrap.innerHTML = '';
@@ -26,7 +21,6 @@ export async function render(container, params) {
 
   wrap.innerHTML = '';
 
-  // ── Hero ──
   let sseBadge;
   if (sseConnected) {
     sseBadge = el('span', { className: 'badge badge-success' }, 'connected');
@@ -49,7 +43,6 @@ export async function render(container, params) {
   );
   wrap.appendChild(hero);
 
-  // ── Agent cards ──
   if (!agents.length) {
     const empty = emptyState(
       '+',
@@ -97,7 +90,6 @@ export async function render(container, params) {
     wrap.appendChild(grid);
   }
 
-  // ── Footer link ──
   const footer = el('div', { style: { marginTop: 'var(--sp-8)' } },
     el('a', { href: '/settings' }, 'Settings'),
   );

@@ -1,12 +1,11 @@
 import { API } from '../api.js';
-import { el, toast, modePicker, providerPicker, section } from '../components.js';
+import { el, toast, modePicker, providerPicker, section, field } from '../components.js';
 import { navigate } from '../router.js';
 
 export async function render(container, params) {
   const wrap = el('div', { className: 'fade-in' });
   container.appendChild(wrap);
 
-  // Mutable form state
   const state = {
     // Default to opt-in channels for new Discord guilds.
     // Bot stays silent until channels are explicitly whitelisted.
@@ -14,10 +13,8 @@ export async function render(container, params) {
     provider: '',
   };
 
-  // ── Header ──
   wrap.appendChild(el('h2', { style: { marginBottom: 'var(--sp-6)' } }, 'New Agent'));
 
-  // ── ID & Server ID ──
   const idInput = el('input', {
     className: 'input',
     type: 'text',
@@ -31,21 +28,12 @@ export async function render(container, params) {
 
   const identitySection = section('IDENTITY',
     el('div', { className: 'form-grid' },
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'ID (required)'),
-        idInput,
-        el('span', { className: 'input-hint' }, 'Unique agent identifier.'),
-      ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Server ID (required)'),
-        serverIdInput,
-        el('span', { className: 'input-hint' }, 'Discord guild ID.'),
-      ),
+      field('ID (required)', idInput, 'Unique agent identifier.'),
+      field('Server ID (required)', serverIdInput, 'Discord guild ID.'),
     ),
   );
   wrap.appendChild(identitySection);
 
-  // ── Connection ──
   const tokenInput = el('input', {
     className: 'input',
     type: 'password',
@@ -53,15 +41,11 @@ export async function render(container, params) {
   });
   const connectionSection = section('CONNECTION',
     el('div', { className: 'form-grid' },
-      el('div', { className: 'input-group full' },
-        el('label', { className: 'input-label' }, 'Token (optional)'),
-        tokenInput,
-      ),
+      field('Token (optional)', tokenInput, null, true),
     ),
   );
   wrap.appendChild(connectionSection);
 
-  // ── LLM Provider ──
   const providerPickerEl = providerPicker(state.provider, (val) => { state.provider = val; });
   const modelInput = el('input', {
     className: 'input',
@@ -71,19 +55,12 @@ export async function render(container, params) {
 
   const llmSection = section('LLM PROVIDER',
     el('div', { style: { display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' } },
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Provider'),
-        providerPickerEl,
-      ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Model'),
-        modelInput,
-      ),
+      field('Provider', providerPickerEl),
+      field('Model', modelInput),
     ),
   );
   wrap.appendChild(llmSection);
 
-  // ── Behavior ──
   const modePickerEl = modePicker(state.response_mode, '', (mode) => {
     state.response_mode = mode;
   });
@@ -95,20 +72,12 @@ export async function render(container, params) {
 
   const behaviorSection = section('BEHAVIOR',
     el('div', { style: { display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' } },
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Response Mode'),
-        modePickerEl,
-        el('span', { className: 'input-hint' }, 'Default is none: bot is silent until you whitelist channels.'),
-      ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Language'),
-        languageInput,
-      ),
+      field('Response Mode', modePickerEl, 'Default is none: bot is silent until you whitelist channels.'),
+      field('Language', languageInput),
     ),
   );
   wrap.appendChild(behaviorSection);
 
-  // ── Storage ──
   const soulFileInput = el('input', {
     className: 'input',
     type: 'text',
@@ -122,19 +91,12 @@ export async function render(container, params) {
 
   const storageSection = section('FILES',
     el('div', { className: 'form-grid' },
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'Soul File (optional)'),
-        soulFileInput,
-      ),
-      el('div', { className: 'input-group' },
-        el('label', { className: 'input-label' }, 'DB Path (optional)'),
-        dbPathInput,
-      ),
+      field('Soul File (optional)', soulFileInput),
+      field('DB Path (optional)', dbPathInput),
     ),
   );
   wrap.appendChild(storageSection);
 
-  // ── Create button ──
   const createBtn = el('button', {
     className: 'btn btn-primary btn-lg',
     type: 'button',
@@ -155,33 +117,17 @@ export async function render(container, params) {
 
       createBtn.disabled = true;
       try {
-        const data = {
+        await API.createAgent({
           id,
           server_id: serverId,
-        };
-
-        const tokenVal = tokenInput.value.trim();
-        if (tokenVal) data.token = tokenVal;
-
-        const soulVal = soulFileInput.value.trim();
-        if (soulVal) data.soul_file = soulVal;
-
-        const dbVal = dbPathInput.value.trim();
-        if (dbVal) data.db_path = dbVal;
-
-        // 'none' is the default and is truthy, so this guard correctly sends it.
-        // If the default changes to a falsy value, this guard must be updated too.
-        if (state.response_mode) data.response_mode = state.response_mode;
-
-        const langVal = languageInput.value.trim();
-        if (langVal) data.language = langVal;
-
-        if (state.provider) data.provider = state.provider;
-
-        const modelVal = modelInput.value.trim();
-        if (modelVal) data.model = modelVal;
-
-        await API.createAgent(data);
+          token: tokenInput.value.trim(),
+          soul_file: soulFileInput.value.trim(),
+          db_path: dbPathInput.value.trim(),
+          response_mode: state.response_mode,
+          language: languageInput.value.trim(),
+          provider: state.provider,
+          model: modelInput.value.trim(),
+        });
         toast('Agent created', 'success');
         navigate('/agents/' + encodeURIComponent(id));
       } catch (err) {

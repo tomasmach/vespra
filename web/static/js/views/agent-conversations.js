@@ -11,7 +11,6 @@ export async function render(container, params) {
   let currentOffset = 0;
   let channelFilter = '';
 
-  // ── Controls ──
   const controls = el('div', { className: 'log-controls' });
 
   const filterInput = el('input', {
@@ -42,55 +41,40 @@ export async function render(container, params) {
 
   wrap.appendChild(controls);
 
-  // ── Cards container ──
   const cardsWrap = el('div');
   wrap.appendChild(cardsWrap);
 
-  // ── Pagination container ──
   const pageWrap = el('div');
   wrap.appendChild(pageWrap);
 
-  // ── Build conversation card ──
   function buildCard(conv) {
     const card = el('div', { className: 'card conv-card' });
 
-    // Header: channel badge + timestamp
-    // Normalize field names (API uses user_msg, response, ts)
-    const channelId = conv.channel_id || '';
-    const userMessage = conv.user_msg || conv.user_message || '';
-    const botResponse = conv.response || conv.bot_response || '';
-    const timestamp = conv.ts || conv.created_at || '';
-    const toolCalls = conv.tool_calls || '';
-
-    const fullDate = timestamp ? new Date(timestamp).toLocaleString() : '';
     const header = el('div', {
       style: { display: 'flex', alignItems: 'center', gap: 'var(--sp-2)', marginBottom: 'var(--sp-3)' },
     },
-      el('span', { className: 'badge badge-lavender' }, channelId || 'unknown'),
+      el('span', { className: 'badge badge-lavender' }, conv.channel_id),
       el('span', {
         style: { fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)', color: 'var(--cream-muted)' },
-        title: fullDate,
-      }, timeAgo(timestamp)),
+        title: new Date(conv.ts).toLocaleString(),
+      }, timeAgo(conv.ts)),
     );
     card.appendChild(header);
 
-    // User message
     const userMsg = el('div', { className: 'conv-msg user' },
       el('div', { className: 'conv-msg-label' }, 'User'),
       el('div', { style: { fontSize: 'var(--text-sm)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } },
-        userMessage,
+        conv.user_msg,
       ),
     );
     card.appendChild(userMsg);
 
-    // Tool calls (collapsible) — API sends as string
-    if (toolCalls && toolCalls.length > 0) {
+    if (conv.tool_calls) {
       const toolsDiv = el('div', { className: 'conv-tools' });
       const toolsSummary = el('div', {}, 'Tool calls - click to expand');
-      const formatted = typeof toolCalls === 'string' ? toolCalls : JSON.stringify(toolCalls, null, 2);
       const toolsContent = el('pre', {
         style: { display: 'none', marginTop: 'var(--sp-2)', whiteSpace: 'pre-wrap', wordBreak: 'break-all' },
-      }, formatted);
+      }, conv.tool_calls);
 
       toolsDiv.addEventListener('click', () => {
         const visible = toolsContent.style.display !== 'none';
@@ -103,11 +87,10 @@ export async function render(container, params) {
       card.appendChild(toolsDiv);
     }
 
-    // Bot response
     const botMsg = el('div', { className: 'conv-msg bot' },
       el('div', { className: 'conv-msg-label' }, 'Vespra'),
       el('div', { style: { fontSize: 'var(--text-sm)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } },
-        botResponse,
+        conv.response,
       ),
     );
     card.appendChild(botMsg);
@@ -115,7 +98,6 @@ export async function render(container, params) {
     return card;
   }
 
-  // ── Fetch conversations ──
   async function fetchConversations() {
     cardsWrap.innerHTML = '';
     cardsWrap.appendChild(loading());
@@ -152,6 +134,5 @@ export async function render(container, params) {
     }
   }
 
-  // ── Initial load ──
   await fetchConversations();
 }

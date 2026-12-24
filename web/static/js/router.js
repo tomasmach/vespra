@@ -1,5 +1,3 @@
-// SPA router using History API
-
 const routes = [
   { pattern: /^\/$/, view: 'dashboard' },
   { pattern: /^\/agents\/new$/, view: 'new-agent' },
@@ -14,7 +12,6 @@ let viewHandler = null;
 export function initRouter(handler) {
   viewHandler = handler;
   window.addEventListener('popstate', () => resolve());
-  // Intercept clicks on internal links
   document.addEventListener('click', (e) => {
     const a = e.target.closest('a[href]');
     if (!a || a.target || a.origin !== location.origin) return;
@@ -26,11 +23,7 @@ export function initRouter(handler) {
 }
 
 export function navigate(path) {
-  if (path === location.pathname) {
-    resolve();
-    return;
-  }
-  history.pushState(null, '', path);
+  if (path !== location.pathname) history.pushState(null, '', path);
   resolve();
 }
 
@@ -49,6 +42,5 @@ function resolve() {
       return;
     }
   }
-  // Fallback to dashboard
   viewHandler('dashboard', {});
 }

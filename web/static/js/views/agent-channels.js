@@ -1,16 +1,14 @@
 import { API } from '../api.js';
-import { el, toast, modePicker, loading, emptyState } from '../components.js';
+import { el, toast, modePicker, loading, emptyState, field } from '../components.js';
 
 export async function render(container, params) {
   const agentId = params.id;
   container.innerHTML = '';
   container.appendChild(loading());
 
-  let agent = null;
-
+  let agent;
   try {
-    const agents = await API.listAgents();
-    agent = (agents || []).find(a => a.id === agentId || a.server_id === agentId);
+    agent = (await API.listAgents()).find(a => a.id === agentId || a.server_id === agentId);
     if (!agent) throw new Error('Agent not found');
   } catch (err) {
     container.innerHTML = '';
@@ -23,7 +21,6 @@ export async function render(container, params) {
     container.innerHTML = '';
     const wrap = el('div', { className: 'fade-in' });
 
-    // Info card
     const agentMode = agent.response_mode || 'smart';
     const modeInherited = !agent.response_mode ? 'inherited' : 'set';
     const infoCard = el('div', { className: 'card', style: { marginBottom: 'var(--sp-6)' } },
@@ -41,7 +38,6 @@ export async function render(container, params) {
     );
     wrap.appendChild(infoCard);
 
-    // Channel list
     const channels = agent.channels || [];
     const listSection = el('div', { style: { marginBottom: 'var(--sp-6)' } });
 
@@ -82,23 +78,16 @@ export async function render(container, params) {
 
     wrap.appendChild(listSection);
 
-    // Add channel form
     const formCard = el('div', { className: 'card' });
     const formTitle = el('div', { className: 'mono-label', style: { marginBottom: 'var(--sp-3)' } }, 'Add Channel Override');
 
     const formRow = el('div', { style: { display: 'flex', alignItems: 'flex-end', gap: 'var(--sp-3)', flexWrap: 'wrap' } });
 
     const channelIdInput = el('input', { className: 'input', placeholder: 'e.g. 123456789', type: 'text' });
-    const idGroup = el('div', { className: 'input-group' },
-      el('label', { className: 'input-label' }, 'Channel ID'),
-      channelIdInput,
-    );
+    const idGroup = field('Channel ID', channelIdInput);
 
     let newMode = 'smart';
-    const modeGroup = el('div', { className: 'input-group' },
-      el('label', { className: 'input-label' }, 'Response Mode'),
-      modePicker(newMode, null, (m) => { newMode = m; }),
-    );
+    const modeGroup = field('Response Mode', modePicker(newMode, null, (m) => { newMode = m; }));
 
     const addBtn = el('button', { className: 'btn btn-primary', onClick: () => handleAdd() }, 'Add');
 

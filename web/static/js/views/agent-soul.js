@@ -7,7 +7,6 @@ export async function render(container, params) {
   container.appendChild(loading());
 
   let souls = [];
-  let soulFile = '';
   let selected = null; // { type: 'global' } or { type: 'soul', name }
   let editorContent = '';
   let editorPath = '';
@@ -16,7 +15,6 @@ export async function render(container, params) {
   try {
     const data = await API.listSouls(agentId);
     souls = data.souls || [];
-    soulFile = data.soul_file || '';
   } catch (err) {
     container.innerHTML = '';
     toast('Failed to load souls: ' + err.message, 'error');
@@ -28,20 +26,16 @@ export async function render(container, params) {
     container.innerHTML = '';
     const layout = el('div', { className: 'soul-layout fade-in' });
 
-    // Left panel: soul list
     const list = el('div', { className: 'soul-list' });
 
-    // Global default item
     const globalItem = el('div', {
       className: 'soul-item global' + (selected && selected.type === 'global' ? ' active' : ''),
       onClick: () => selectGlobal(),
     }, 'Global Default');
     list.appendChild(globalItem);
 
-    // Separator
     list.appendChild(el('hr', { style: { border: 'none', borderTop: '1px solid var(--night-border)', margin: 'var(--sp-2) 0' } }));
 
-    // Per-agent souls
     for (const soul of souls) {
       const isActive = soul.active;
       const isSelected = selected && selected.type === 'soul' && selected.name === soul.name;
@@ -59,7 +53,6 @@ export async function render(container, params) {
       list.appendChild(item);
     }
 
-    // New soul button
     const newBtn = el('button', {
       className: 'btn btn-ghost btn-sm',
       style: { marginTop: 'auto', border: '1px dashed var(--night-border)', width: '100%' },
@@ -67,13 +60,11 @@ export async function render(container, params) {
     }, '+ New Soul');
     list.appendChild(newBtn);
 
-    // Right panel: editor
     const editor = el('div', { className: 'soul-editor-panel' });
 
     if (!selected) {
       editor.appendChild(emptyState('~', 'Select a soul to edit'));
     } else {
-      // Header
       const headerLeft = el('div', { style: { display: 'flex', alignItems: 'center', gap: 'var(--sp-3)' } });
       const title = selected.type === 'global' ? 'Global Default' : selected.name;
       headerLeft.appendChild(el('h3', {}, title));
@@ -88,7 +79,6 @@ export async function render(container, params) {
       }
       editor.appendChild(header);
 
-      // Action bar
       const actions = el('div', { style: { display: 'flex', gap: 'var(--sp-2)' } });
 
       const saveBtn = el('button', { className: 'btn btn-primary', onClick: () => handleSave(textarea) }, 'Save');
@@ -97,16 +87,13 @@ export async function render(container, params) {
       if (selected.type === 'soul' && !editorIsActive) {
         const activateBtn = el('button', { className: 'btn btn-secondary', onClick: () => handleActivate() }, 'Activate');
         actions.appendChild(activateBtn);
-      }
 
-      if (selected.type === 'soul' && !editorIsActive) {
         const deleteBtn = el('button', { className: 'btn btn-danger', onClick: () => handleDelete() }, 'Delete');
         actions.appendChild(deleteBtn);
       }
 
       editor.appendChild(actions);
 
-      // Textarea
       const textarea = el('textarea', {
         className: 'code-editor soul-editor-textarea',
       });
@@ -195,7 +182,6 @@ export async function render(container, params) {
     try {
       const data = await API.listSouls(agentId);
       souls = data.souls || [];
-      soulFile = data.soul_file || '';
     } catch (err) {
       toast('Failed to reload souls: ' + err.message, 'error');
     }

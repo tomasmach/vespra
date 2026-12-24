@@ -4,7 +4,6 @@
 }
 
 .dashboard-hero h1 {
-  font-size: var(--text-2xl);
   margin-bottom: var(--sp-1);
 }
 
@@ -131,11 +130,6 @@
   min-width: 160px;
 }
 
-.channel-inherited {
-  font-size: var(--text-xs);
-  color: var(--cream-muted);
-}
-
 /* ── Memories ── */
 .memory-card {
   display: flex;
@@ -188,11 +182,6 @@
   margin-bottom: var(--sp-4);
   flex-wrap: wrap;
 }
-
-.log-level-debug { color: var(--cream-muted); }
-.log-level-info  { color: var(--cream); }
-.log-level-warn  { color: var(--warning); }
-.log-level-error { color: var(--danger); }
 
 .live-indicator {
   display: inline-flex;
