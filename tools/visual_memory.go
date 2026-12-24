@@ -38,10 +38,10 @@ func (t *visualMemorySaveTool) Parameters() json.RawMessage {
 }
 func (t *visualMemorySaveTool) Call(ctx context.Context, args json.RawMessage) (string, error) {
 	var p struct {
-		Label       string   `json:"label"`
-		Description string   `json:"description"`
-		UserID      string   `json:"user_id"`
-		Importance  *float64 `json:"importance"`
+		Label       string  `json:"label"`
+		Description string  `json:"description"`
+		UserID      string  `json:"user_id"`
+		Importance  float64 `json:"importance"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", err
@@ -52,12 +52,8 @@ func (t *visualMemorySaveTool) Call(ctx context.Context, args json.RawMessage) (
 	if len(t.sourceImageURLs) == 0 {
 		return "Visual memory requires an attached or replied-to image.", nil
 	}
-	importance := 0.5
-	if p.Importance != nil {
-		importance = *p.Importance
-	}
 
-	var saved, existing int
+	var saved int
 	var ids []string
 	for _, source := range t.sourceImageURLs {
 		contentType, data, err := parseDataURL(source)
@@ -73,19 +69,17 @@ func (t *visualMemorySaveTool) Call(ctx context.Context, args json.RawMessage) (
 			MessageID:   t.messageID,
 			ContentType: contentType,
 			Data:        data,
-			Importance:  importance,
+			Importance:  p.Importance,
 		})
 		if err != nil {
 			return "", err
 		}
 		ids = append(ids, result.ID)
-		if result.Status == memory.SaveStatusExists {
-			existing++
-		} else {
+		if result.Status != memory.SaveStatusExists {
 			saved++
 		}
 	}
-	if saved == 0 && existing > 0 {
+	if saved == 0 {
 		return fmt.Sprintf("Visual memory already exists (id: %s)", strings.Join(ids, ", ")), nil
 	}
 	return fmt.Sprintf("Visual memory saved (id: %s)", strings.Join(ids, ", ")), nil
@@ -143,9 +137,6 @@ func parseDataURL(value string) (string, []byte, error) {
 		return "", nil, fmt.Errorf("expected base64 data URL")
 	}
 	contentType := strings.TrimPrefix(strings.TrimSuffix(header, ";base64"), "data:")
-	if contentType == "" {
-		contentType = "image/jpeg"
-	}
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", nil, err

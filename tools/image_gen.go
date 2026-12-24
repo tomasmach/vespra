@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -50,7 +51,10 @@ type imageGenTool struct {
 	imageCalled *bool
 }
 
-const maxImageEditSourceURLs = 14
+const (
+	maxImageEditSourceURLs = 14
+	maxGeneratedImageBytes = 20 << 20
+)
 
 func (t *imageGenTool) Name() string { return ToolNameImageGen }
 func (t *imageGenTool) Description() string {
@@ -90,33 +94,19 @@ func (t *imageGenTool) Call(ctx context.Context, args json.RawMessage) (string, 
 	if p.Prompt == "" {
 		return "Error: prompt is required", nil
 	}
-	aspectRatio := p.AspectRatio
-	if aspectRatio == "" {
-		aspectRatio = legacyImageSizeToAspectRatio(p.ImageSize)
-	}
-	if aspectRatio == "" {
-		aspectRatio = "auto"
-	}
-	mode := p.Mode
-	if mode == "" {
-		mode = "generate"
-	}
+	aspectRatio := cmp.Or(p.AspectRatio, legacyImageSizeToAspectRatio(p.ImageSize), "auto")
+	mode := cmp.Or(p.Mode, "generate")
 	if mode != "generate" && mode != "edit" {
 		return "Error: mode must be either generate or edit", nil
 	}
 	sourceImageURLs := t.deps.SourceImageURLs
 	if len(p.ReferenceIDs) > 0 {
-		if t.deps.VisualStore == nil || t.deps.ServerID == "" {
-			return "Remembered image references are not available.", nil
-		}
 		referenceURLs, err := t.referenceImageDataURLs(ctx, p.ReferenceIDs)
 		if err != nil {
 			return fmt.Sprintf("Failed to load remembered image reference: %s", err), nil
 		}
 		sourceImageURLs = append(referenceURLs, sourceImageURLs...)
-		if mode == "generate" {
-			mode = "edit"
-		}
+		mode = "edit"
 	}
 	if len(sourceImageURLs) > maxImageEditSourceURLs {
 		sourceImageURLs = sourceImageURLs[:maxImageEditSourceURLs]
@@ -150,19 +140,12 @@ func (t *imageGenTool) referenceImageDataURLs(ctx context.Context, ids []string)
 		if err != nil {
 			return nil, fmt.Errorf("read visual memory %s: %w", id, err)
 		}
-		urls = append(urls, dataURL(row.ContentType, data))
+		urls = append(urls, fmt.Sprintf("data:%s;base64,%s", row.ContentType, base64.StdEncoding.EncodeToString(data)))
 	}
 	if len(urls) == 0 {
 		return nil, fmt.Errorf("no reference IDs provided")
 	}
 	return urls, nil
-}
-
-func dataURL(contentType string, data []byte) string {
-	if contentType == "" {
-		contentType = "image/jpeg"
-	}
-	return fmt.Sprintf("data:%s;base64,%s", contentType, base64.StdEncoding.EncodeToString(data))
 }
 
 func legacyImageSizeToAspectRatio(imageSize string) string {
@@ -183,16 +166,14 @@ func legacyImageSizeToAspectRatio(imageSize string) string {
 }
 
 type falRequest struct {
-	Prompt             string   `json:"prompt"`
-	NumImages          int      `json:"num_images"`
-	AspectRatio        string   `json:"aspect_ratio"`
-	OutputFormat       string   `json:"output_format"`
-	SafetyTolerance    string   `json:"safety_tolerance,omitempty"`
-	ImageURLs          []string `json:"image_urls,omitempty"`
-	Resolution         string   `json:"resolution"`
-	LimitGenerations   bool     `json:"limit_generations"`
-	EnableWebSearch    bool     `json:"enable_web_search,omitempty"`
-	EnableGoogleSearch bool     `json:"enable_google_search,omitempty"`
+	Prompt           string   `json:"prompt"`
+	NumImages        int      `json:"num_images"`
+	AspectRatio      string   `json:"aspect_ratio"`
+	OutputFormat     string   `json:"output_format"`
+	SafetyTolerance  string   `json:"safety_tolerance,omitempty"`
+	ImageURLs        []string `json:"image_urls,omitempty"`
+	Resolution       string   `json:"resolution"`
+	LimitGenerations bool     `json:"limit_generations"`
 }
 
 type falResponse struct {
@@ -234,14 +215,17 @@ func (e *falHTTPError) promptRefused() bool {
 		(strings.Contains(e.body, "content_policy_violation") || strings.Contains(e.body, "no_media_generated"))
 }
 
-var errFalResponseDecode = errors.New("could not parse response")
+var (
+	errFalResponseDecode = errors.New("could not parse response")
+	errImageRead         = errors.New("could not read image")
+)
 
 func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImageURLs []string) {
 	defer t.deps.ImageWg.Done()
 	defer t.deps.ImageRunning.Store(false)
 
 	model := t.deps.Model
-	if mode == "edit" && t.deps.EditModel != "" {
+	if mode == "edit" {
 		model = t.deps.EditModel
 	}
 	slog.Debug("image gen goroutine started", "prompt", prompt, "model", model, "mode", mode, "timeout", t.deps.TimeoutSeconds)
@@ -249,16 +233,12 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 	ctx, cancel := context.WithTimeout(t.deps.Ctx, time.Duration(t.deps.TimeoutSeconds)*time.Second)
 	defer cancel()
 
-	resolution := t.deps.Resolution
-	if resolution == "" {
-		resolution = "1K"
-	}
 	reqBody := falRequest{
 		Prompt:           prompt,
 		NumImages:        1,
 		AspectRatio:      aspectRatio,
 		OutputFormat:     "png",
-		Resolution:       resolution,
+		Resolution:       t.deps.Resolution,
 		LimitGenerations: true,
 	}
 	if mode == "edit" {
@@ -296,9 +276,7 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 		if errors.Is(err, errFalResponseDecode) {
 			message = "Failed to generate image: could not parse response."
 		}
-		if err := t.deps.SendText(message); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
-		}
+		t.notify(message)
 		return
 	}
 
@@ -307,61 +285,31 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 	if t.deps.SafetyChecker && (mode != "edit" || len(falResp.HasNSFWConcepts) > 0) {
 		if len(falResp.HasNSFWConcepts) == 0 {
 			slog.Warn("image gen safety check: has_nsfw_concepts absent, blocking image", "prompt", prompt)
-			if err := t.deps.SendText("The generated image could not be safety-checked and was not sent."); err != nil {
-				slog.Warn("image gen notify failed", "error", err)
-			}
+			t.notify("The generated image could not be safety-checked and was not sent.")
 			return
 		}
 		if falResp.HasNSFWConcepts[0] {
 			slog.Warn("image gen NSFW content blocked", "prompt", prompt)
-			if err := t.deps.SendText("The generated image was flagged as inappropriate and was not sent."); err != nil {
-				slog.Warn("image gen notify failed", "error", err)
-			}
+			t.notify("The generated image was flagged as inappropriate and was not sent.")
 			return
 		}
 	}
 
 	if len(falResp.Images) == 0 || falResp.Images[0].URL == "" {
 		slog.Error("image gen returned no images", "prompt", prompt)
-		if err := t.deps.SendText("Failed to generate image: no image was returned."); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
-		}
+		t.notify("Failed to generate image: no image was returned.")
 		return
 	}
 
 	// Download the image immediately (fal.ai URLs expire).
-	imgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, falResp.Images[0].URL, nil)
-	if err != nil {
-		slog.Error("image download request error", "error", err)
-		if err := t.deps.SendText("Failed to download generated image."); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
-		}
-		return
-	}
-	imgResp, err := http.DefaultClient.Do(imgReq)
+	imgData, err := downloadImage(ctx, falResp.Images[0].URL)
 	if err != nil {
 		slog.Error("image download failed", "error", err)
-		if err := t.deps.SendText("Failed to download generated image."); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
+		message := "Failed to download generated image."
+		if errors.Is(err, errImageRead) {
+			message = "Failed to read generated image."
 		}
-		return
-	}
-	defer imgResp.Body.Close()
-
-	if imgResp.StatusCode != http.StatusOK {
-		slog.Error("image download HTTP error", "status", imgResp.StatusCode)
-		if err := t.deps.SendText("Failed to download generated image."); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
-		}
-		return
-	}
-
-	imgData, err := io.ReadAll(io.LimitReader(imgResp.Body, 20*1024*1024)) // 20 MB max
-	if err != nil {
-		slog.Error("image read error", "error", err)
-		if err := t.deps.SendText("Failed to read generated image."); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
-		}
+		t.notify(message)
 		return
 	}
 
@@ -375,12 +323,36 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 	slog.Debug("image gen sending to Discord", "filename", filename, "size", len(imgData))
 	if err := t.deps.SendImage(filename, bytes.NewReader(imgData), ""); err != nil {
 		slog.Error("image send to Discord failed", "error", err)
-		if err := t.deps.SendText("Failed to send the generated image."); err != nil {
-			slog.Warn("image gen notify failed", "error", err)
-		}
+		t.notify("Failed to send the generated image.")
 	} else {
 		slog.Info("image gen completed successfully", "prompt", prompt, "size", len(imgData))
 	}
+}
+
+func (t *imageGenTool) notify(message string) {
+	if err := t.deps.SendText(message); err != nil {
+		slog.Warn("image gen notify failed", "error", err)
+	}
+}
+
+func downloadImage(ctx context.Context, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxGeneratedImageBytes))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errImageRead, err)
+	}
+	return data, nil
 }
 
 func (t *imageGenTool) requestImage(ctx context.Context, model string, body any) (falResponse, error) {
@@ -388,11 +360,7 @@ func (t *imageGenTool) requestImage(ctx context.Context, model string, body any)
 	if err != nil {
 		return falResponse{}, err
 	}
-	baseURL := t.deps.BaseURL
-	if baseURL == "" {
-		baseURL = "https://fal.run"
-	}
-	url := fmt.Sprintf("%s/%s", baseURL, model)
+	url := fmt.Sprintf("%s/%s", cmp.Or(t.deps.BaseURL, "https://fal.run"), model)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return falResponse{}, err
