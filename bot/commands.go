@@ -325,8 +325,8 @@ func (b *Bot) handleMemory(s *discordgo.Session, i *discordgo.InteractionCreate)
 		result := fmt.Sprintf("**Found %d memories** (showing %d)\n", total, len(rows))
 		for _, row := range rows {
 			content := row.Content
-			if len(content) > 100 {
-				content = content[:100] + "…"
+			if runes := []rune(content); len(runes) > 100 {
+				content = string(runes[:100]) + "…"
 			}
 			result += fmt.Sprintf("\n> [%s] %s", row.ID, content)
 		}
