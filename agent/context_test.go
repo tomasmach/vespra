@@ -425,6 +425,27 @@ func TestScheduledTurnLeavesQueuedMessagesToTheirOwnTurn(t *testing.T) {
 	}
 }
 
+// Image generation can outlast the idle timeout, and the router keeps sending
+// messages to the agent until it ends.
+func TestMessageAfterTheIdleTimeoutIsAnswered(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, `{"role":"assistant","content":"Ahoj."}`)
+	a.cfgStore.Get().Agent.CoalesceDisabled = true
+	a.imageRunning.Store(true)
+	stopped := make(chan struct{})
+	go func() {
+		a.run(context.Background(), context.Background())
+		close(stopped)
+	}()
+	time.Sleep(50 * time.Millisecond) // the test config has no idle timeout, so it expires at once
+	a.msgCh <- queuedMessage{MessageCreate: guildMsg("100", "u1", "roytak", "ahoj", time.Time{}), arrivedAt: time.Now()}
+	a.imageRunning.Store(false)
+	<-stopped
+
+	if len(rec.requests) != 1 {
+		t.Errorf("%d chat requests, want 1 for the message that came after the idle timeout", len(rec.requests))
+	}
+}
+
 // The answer to a web search stays in history so a follow-up question finds
 // it; the raw search results do not.
 func TestWebSearchAnswerStaysInHistory(t *testing.T) {

@@ -31,7 +31,7 @@ Change one of these only when the task asks for it, and update the line here in 
 
 ### Conversation and history
 
-- One goroutine per active Discord channel; idle timeout after `IdleTimeoutMinutes`, put off while a memory extraction is still running
+- One goroutine per active Discord channel; idle timeout after `IdleTimeoutMinutes`, put off while messages or tasks wait, or a memory extraction, web search or image generation is still running
 - Threads are treated as independent channels; a thread without its own override inherits its parent channel's response mode (forum posts are threads too)
 - Conversation history is in-memory only (not persisted across restarts)
 - At the start of every turn the agent loads from Discord the channel messages its history does not cover yet (up to `history_backfill_limit`) and adds them as lines, so a turn in a `mention` channel knows what people said since the bot's last turn. A message nobody addressed to the bot costs no LLM or Discord call, and the lines carry the text as it stands at the start of the turn, without messages deleted since. Messages from other bots and from ignored users are left out

@@ -866,13 +866,10 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			resetIdleTimer()
 
 		case <-idleTimer.C:
-			if a.extractionRunning.Load() {
+			if len(coalesceBuffer) > 0 || ctx.Err() != nil || a.hasWork() {
 				idleTimer.Reset(idleTimeout)
 				continue
 			}
-			drainCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			flush(drainCtx)
 			a.logger.Info("channel agent idle timeout")
 			return
 
@@ -900,6 +897,15 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			return
 		}
 	}
+}
+
+// hasWork reports whether something waits in a queue or runs in the background.
+// The router keeps handing messages to an agent until run has waited for its
+// background work, so stopping before that work ends would lose them.
+func (a *ChannelAgent) hasWork() bool {
+	running := a.extractionRunning.Load() || a.searchRunning.Load() || a.imageRunning.Load()
+	// A search puts its result in the queue before it stops running, so the queues are read last.
+	return running || len(a.msgCh)+len(a.waitingCh)+len(a.taskCh)+len(a.internalCh) > 0
 }
 
 // newerID reports whether Discord message ID id is newer than than. IDs are
