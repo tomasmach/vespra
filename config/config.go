@@ -205,7 +205,6 @@ func Load(path string) (*Config, error) {
 		}
 	}
 
-	// Apply defaults
 	if cfg.Web.Addr == "" {
 		cfg.Web.Addr = ":8080"
 	}
@@ -282,7 +281,6 @@ func Load(path string) (*Config, error) {
 		cfg.Response.DefaultMode = ModeSmart
 	}
 
-	// Validate required fields
 	if cfg.Bot.Token == "" {
 		return nil, fmt.Errorf("bot.token is required")
 	}
@@ -290,7 +288,6 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("llm.explabs_key (or EXPLABS_API_KEY), llm.glm_key, or llm.fireworks_key is required")
 	}
 
-	// Validate response mode values
 	if !ValidModes[cfg.Response.DefaultMode] {
 		return nil, fmt.Errorf("response.default_mode %q is invalid (must be smart, mention, all, or none)", cfg.Response.DefaultMode)
 	}
@@ -398,14 +395,21 @@ func (s *Store) Reload() (*Config, error) {
 	return cfg, nil
 }
 
+// AgentByServerID returns the agent configured for a server, or nil if there is none.
+func (cfg *Config) AgentByServerID(serverID string) *AgentConfig {
+	for i := range cfg.Agents {
+		if cfg.Agents[i].ServerID == serverID {
+			return &cfg.Agents[i]
+		}
+	}
+	return nil
+}
+
 // ResolveResponseMode returns the effective response mode for a server/channel pair.
 // parentID is the parent channel of a thread or forum post, empty otherwise.
 // Priority: channel-level > parent channel-level > agent-level > global default.
 func (cfg *Config) ResolveResponseMode(serverID, channelID, parentID string) string {
-	for _, agent := range cfg.Agents {
-		if agent.ServerID != serverID {
-			continue
-		}
+	if agent := cfg.AgentByServerID(serverID); agent != nil {
 		for _, id := range []string{channelID, parentID} {
 			if id == "" {
 				continue
@@ -419,7 +423,6 @@ func (cfg *Config) ResolveResponseMode(serverID, channelID, parentID string) str
 		if agent.ResponseMode != "" {
 			return agent.ResponseMode
 		}
-		break
 	}
 	return cfg.Response.DefaultMode
 }
@@ -427,10 +430,7 @@ func (cfg *Config) ResolveResponseMode(serverID, channelID, parentID string) str
 // ResolveLanguage returns the configured language for a server.
 // Priority: agent-level > "" (no language override).
 func (cfg *Config) ResolveLanguage(serverID, channelID string) string {
-	for _, agent := range cfg.Agents {
-		if agent.ServerID != serverID {
-			continue
-		}
+	if agent := cfg.AgentByServerID(serverID); agent != nil {
 		return agent.Language
 	}
 	return ""

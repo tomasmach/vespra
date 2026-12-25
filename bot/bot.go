@@ -2,7 +2,6 @@
 package bot
 
 import (
-	"log/slog"
 	"sync"
 
 	"github.com/bwmarrin/discordgo"
@@ -77,7 +76,7 @@ func (b *Bot) SetOps(ops AgentOps) {
 // are skipped, and already-registered guilds are skipped to avoid redundant API calls
 // on reconnect (command definitions are static so BulkOverwrite need not be repeated).
 func (b *Bot) onGuildCreate(s *discordgo.Session, g *discordgo.GuildCreate) {
-	if b.ops == nil || g.Unavailable {
+	if g.Unavailable {
 		return
 	}
 	if _, loaded := b.registeredGuilds.LoadOrStore(g.ID, struct{}{}); loaded {
@@ -86,18 +85,12 @@ func (b *Bot) onGuildCreate(s *discordgo.Session, g *discordgo.GuildCreate) {
 	RegisterCommands(s, g.ID)
 }
 
-// onInteractionCreate dispatches incoming interactions to the appropriate handler.
 func (b *Bot) onInteractionCreate(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	if b.ops == nil {
-		return
-	}
 	switch i.Type {
 	case discordgo.InteractionApplicationCommand:
 		b.handleSlashCommand(s, i)
 	case discordgo.InteractionMessageComponent:
-		if b.wizard != nil {
-			b.wizard.handleComponent(s, i)
-		}
+		b.wizard.handleComponent(s, i)
 	}
 }
 
@@ -111,7 +104,6 @@ func (b *Bot) Stop() error {
 	return b.session.Close()
 }
 
-// onMessageCreate handles incoming Discord messages.
 func (b *Bot) onMessageCreate(s *discordgo.Session, msg *discordgo.MessageCreate) {
 	if msg.Author == nil {
 		return
@@ -123,17 +115,13 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, msg *discordgo.MessageCreate
 	if msg.Type != discordgo.MessageTypeDefault && msg.Type != discordgo.MessageTypeReply {
 		return
 	}
-	if b.router == nil {
-		slog.Warn("message received but router not set, dropping", "channel_id", msg.ChannelID)
-		return
-	}
 	b.router.Route(msg)
 }
 
 // onMessageReactionAdd hands reactions to the router, which keeps only those
 // from people on this bot's own messages.
 func (b *Bot) onMessageReactionAdd(s *discordgo.Session, r *discordgo.MessageReactionAdd) {
-	if r.MessageReaction == nil || r.UserID == s.State.User.ID || b.router == nil {
+	if r.MessageReaction == nil || r.UserID == s.State.User.ID {
 		return
 	}
 	b.router.RouteReaction(s, r)

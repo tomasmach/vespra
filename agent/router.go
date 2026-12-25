@@ -156,7 +156,6 @@ func (r *Router) Route(msg *discordgo.MessageCreate) {
 		}
 	}
 
-	// Check manual ignore list.
 	if resources.Config != nil && slices.Contains(resources.Config.IgnoreUsers, msg.Author.ID) {
 		return
 	}
@@ -349,37 +348,30 @@ func (r *Router) tryHotLoad(serverID string) *AgentResources {
 	cfg := r.cfgStore.Get()
 
 	if strings.HasPrefix(serverID, "DM:") {
-		if r.dmMemory == nil {
-			slog.Error("DM memory store not initialized", "server_id", serverID)
-			return nil
-		}
 		res := &AgentResources{Config: &config.AgentConfig{}, Memory: r.dmMemory, Session: r.defaultSession}
 		r.agentsByServerID[serverID] = res
 		slog.Info("created DM agent resources", "server_id", serverID)
 		return res
 	}
 
-	for i := range cfg.Agents {
-		a := &cfg.Agents[i]
-		if a.ServerID != serverID {
-			continue
-		}
-		session := r.sessionFor(a)
-		if session == nil && a.Token != "" {
-			slog.Warn("agent has custom token and was added after startup; restart required", "agent", a.ID)
-			return nil
-		}
-		mem, err := r.memoryStore(a.ResolveDBPath(cfg.Memory.DBPath))
-		if err != nil {
-			slog.Error("failed to hot-load memory store for agent", "agent", a.ID, "error", err)
-			return nil
-		}
-		res := &AgentResources{Config: a, Memory: mem, Session: session}
-		r.agentsByServerID[serverID] = res
-		slog.Info("hot-loaded agent from config", "agent", a.ID, "server_id", serverID)
-		return res
+	a := cfg.AgentByServerID(serverID)
+	if a == nil {
+		return nil
 	}
-	return nil
+	session := r.sessionFor(a)
+	if session == nil && a.Token != "" {
+		slog.Warn("agent has custom token and was added after startup; restart required", "agent", a.ID)
+		return nil
+	}
+	mem, err := r.memoryStore(a.ResolveDBPath(cfg.Memory.DBPath))
+	if err != nil {
+		slog.Error("failed to hot-load memory store for agent", "agent", a.ID, "error", err)
+		return nil
+	}
+	res := &AgentResources{Config: a, Memory: mem, Session: session}
+	r.agentsByServerID[serverID] = res
+	slog.Info("hot-loaded agent from config", "agent", a.ID, "server_id", serverID)
+	return res
 }
 
 // UnloadAgent removes an agent from the in-memory cache. The next message to
@@ -443,7 +435,6 @@ func (r *Router) checkSpam(serverID, userID string, count bool) (blocked bool, j
 		return false, false
 	}
 
-	// Trim timestamps outside the window.
 	cutoff := now.Add(-spamWindow)
 	i := 0
 	for i < len(rec.timestamps) && rec.timestamps[i].Before(cutoff) {

@@ -63,9 +63,15 @@ func main() {
 
 	llmClient := llm.New(cfgStore)
 
-	// Build per-agent resources
+	// The default bot serves DMs and agents without their own token.
+	defaultBot, err := bot.New(cfg.Bot.Token)
+	if err != nil {
+		slog.Error("failed to create default bot", "error", err)
+		os.Exit(1)
+	}
+
 	agentsByServerID := make(map[string]*agent.AgentResources, len(cfg.Agents))
-	var customBots []*bot.Bot // bots with their own tokens (need separate stop)
+	bots := []*bot.Bot{defaultBot}
 
 	for i := range cfg.Agents {
 		agentCfg := &cfg.Agents[i]
@@ -76,38 +82,25 @@ func main() {
 			os.Exit(1)
 		}
 
-		agentsByServerID[agentCfg.ServerID] = &agent.AgentResources{
-			Config:  agentCfg,
-			Memory:  mem,
-			Session: nil, // filled in below
-		}
-
+		session := defaultBot.Session()
 		if agentCfg.Token != "" {
 			b, err := bot.New(agentCfg.Token)
 			if err != nil {
 				slog.Error("failed to create bot for agent", "agent", agentCfg.ID, "error", err)
 				os.Exit(1)
 			}
-			customBots = append(customBots, b)
-			agentsByServerID[agentCfg.ServerID].Session = b.Session()
+			bots = append(bots, b)
+			session = b.Session()
+		}
+
+		agentsByServerID[agentCfg.ServerID] = &agent.AgentResources{
+			Config:  agentCfg,
+			Memory:  mem,
+			Session: session,
 		}
 	}
 
 	slog.Info("agents initialized", "count", len(agentsByServerID))
-
-	// Start default bot (handles DMs + agents without custom tokens)
-	defaultBot, err := bot.New(cfg.Bot.Token)
-	if err != nil {
-		slog.Error("failed to create default bot", "error", err)
-		os.Exit(1)
-	}
-
-	// Fill nil sessions with the default bot's session
-	for serverID, res := range agentsByServerID {
-		if res.Session == nil {
-			agentsByServerID[serverID].Session = defaultBot.Session()
-		}
-	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -122,9 +115,7 @@ func main() {
 
 	router.SetScheduleStore(scheduleStore)
 
-	// Wire router to all bots
-	defaultBot.SetRouter(router)
-	for _, b := range customBots {
+	for _, b := range bots {
 		b.SetRouter(router)
 	}
 
@@ -132,27 +123,17 @@ func main() {
 	// events (which fire during session.Open) can register slash commands.
 	webAddr := cfgStore.Get().Web.Addr
 	webServer := web.New(webAddr, cfgStore, cfgPath, router, ls)
-	defaultBot.SetOps(webServer)
-	for _, b := range customBots {
+	for _, b := range bots {
 		b.SetOps(webServer)
 	}
 
-	// Start all bots
-	if err := defaultBot.Start(); err != nil {
-		slog.Error("failed to start default bot", "error", err)
-		os.Exit(1)
-	}
-	slog.Info("default bot started")
-
-	for _, b := range customBots {
+	for _, b := range bots {
 		if err := b.Start(); err != nil {
-			slog.Error("failed to start custom bot", "error", err)
+			slog.Error("failed to start bot", "error", err)
 			os.Exit(1)
 		}
 	}
-	if len(customBots) > 0 {
-		slog.Info("custom bots started", "count", len(customBots))
-	}
+	slog.Info("bots started", "count", len(bots))
 
 	schedulerCtx, schedulerCancel := context.WithCancel(ctx)
 	defer schedulerCancel()
@@ -181,7 +162,7 @@ func main() {
 	defer shutCancel()
 	_ = webServer.Shutdown(shutCtx)
 	var stopping sync.WaitGroup
-	for _, b := range append(customBots, defaultBot) {
+	for _, b := range bots {
 		stopping.Add(1)
 		go func() {
 			defer stopping.Done()
@@ -204,14 +185,7 @@ func main() {
 
 func setupLogger(level, format string, ls *logstore.Store) {
 	var l slog.Level
-	switch level {
-	case "debug":
-		l = slog.LevelDebug
-	case "warn":
-		l = slog.LevelWarn
-	case "error":
-		l = slog.LevelError
-	default:
+	if err := l.UnmarshalText([]byte(level)); err != nil {
 		l = slog.LevelInfo
 	}
 	opts := &slog.HandlerOptions{Level: l}
@@ -221,8 +195,6 @@ func setupLogger(level, format string, ls *logstore.Store) {
 	} else {
 		h = slog.NewTextHandler(os.Stderr, opts)
 	}
-	if ls != nil {
-		h = logstore.NewHandler(h, ls)
-	}
+	h = logstore.NewHandler(h, ls)
 	slog.SetDefault(slog.New(h))
 }

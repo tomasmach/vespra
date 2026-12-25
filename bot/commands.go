@@ -13,7 +13,7 @@ import (
 	"github.com/tomasmach/vespra/memory"
 )
 
-var manageGuildPerm = int64(discordgo.PermissionManageServer)
+var manageGuildPerm = int64(discordgo.PermissionManageGuild)
 
 // parentChannelTypes are the channels the setup wizard offers. Threads and
 // forum posts without their own override inherit the override of their parent.
@@ -30,7 +30,6 @@ var overrideChannelTypes = append(slices.Clone(parentChannelTypes),
 	discordgo.ChannelTypeGuildNewsThread,
 )
 
-// modechoices are the valid response mode values shared across commands.
 var modeChoices = []*discordgo.ApplicationCommandOptionChoice{
 	{Name: "smart", Value: config.ModeSmart},
 	{Name: "mention", Value: config.ModeMention},
@@ -38,7 +37,6 @@ var modeChoices = []*discordgo.ApplicationCommandOptionChoice{
 	{Name: "none", Value: config.ModeNone},
 }
 
-// commandDefinitions is the full set of slash commands registered for each guild.
 var commandDefinitions = []*discordgo.ApplicationCommand{
 	{
 		Name:                     "init",
@@ -178,7 +176,6 @@ func respondEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, cont
 	})
 }
 
-// subcommandData extracts the subcommand name and its options from an interaction.
 func subcommandData(i *discordgo.InteractionCreate) (string, []*discordgo.ApplicationCommandInteractionDataOption) {
 	data := i.ApplicationCommandData()
 	if len(data.Options) > 0 && data.Options[0].Type == discordgo.ApplicationCommandOptionSubCommand {
@@ -187,11 +184,10 @@ func subcommandData(i *discordgo.InteractionCreate) (string, []*discordgo.Applic
 	return "", nil
 }
 
-// handleSlashCommand dispatches an ApplicationCommand interaction to the correct handler.
 func (b *Bot) handleSlashCommand(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	switch i.ApplicationCommandData().Name {
 	case "init":
-		b.handleInit(s, i)
+		b.wizard.startInit(s, i)
 	case "mode":
 		b.handleMode(s, i)
 	case "channel":
@@ -205,10 +201,6 @@ func (b *Bot) handleSlashCommand(s *discordgo.Session, i *discordgo.InteractionC
 	case "restart":
 		b.handleRestart(s, i)
 	}
-}
-
-func (b *Bot) handleInit(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	b.wizard.startInit(s, i)
 }
 
 func (b *Bot) handleMode(s *discordgo.Session, i *discordgo.InteractionCreate) {
@@ -239,12 +231,7 @@ func (b *Bot) handleChannel(s *discordgo.Session, i *discordgo.InteractionCreate
 		}
 		respondEphemeral(s, i, fmt.Sprintf("Channel <#%s> mode set to **%s**.", channelID, mode))
 	case "remove":
-		var channelID string
-		for _, opt := range opts {
-			if opt.Name == "channel" {
-				channelID = opt.ChannelValue(s).ID
-			}
-		}
+		channelID := opts[0].ChannelValue(s).ID
 		if err := b.ops.UpdateAgentChannel(i.GuildID, channelID, ""); err != nil {
 			respondEphemeral(s, i, fmt.Sprintf("Failed to remove channel override: %v", err))
 			return
@@ -267,64 +254,48 @@ func (b *Bot) handleLanguage(s *discordgo.Session, i *discordgo.InteractionCreat
 }
 
 func (b *Bot) handleStatus(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	cfg := b.ops.CfgStore().Get()
-
-	var found bool
-	for _, a := range cfg.Agents {
-		if a.ServerID != i.GuildID {
-			continue
-		}
-		found = true
-
-		mode := a.ResponseMode
-		if mode == "" {
-			mode = "not configured"
-		}
-		lang := a.Language
-		if lang == "" {
-			lang = "default"
-		}
-
-		var channelLines string
-		if len(a.Channels) == 0 {
-			channelLines = "none"
-		} else {
-			for _, ch := range a.Channels {
-				channelLines += fmt.Sprintf("\n  <#%s> (%s)", ch.ID, ch.ResponseMode)
-			}
-		}
-
-		msg := fmt.Sprintf("**Vespra Configuration**\nResponse mode: %s\nLanguage: %s\nChannels: %s",
-			mode, lang, channelLines)
-		respondEphemeral(s, i, msg)
-		break
-	}
-
-	if !found {
+	a := b.ops.CfgStore().Get().AgentByServerID(i.GuildID)
+	if a == nil {
 		respondEphemeral(s, i, "This server is not configured yet. Run `/init` to get started.")
+		return
 	}
+
+	mode := a.ResponseMode
+	if mode == "" {
+		mode = "not configured"
+	}
+	lang := a.Language
+	if lang == "" {
+		lang = "default"
+	}
+
+	var channelLines string
+	if len(a.Channels) == 0 {
+		channelLines = "none"
+	} else {
+		for _, ch := range a.Channels {
+			channelLines += fmt.Sprintf("\n  <#%s> (%s)", ch.ID, ch.ResponseMode)
+		}
+	}
+
+	msg := fmt.Sprintf("**Vespra Configuration**\nResponse mode: %s\nLanguage: %s\nChannels: %s",
+		mode, lang, channelLines)
+	respondEphemeral(s, i, msg)
 }
 
 func (b *Bot) handleMemory(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	mem := b.router.MemoryForServer(i.GuildID)
+	if mem == nil {
+		respondEphemeral(s, i, "This server has no memory store.")
+		return
+	}
+
 	sub, opts := subcommandData(i)
 	switch sub {
 	case "search":
-		var query string
-		for _, opt := range opts {
-			if opt.Name == "query" {
-				query = opt.StringValue()
-			}
-		}
-
-		mem := b.router.MemoryForServer(i.GuildID)
-		if mem == nil {
-			respondEphemeral(s, i, "This server has no memory store.")
-			return
-		}
-
 		rows, total, err := mem.List(context.Background(), memory.ListOptions{
 			ServerID: i.GuildID,
-			Query:    query,
+			Query:    opts[0].StringValue(),
 			Limit:    10,
 		})
 		if err != nil {
@@ -347,19 +318,7 @@ func (b *Bot) handleMemory(s *discordgo.Session, i *discordgo.InteractionCreate)
 		respondEphemeral(s, i, result)
 
 	case "forget":
-		var id string
-		for _, opt := range opts {
-			if opt.Name == "id" {
-				id = opt.StringValue()
-			}
-		}
-
-		mem := b.router.MemoryForServer(i.GuildID)
-		if mem == nil {
-			respondEphemeral(s, i, "This server has no memory store.")
-			return
-		}
-
+		id := opts[0].StringValue()
 		if err := mem.Forget(context.Background(), i.GuildID, id); err != nil {
 			if errors.Is(err, memory.ErrMemoryNotFound) {
 				respondEphemeral(s, i, "Memory not found.")

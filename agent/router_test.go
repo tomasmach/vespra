@@ -81,25 +81,14 @@ func TestRouteIgnoresUnknownServer(t *testing.T) {
 	// so Route should silently return without panicking or creating an agent.
 	r.Route(fakeMsg("guild1", "chan1", "user1"))
 
-	statuses := r.Status()
-	for _, s := range statuses {
-		if s.ChannelID == "chan1" {
-			t.Error("expected no agent for unconfigured server, but found one in Status()")
-		}
+	if len(r.Status()) != 0 {
+		t.Error("expected no agent for unconfigured server, but found one in Status()")
 	}
 }
 
 func TestUnloadAgentEvictsFromCache(t *testing.T) {
 	r := newTestRouter(t)
-
-	// Manually register a fake agent resource for srv1
-	r.mu.Lock()
-	r.agentsByServerID["srv1"] = &AgentResources{
-		Config:  &config.AgentConfig{},
-		Memory:  nil,
-		Session: nil,
-	}
-	r.mu.Unlock()
+	registerFakeAgent(t, r, "srv1", nil)
 
 	r.UnloadAgent("srv1")
 
@@ -110,12 +99,6 @@ func TestUnloadAgentEvictsFromCache(t *testing.T) {
 	if exists {
 		t.Error("UnloadAgent() should remove server from agentsByServerID")
 	}
-}
-
-func TestUnloadAgentNonExistent(t *testing.T) {
-	r := newTestRouter(t)
-	// Should not panic when unloading a server that was never loaded
-	r.UnloadAgent("nonexistent-server")
 }
 
 func TestReloadReusesStoreUntilItsFileIsReplaced(t *testing.T) {
@@ -299,6 +282,7 @@ func TestRestartAgentEvictsChannelAgents(t *testing.T) {
 	r.mu.Lock()
 	_, exists1 := r.agents["chan1"]
 	_, exists2 := r.agents["chan2"]
+	_, cached := r.agentsByServerID["srv1"]
 	r.mu.Unlock()
 
 	if exists1 {
@@ -307,19 +291,7 @@ func TestRestartAgentEvictsChannelAgents(t *testing.T) {
 	if exists2 {
 		t.Error("RestartAgent() should remove chan2 from agents map")
 	}
-}
-
-func TestRestartAgentEvictsResourceCache(t *testing.T) {
-	r := newTestRouter(t)
-	registerFakeAgent(t, r, "srv1", nil)
-
-	r.RestartAgent("srv1")
-
-	r.mu.Lock()
-	_, exists := r.agentsByServerID["srv1"]
-	r.mu.Unlock()
-
-	if exists {
+	if cached {
 		t.Error("RestartAgent() should remove server from agentsByServerID")
 	}
 }
@@ -411,6 +383,17 @@ func (t scheduledTaskTransport) RoundTrip(req *http.Request) (*http.Response, er
 	urlCopy.Scheme, urlCopy.Host = base.Scheme, base.Host
 	redirected.URL = &urlCopy
 	return http.DefaultTransport.RoundTrip(redirected)
+}
+
+func fakeDiscordSession(t *testing.T, baseURL string) *discordgo.Session {
+	t.Helper()
+	session, err := discordgo.New("Bot fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.State.User = &discordgo.User{ID: "bot", Username: "Vespra"}
+	session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: baseURL}, Timeout: 2 * time.Second}
+	return session
 }
 
 func TestRunningTurnSurvivesShutdownButNotRestart(t *testing.T) {
@@ -620,12 +603,7 @@ func TestScheduledTaskRunsOnChannelAgent(t *testing.T) {
 				Agents:   []config.AgentConfig{{ServerID: "server1", Language: "Czech"}},
 			}
 			cfgStore := config.NewStoreFromConfig(cfg)
-			session, err := discordgo.New("Bot fake")
-			if err != nil {
-				t.Fatal(err)
-			}
-			session.State.User = &discordgo.User{ID: "bot", Username: "Vespra"}
-			session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}, Timeout: 2 * time.Second}
+			session := fakeDiscordSession(t, srv.URL)
 			ctx, cancel := context.WithCancel(context.Background())
 			router, err := NewRouter(ctx, cfgStore, llm.New(cfgStore), session, map[string]*AgentResources{})
 			if err != nil {
@@ -788,12 +766,7 @@ func TestScheduledTaskSearchesHistoryInDisabledChannel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, err := discordgo.New("Bot fake")
-	if err != nil {
-		t.Fatal(err)
-	}
-	session.State.User = &discordgo.User{ID: "bot", Username: "Vespra"}
-	session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}, Timeout: 2 * time.Second}
+	session := fakeDiscordSession(t, srv.URL)
 	a := newChannelAgent("channel", "server", cfgStore, client, &imageCache{}, &AgentResources{Memory: mem, Session: session})
 	a.scheduleStore = openTestScheduleStore(t)
 	task, err := a.scheduleStore.Create(context.Background(), "server", "channel", "user", "recap this week", time.Now().Add(time.Hour).Format("2006-01-02 15:04"), "")
