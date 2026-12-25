@@ -90,6 +90,11 @@ func sanitizeHistory(msgs []llm.Message) []llm.Message {
 	return out
 }
 
+type queuedMessage struct {
+	*discordgo.MessageCreate
+	arrivedAt time.Time
+}
+
 // ChannelAgent is a per-channel conversation goroutine.
 type ChannelAgent struct {
 	channelID string
@@ -119,8 +124,8 @@ type ChannelAgent struct {
 
 	lastSeenID string // newest channel message history already covers; catchUp loads what came after it
 
-	ctx        context.Context               // for background work of a turn; set at the start of run()
-	msgCh      chan *discordgo.MessageCreate // buffered 100
+	ctx        context.Context    // for background work of a turn; set at the start of run()
+	msgCh      chan queuedMessage // buffered 100
 	taskCh     chan schedule.Task
 	internalCh chan string        // buffered; receives system messages (e.g., web search results)
 	reactionCh chan reactionNote  // buffered; reactions to the bot's messages, recorded without a reply
@@ -689,7 +694,7 @@ func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClie
 		images:     images,
 		resources:  resources,
 		soulText:   soul.Load(cfgStore.Get(), serverID),
-		msgCh:      make(chan *discordgo.MessageCreate, 100),
+		msgCh:      make(chan queuedMessage, 100),
 		internalCh: make(chan string, 10),
 		reactionCh: make(chan reactionNote, 100),
 		taskCh:     make(chan schedule.Task, 100),
@@ -739,6 +744,11 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 		coalesceBuffer []*discordgo.MessageCreate
 		debounceTimer  *time.Timer
 		deadlineTimer  *time.Timer
+		// An answer that skipped time already waited in the queue ends sooner.
+		// The maximum wait of the messages after it still counts from when that
+		// answer would have ended, or it would cut a quick series in two.
+		maxWaitFrom time.Time
+		fullWaitEnd time.Time // debounce end counted from when the last message was read
 	)
 
 	stopTimer := func(t *time.Timer) {
@@ -789,13 +799,20 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			cfg := a.cfgStore.Get()
 			if cfg.Agent.CoalesceDisabled {
 				a.recordPendingReactions()
-				a.handleMessage(turnCtx, msg)
+				a.handleMessage(turnCtx, msg.MessageCreate)
 			} else {
-				coalesceBuffer = append(coalesceBuffer, msg)
+				coalesceBuffer = append(coalesceBuffer, msg.MessageCreate)
 				stopTimer(debounceTimer)
-				debounceTimer = time.NewTimer(time.Duration(cfg.Agent.CoalesceDebounceMs) * time.Millisecond)
+				debounce := time.Duration(cfg.Agent.CoalesceDebounceMs) * time.Millisecond
+				debounceTimer = time.NewTimer(time.Until(msg.arrivedAt.Add(debounce)))
+				readAt := time.Now()
+				fullWaitEnd = readAt.Add(debounce)
+				if readAt.Before(maxWaitFrom) {
+					readAt = maxWaitFrom
+				}
 				if deadlineTimer == nil {
-					deadlineTimer = time.NewTimer(time.Duration(cfg.Agent.CoalesceMaxWaitMs) * time.Millisecond)
+					maxWait := time.Duration(cfg.Agent.CoalesceMaxWaitMs) * time.Millisecond
+					deadlineTimer = time.NewTimer(time.Until(readAt.Add(maxWait)))
 				}
 			}
 
@@ -825,7 +842,14 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			a.history = recordReaction(a.history, note, a.cfgStore.Get().Agent.HistoryLimit)
 
 		case <-timerC(debounceTimer):
+			moreQueued := len(a.msgCh) > 0
+			stopping := ctx.Err() != nil
+			if moreQueued || stopping {
+				continue
+			}
+			skipped := time.Until(fullWaitEnd)
 			flush(turnCtx)
+			maxWaitFrom = time.Now().Add(skipped)
 			resetIdleTimer()
 
 		case <-timerC(deadlineTimer):
@@ -853,7 +877,7 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			n := len(a.msgCh)
 			for i := 0; i < n; i++ {
 				msg := <-a.msgCh
-				a.handleMessage(drainCtx, msg)
+				a.handleMessage(drainCtx, msg.MessageCreate)
 			}
 			a.searchWg.Wait()
 			for turnCtx.Err() == nil && len(a.internalCh) > 0 {

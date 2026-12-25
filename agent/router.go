@@ -185,9 +185,10 @@ func (r *Router) Route(s *discordgo.Session, msg *discordgo.MessageCreate) {
 		return
 	}
 
+	queued := queuedMessage{MessageCreate: msg, arrivedAt: time.Now()}
 	if agent, ok := r.agents[channelID]; ok {
 		select {
-		case agent.msgCh <- msg:
+		case agent.msgCh <- queued:
 			return
 		default:
 			// buffer full or agent gone — respawn
@@ -195,7 +196,7 @@ func (r *Router) Route(s *discordgo.Session, msg *discordgo.MessageCreate) {
 			delete(r.agents, channelID)
 		}
 	}
-	r.channelAgent(channelID, serverID, resources).msgCh <- msg // guaranteed to succeed (buffer just created, size 100)
+	r.channelAgent(channelID, serverID, resources).msgCh <- queued // guaranteed to succeed (buffer just created, size 100)
 }
 
 // RouteReaction records a reaction to one of the bot's own messages in the
