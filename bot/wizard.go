@@ -122,6 +122,13 @@ func (w *wizardHandler) handleComponent(s *discordgo.Session, i *discordgo.Inter
 	}
 	w.mu.Unlock()
 
+	// A step past the mode choice in a session without a mode comes from the
+	// message of an earlier /init.
+	if state.mode == "" && customID != "vespra:init:mode" {
+		respondEphemeralUpdate(s, i, "Your setup wizard expired. Run `/init` again.")
+		return
+	}
+
 	switch customID {
 	case "vespra:init:mode":
 		w.handleModeSelect(s, i, state)
