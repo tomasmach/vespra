@@ -1342,10 +1342,26 @@ func (s *Server) patchConfig(mutate func(raw map[string]any)) error {
 
 var errInvalidConfig = errors.New("invalid config")
 
-// replaceConfigFile validates data in a temp file before it replaces the config file.
+// replaceConfigFile validates data in a temp file before it replaces the config
+// file, and keeps the config file's permissions.
 func (s *Server) replaceConfigFile(data []byte) error {
+	mode := os.FileMode(0o644)
+	if stat, err := os.Stat(s.cfgPath); err == nil {
+		mode = stat.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	tmpPath := s.cfgPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+	// A leftover temp file would keep its own, possibly wider, permissions.
+	if err := os.Remove(tmpPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.WriteFile(tmpPath, data, mode); err != nil {
+		return err
+	}
+	// WriteFile applies the umask.
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		os.Remove(tmpPath)
 		return err
 	}
 	if _, err := config.Load(tmpPath); err != nil {
