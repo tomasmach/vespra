@@ -296,6 +296,85 @@ func TestRestartAgentEvictsChannelAgents(t *testing.T) {
 	}
 }
 
+// writeAgentsConfig saves a config with the given [[agents]] section to path.
+func writeAgentsConfig(t *testing.T, path, agents string) {
+	t.Helper()
+	base := fmt.Sprintf("[bot]\ntoken=\"default\"\n[llm]\nexplabs_key=\"k\"\n[memory]\ndb_path=%q\n", filepath.Join(filepath.Dir(path), "vespra.db"))
+	if err := os.WriteFile(path, []byte(base+agents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReloadedAgentKeepsSession(t *testing.T) {
+	const plain = "[[agents]]\nid=\"a\"\nserver_id=\"srv1\"\n"
+	const custom = plain + "token=\"custom\"\n"
+	for _, tc := range []struct {
+		name    string
+		loaded  string
+		saved   string
+		restart bool
+		want    string
+	}{
+		{"setting changed", plain, plain + "language=\"Czech\"\n", false, "default"},
+		{"restarted", custom, custom, true, "custom"},
+		{"token added", plain, custom, false, "default"},
+		{"token removed", custom, plain, false, "default"},
+		{"agent deleted", plain, "", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			writeAgentsConfig(t, path, tc.loaded)
+			cfgStore, err := config.NewStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessions := map[string]*discordgo.Session{
+				"custom":  newTestDiscordSession("custom", "Custom"),
+				"default": newTestDiscordSession("default", "Vespra"),
+			}
+			agentCfg := &cfgStore.Get().Agents[0]
+			session := sessions["default"]
+			if agentCfg.Token != "" {
+				session = sessions["custom"]
+			}
+			r, err := NewRouter(t.Context(), cfgStore, llm.New(cfgStore), sessions["default"], map[string]*AgentResources{
+				"srv1": {Config: agentCfg, Session: session},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			writeAgentsConfig(t, path, tc.saved)
+			cfg, err := cfgStore.Reload()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.restart {
+				r.RestartAgent("srv1")
+			} else {
+				r.UnloadAgent("srv1")
+			}
+
+			if tc.want == "" {
+				if r.MemoryForServer("srv1") != nil {
+					t.Error("deleted agent is still served")
+				}
+				return
+			}
+			res := r.agentsByServerID["srv1"]
+			if res == nil {
+				t.Fatal("agent is no longer served")
+			}
+			if res.Session != sessions[tc.want] {
+				t.Errorf("agent uses the session of %q, want %q", res.Session.State.User.ID, tc.want)
+			}
+			if res.Config != &cfg.Agents[0] {
+				t.Error("agent does not use the saved settings")
+			}
+		})
+	}
+}
+
 func TestIgnoreUserDropsMessage(t *testing.T) {
 	r := newTestRouter(t)
 	registerFakeAgent(t, r, "srv1", []string{"ignored-user"})

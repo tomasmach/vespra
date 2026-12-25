@@ -551,7 +551,7 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, views)
 }
 
-// Note: tokenless agents are hot-loaded on the next incoming message via tryHotLoad.
+// Note: tokenless agents are hot-loaded on the next incoming message via loadAgent.
 // Agents with custom tokens require a restart to open a new Discord session.
 func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	var input config.AgentConfig

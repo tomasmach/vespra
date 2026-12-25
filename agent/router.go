@@ -150,7 +150,7 @@ func (r *Router) Route(msg *discordgo.MessageCreate) {
 
 	resources, ok := r.agentsByServerID[serverID]
 	if !ok {
-		resources = r.tryHotLoad(serverID)
+		resources = r.loadAgent(serverID)
 		if resources == nil {
 			return // unconfigured server, silently ignore
 		}
@@ -290,7 +290,7 @@ func (r *Router) FireTask(ctx context.Context, task schedule.Task) bool {
 	}
 	resources := r.agentsByServerID[task.ServerID]
 	if resources == nil {
-		resources = r.tryHotLoad(task.ServerID)
+		resources = r.loadAgent(task.ServerID)
 		if resources == nil {
 			slog.Warn("dropping task for unavailable agent", "server_id", task.ServerID, "task_id", task.ID)
 			return false
@@ -312,7 +312,7 @@ func (r *Router) MemoryForServer(serverID string) *memory.Store {
 	if res, ok := r.agentsByServerID[serverID]; ok {
 		return res.Memory
 	}
-	if res := r.tryHotLoad(serverID); res != nil {
+	if res := r.loadAgent(serverID); res != nil {
 		return res.Memory
 	}
 	return nil
@@ -339,12 +339,14 @@ func (r *Router) sessionFor(a *config.AgentConfig) *discordgo.Session {
 	return nil
 }
 
-// tryHotLoad checks cfgStore for an agent that is not loaded and loads it into agentsByServerID.
-// Must be called with r.mu held. An agent whose custom token was added after startup requires a restart.
-// DM server IDs (prefixed with "DM:") are handled specially: they use the global default config
-// and the default memory store so DMs are always served without requiring explicit configuration.
-// Returns the resources if successfully loaded, nil otherwise.
-func (r *Router) tryHotLoad(serverID string) *AgentResources {
+// loadAgent makes agentsByServerID match the current config for one server and
+// returns its resources, or nil when the config has no usable agent for it. An
+// agent that is already loaded keeps its Discord session when its new token needs
+// a restart.
+// DM server IDs (prefixed with "DM:") use the global default config and the default
+// memory store, so DMs are always served without requiring explicit configuration.
+// Must be called with r.mu held.
+func (r *Router) loadAgent(serverID string) *AgentResources {
 	cfg := r.cfgStore.Get()
 
 	if strings.HasPrefix(serverID, "DM:") {
@@ -354,36 +356,45 @@ func (r *Router) tryHotLoad(serverID string) *AgentResources {
 		return res
 	}
 
+	old := r.agentsByServerID[serverID]
+	delete(r.agentsByServerID, serverID)
 	a := cfg.AgentByServerID(serverID)
 	if a == nil {
 		return nil
 	}
 	session := r.sessionFor(a)
-	if session == nil && a.Token != "" {
-		slog.Warn("agent has custom token and was added after startup; restart required", "agent", a.ID)
+	switch {
+	case old != nil && old.Config.Token == a.Token:
+		session = old.Session
+	case session != nil || a.Token == "":
+	case old != nil:
+		slog.Warn("agent has a new token; restart required to use it", "agent", a.ID, "server_id", serverID)
+		session = old.Session
+	default:
+		slog.Warn("agent has custom token and was added after startup; restart required", "agent", a.ID, "server_id", serverID)
 		return nil
 	}
 	mem, err := r.memoryStore(a.ResolveDBPath(cfg.Memory.DBPath))
 	if err != nil {
-		slog.Error("failed to hot-load memory store for agent", "agent", a.ID, "error", err)
+		slog.Error("failed to open memory store for agent", "agent", a.ID, "server_id", serverID, "error", err)
 		return nil
 	}
 	res := &AgentResources{Config: a, Memory: mem, Session: session}
 	r.agentsByServerID[serverID] = res
-	slog.Info("hot-loaded agent from config", "agent", a.ID, "server_id", serverID)
+	slog.Info("loaded agent from config", "agent", a.ID, "server_id", serverID)
 	return res
 }
 
-// UnloadAgent removes an agent from the in-memory cache. The next message to
-// that server loads it again from the config, or is ignored when it is gone.
+// UnloadAgent applies the current config to a server's agent and drops the
+// agent when the config no longer has it.
 func (r *Router) UnloadAgent(serverID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.agentsByServerID, serverID)
+	r.loadAgent(serverID)
 }
 
-// RestartAgent clears all active channel agents for the given server and removes
-// the resource cache, forcing a fresh start on the next incoming message.
+// RestartAgent stops all active channel agents of the given server, so its
+// channels start fresh with the current config on the next incoming message.
 func (r *Router) RestartAgent(serverID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -393,7 +404,7 @@ func (r *Router) RestartAgent(serverID string) {
 			delete(r.agents, channelID)
 		}
 	}
-	delete(r.agentsByServerID, serverID)
+	r.loadAgent(serverID)
 }
 
 // Status returns a snapshot of all active channel agents.
