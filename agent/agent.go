@@ -941,8 +941,27 @@ func (a *ChannelAgent) catchUp(ctx context.Context, cfg *config.Config, firstID,
 			a.history = append(a.history, llm.Message{Role: "user", Content: historyUserContent(m, botID, botName)})
 		}
 	}
+	if firstLoad {
+		a.history = introduceOwnPosts(a.history, cfg.Agent.HistoryLimit)
+	}
 	a.history = capHistory(a.history, cfg.Agent.HistoryLimit)
 	return msgs
+}
+
+const ownPostsNote = "[Your earlier messages in this channel]"
+
+// introduceOwnPosts puts a user note in front of history when its newest limit
+// messages start with the bot's own, such as a reminder nobody answered.
+// sanitizeHistory drops everything before the first user message.
+func introduceOwnPosts(history []llm.Message, limit int) []llm.Message {
+	newest := history
+	if limit > 0 && len(history) >= limit {
+		newest = history[len(history)-limit+1:]
+	}
+	if len(newest) == 0 || newest[0].Role != "assistant" {
+		return history
+	}
+	return append([]llm.Message{{Role: "user", Content: ownPostsNote}}, newest...)
 }
 
 // ignores reports whether userID is on the agent's ignore list, whose messages
