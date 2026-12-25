@@ -2009,13 +2009,14 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 
 		if len(choice.Message.ToolCalls) == 0 {
 			assistantContent = choice.Message.Content
-			if answerRound && tp.reg.Replied && assistantContent != "" {
+			if tp.reg.Replied && assistantContent != "" {
 				repliesBefore := tp.reg.ReplyCount
 				if !looksLikeToolCall(assistantContent, tp.reg.Definitions()) {
 					a.replyAfterStatus(ctx, tp.reg, assistantContent)
 				}
-				if tp.reg.ReplyCount == repliesBefore {
-					assistantContent = ""
+				assistantContent = ""
+				if tp.reg.ReplyCount > repliesBefore {
+					assistantContent = tp.reg.ReplyText // may be the rest of an earlier reply that failed halfway
 				}
 			}
 			break

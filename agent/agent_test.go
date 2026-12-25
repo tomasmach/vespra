@@ -1209,17 +1209,23 @@ func TestSearchMessagesTurnAnswersFromResults(t *testing.T) {
 	)
 	searchStep := `{"role":"assistant","content":"","tool_calls":[` + search + `]}`
 	for _, tc := range []struct {
-		name     string
-		steps    []string
-		wantSent []string
+		name        string
+		steps       []string
+		plainAnswer bool
+		wantSent    []string
 	}{
-		{"multi-line content", []string{`{"role":"assistant","content":"Moment.\nProjdu historii.","tool_calls":[` + search + `]}`}, []string{answer}},
-		{"status reply before search", []string{`{"role":"assistant","content":"","tool_calls":[` + status + `,` + search + `]}`}, []string{"Moment, hledám.", answer}},
-		{"status reply after search", []string{`{"role":"assistant","content":"","tool_calls":[` + search + `,` + status + `]}`}, []string{"Moment, hledám.", answer}},
-		{"more searches after status reply", []string{`{"role":"assistant","content":"","tool_calls":[` + status + `,` + search + `]}`, searchStep, searchStep}, []string{"Moment, hledám.", answer}},
+		{"multi-line content", []string{`{"role":"assistant","content":"Moment.\nProjdu historii.","tool_calls":[` + search + `]}`}, false, []string{answer}},
+		{"status reply before search", []string{`{"role":"assistant","content":"","tool_calls":[` + status + `,` + search + `]}`}, false, []string{"Moment, hledám.", answer}},
+		{"status reply after search", []string{`{"role":"assistant","content":"","tool_calls":[` + search + `,` + status + `]}`}, false, []string{"Moment, hledám.", answer}},
+		{"more searches after status reply", []string{`{"role":"assistant","content":"","tool_calls":[` + status + `,` + search + `]}`, searchStep, searchStep}, false, []string{"Moment, hledám.", answer}},
+		{"plain-text answer after status reply", []string{`{"role":"assistant","content":"","tool_calls":[` + status + `,` + search + `]}`}, true, []string{"Moment, hledám.", answer}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			steps := append(tc.steps, `{"role":"assistant","content":"","tool_calls":[{"id":"r2","type":"function","function":{"name":"reply","arguments":"{\"content\":\"`+answer+`\"}"}}]}`)
+			finalStep := `{"role":"assistant","content":"","tool_calls":[{"id":"r2","type":"function","function":{"name":"reply","arguments":"{\"content\":\"` + answer + `\"}"}}]}`
+			if tc.plainAnswer {
+				finalStep = `{"role":"assistant","content":"` + answer + `"}`
+			}
+			steps := append(tc.steps, finalStep)
 			a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, steps...)
 
 			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "mach", "<@bot> kdy jde roytak na pivo?", time.Time{})})

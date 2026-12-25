@@ -397,6 +397,26 @@ func TestWebSearchKeepsOtherModelsAwayFromGLM(t *testing.T) {
 	}
 }
 
+// Text the model adds after its reply never reaches Discord, so history and the
+// conversation log must keep the reply instead.
+func TestTextAddedAfterTheReplyIsNotRecordedAsTheAnswer(t *testing.T) {
+	a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
+		`{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Midnight stojí 50 eur.\"}"}}]}`,
+		`{"role":"assistant","content":"Odpověděl jsem uživateli."}`)
+
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u2", "jacky32", "<@bot> kolik stojí midnight", time.Time{})})
+
+	for _, m := range a.history {
+		if strings.Contains(m.Content, "Odpověděl jsem") {
+			t.Errorf("history kept text nobody saw: %+v", m)
+		}
+	}
+	logged, _, err := a.resources.Memory.ListConversations(context.Background(), "channel", 10, 0)
+	if err != nil || len(logged) != 1 || logged[0].Response != "Midnight stojí 50 eur." {
+		t.Errorf("conversation log = %+v, %v, want the reply that was sent", logged, err)
+	}
+}
+
 func TestReplySentBeforeTheModelFailedIsRemembered(t *testing.T) {
 	a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
 		`{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Midnight stojí 50 eur.\"}"}}]}`,
