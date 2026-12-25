@@ -17,6 +17,13 @@
   <link rel="stylesheet" href="/css/layout.css">
   <link rel="stylesheet" href="/css/components.css">
   <link rel="stylesheet" href="/css/views.css">
+
+  <!-- Modules that app.js and the agent views import, loaded ahead. Not modulepreload: Safari would keep old copies after an update -->
+  <script type="module" src="/js/router.js"></script>
+  <script type="module" src="/js/api.js"></script>
+  <script type="module" src="/js/components.js"></script>
+  <script type="module" src="/js/load-agent.js"></script>
+  <script type="module" src="/js/views/monitor.js"></script>
 </head>
 <body>
   <div id="app">
