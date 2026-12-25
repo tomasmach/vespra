@@ -211,6 +211,9 @@ func Load(path string) (*Config, error) {
 		}
 	}
 
+	if cfg.Memory.DBPath == "" {
+		cfg.Memory.DBPath = filepath.Join(ResolveDataDir(""), "vespra.db")
+	}
 	if cfg.Web.Addr == "" {
 		cfg.Web.Addr = "127.0.0.1:8080"
 	}
