@@ -142,7 +142,9 @@ func (r *Router) keepStore(path string, mem *memory.Store) {
 }
 
 // Route delivers a message to the appropriate channel agent, spawning one if needed.
-func (r *Router) Route(msg *discordgo.MessageCreate) {
+// s is the session that received the message; with several bots in a server only the
+// one its agent uses handles it.
+func (r *Router) Route(s *discordgo.Session, msg *discordgo.MessageCreate) {
 	channelID := msg.ChannelID
 	serverID := msg.GuildID
 	if serverID == "" {
@@ -159,6 +161,9 @@ func (r *Router) Route(msg *discordgo.MessageCreate) {
 		if resources == nil {
 			return // unconfigured server, silently ignore
 		}
+	}
+	if resources.Session != s {
+		return
 	}
 
 	if resources.Config != nil && slices.Contains(resources.Config.IgnoreUsers, msg.Author.ID) {

@@ -115,7 +115,7 @@ func (b *Bot) onMessageCreate(s *discordgo.Session, msg *discordgo.MessageCreate
 	if msg.Type != discordgo.MessageTypeDefault && msg.Type != discordgo.MessageTypeReply {
 		return
 	}
-	b.router.Route(msg)
+	b.router.Route(s, msg)
 }
 
 // onMessageReactionAdd hands reactions to the router, which keeps only those

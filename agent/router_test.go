@@ -79,7 +79,7 @@ func TestRouteIgnoresUnknownServer(t *testing.T) {
 	r := newTestRouter(t)
 	// guild1 is not in agentsByServerID and not in config.Agents,
 	// so Route should silently return without panicking or creating an agent.
-	r.Route(fakeMsg("guild1", "chan1", "user1"))
+	r.Route(nil, fakeMsg("guild1", "chan1", "user1"))
 
 	if len(r.Status()) != 0 {
 		t.Error("expected no agent for unconfigured server, but found one in Status()")
@@ -150,6 +150,23 @@ func registerFakeAgent(t *testing.T, r *Router, serverID string, ignoreUsers []s
 		Session: nil,
 	}
 	r.mu.Unlock()
+}
+
+func TestRouteHandlesMessageOnceWithTwoBotsInServer(t *testing.T) {
+	r := newTestRouter(t)
+	custom, other := newTestDiscordSession("custom", "Custom"), newTestDiscordSession("default", "Vespra")
+	msgCh := make(chan *discordgo.MessageCreate, 100)
+	r.mu.Lock()
+	r.agentsByServerID["srv1"] = &AgentResources{Config: &config.AgentConfig{}, Session: custom}
+	r.agents["chan1"] = &ChannelAgent{channelID: "chan1", serverID: "srv1", msgCh: msgCh}
+	r.mu.Unlock()
+
+	r.Route(other, fakeMsg("srv1", "chan1", "user1"))
+	r.Route(custom, fakeMsg("srv1", "chan1", "user1"))
+
+	if len(msgCh) != 1 {
+		t.Errorf("message queued %d times, want once", len(msgCh))
+	}
 }
 
 func TestSpamBlockAfterThreshold(t *testing.T) {
@@ -223,7 +240,7 @@ func TestRouteDoesNotSpamBlockUnaddressedGuildMessages(t *testing.T) {
 	r.mu.Unlock()
 
 	for i := 0; i < spamThreshold+1; i++ {
-		r.Route(fakeMsgWithContent("srv1", "chan1", "user1", "random channel chatter"))
+		r.Route(r.agentsByServerID["srv1"].Session, fakeMsgWithContent("srv1", "chan1", "user1", "random channel chatter"))
 	}
 
 	r.mu.Lock()
@@ -257,7 +274,7 @@ func TestRouteDropsUnaddressedMessagesDuringSpamBlock(t *testing.T) {
 	r.spamMap["srv1:user1"] = &spamRecord{blockedUntil: time.Now().Add(spamCooldown)}
 	r.mu.Unlock()
 
-	r.Route(fakeMsgWithContent("srv1", "chan1", "user1", "random channel chatter"))
+	r.Route(r.agentsByServerID["srv1"].Session, fakeMsgWithContent("srv1", "chan1", "user1", "random channel chatter"))
 
 	if len(msgCh) != 0 {
 		t.Errorf("blocked user's unaddressed message should be dropped, got %d queued", len(msgCh))
@@ -417,7 +434,7 @@ func TestSavedConfigAppliesToRunningChannels(t *testing.T) {
 			if _, err := cfgStore.Reload(); err != nil {
 				t.Fatal(err)
 			}
-			r.Route(fakeMsg("srv1", "chan1", "user1"))
+			r.Route(session, fakeMsg("srv1", "chan1", "user1"))
 
 			if queued := len(running.msgCh) == 1; queued != tc.wantRunning {
 				t.Errorf("message reached the running channel agent = %v, want %v", queued, tc.wantRunning)
@@ -436,7 +453,7 @@ func TestIgnoreUserDropsMessage(t *testing.T) {
 	r := newTestRouter(t)
 	registerFakeAgent(t, r, "srv1", []string{"ignored-user"})
 
-	r.Route(fakeMsg("srv1", "chan1", "ignored-user"))
+	r.Route(nil, fakeMsg("srv1", "chan1", "ignored-user"))
 
 	// No agent should have been spawned for the ignored user.
 	r.mu.Lock()
@@ -486,7 +503,7 @@ func TestCustomTokenAgentSurvivesSettingsChange(t *testing.T) {
 			defer cancel()
 
 			tc.change(r, cfg)
-			r.Route(fakeMsg("srv1", "chan1", "user1"))
+			r.Route(own, fakeMsg("srv1", "chan1", "user1"))
 
 			r.mu.Lock()
 			agent := r.agents["chan1"]
@@ -599,7 +616,7 @@ func TestRunningTurnSurvivesShutdownButNotRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			router.Route(fakeMsg("", "channel1", "user1"))
+			router.Route(session, fakeMsg("", "channel1", "user1"))
 			<-asked
 			tc.stop(router, shutdown)
 			time.AfterFunc(100*time.Millisecond, func() { close(answer) })
@@ -775,11 +792,11 @@ func TestScheduledTaskRunsOnChannelAgent(t *testing.T) {
 				message.GuildID = ""
 			}
 			if tc.batch {
-				router.Route(fakeMsgWithContent("server1", "channel1", "first-user", "<@bot> first message"))
+				router.Route(session, fakeMsgWithContent("server1", "channel1", "first-user", "<@bot> first message"))
 				message.Author.ID = "last-user"
 				message.Content = "ok"
 			}
-			router.Route(message)
+			router.Route(session, message)
 			select {
 			case <-replies:
 			case <-time.After(3 * time.Second):
