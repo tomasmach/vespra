@@ -167,3 +167,27 @@ model = "claude-haiku-5.5"
 		t.Errorf("Agents[0].Provider = %q, want explabs", cfg.Agents[0].Provider)
 	}
 }
+
+func TestWebUIListensOnlyLocallyUnlessConfigured(t *testing.T) {
+	const minimalTOML = `
+[bot]
+token = "test-token"
+
+[llm]
+explabs_key = "test-key"
+`
+	for _, tt := range []struct {
+		name, toml, env, want string
+	}{
+		{"default", "", "", "127.0.0.1:8080"},
+		{"config", "[web]\naddr = \":9090\"\n", "", ":9090"},
+		{"environment beats config", "[web]\naddr = \":9090\"\n", "192.168.1.10:8080", "192.168.1.10:8080"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("VESPRA_WEB_ADDR", tt.env)
+			if got := loadConfig(t, minimalTOML+tt.toml).Web.Addr; got != tt.want {
+				t.Errorf("Web.Addr = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
