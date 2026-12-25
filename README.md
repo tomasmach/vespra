@@ -82,7 +82,7 @@ default_mode = "mention"
 | `agent` | Per-channel goroutines; conversation loop; tool dispatch |
 | `bot` | Discord gateway; ignores self/bot messages; routes to agent router; slash commands and the `/init` wizard |
 | `config` | TOML loading; thread-safe hot-reload; response mode resolution |
-| `llm` | Experiential Labs gateway HTTP client; retry logic (3 attempts, exponential backoff; one more request when a successful chat response carries an error or is cut off) |
+| `llm` | Experiential Labs gateway HTTP client; retry logic (3 attempts, exponential backoff, for chat up to 10 seconds when the provider asks with `Retry-After`; one more request when a successful chat response carries an error or is cut off) |
 | `logstore` | SQLite store for the logs shown in the web UI |
 | `memory` | SQLite store; hybrid search; RRF merging; WAL mode |
 | `schedule` | SQLite store and timer for scheduled tasks |
