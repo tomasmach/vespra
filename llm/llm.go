@@ -191,6 +191,7 @@ const explabsBaseURL = "https://api.experientiallabs.ai/api/v1"
 
 type Client struct {
 	cfgStore       *config.Store
+	httpClient     *http.Client
 	explabsBaseURL string // for testing: overrides explabsBaseURL
 
 	mu         sync.Mutex
@@ -205,9 +206,16 @@ type imageInputLookup struct {
 
 func New(cfgStore *config.Store) *Client {
 	return &Client{
+		httpClient: newHTTPClient(),
 		cfgStore:   cfgStore,
 		imageInput: make(map[string]*imageInputLookup),
 	}
+}
+
+func newHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 5 * time.Second, PingTimeout: 15 * time.Second}
+	return &http.Client{Transport: transport}
 }
 
 func (c *Client) apiBase() string {
@@ -337,7 +345,7 @@ func (c *Client) fetchImageInput(ctx context.Context, r route) (bool, error) {
 		return false, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+r.apiKey)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return false, err
 	}
@@ -555,7 +563,7 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Content-Type", "application/json")
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			attemptCancel()
 			lastErr = err
