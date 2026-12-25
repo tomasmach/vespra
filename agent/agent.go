@@ -119,6 +119,7 @@ type ChannelAgent struct {
 	searchWg          sync.WaitGroup // tracks in-flight web search goroutines
 	imageRunning      atomic.Bool    // prevents concurrent image generations
 	imageWg           sync.WaitGroup // tracks in-flight image generation goroutines
+	sendMu            sync.Mutex     // guards sendTimestamps
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
 	awaitsAnswer      atomic.Bool    // true from a post of the bot, or the start of the agent, to the next message
 
@@ -609,7 +610,7 @@ func collectImageDataURLsFromMessages(ctx context.Context, client *http.Client, 
 
 // sendAllowed checks whether sending a message is within the configured rate
 // limit. It prunes expired timestamps and records the current send if allowed.
-// Only called from the agent's serial run loop, so no mutex is needed.
+// Background image generation calls it too, to report its errors.
 //
 // Budget note: a single turn can consume up to 4 slots (2 reply-tool calls ×
 // 2 Discord message parts each). With the default limit of 4 per 60s, a
@@ -620,6 +621,8 @@ func (a *ChannelAgent) sendAllowed() bool {
 	limit := cfg.Agent.SendRateLimit
 	window := time.Duration(cfg.Agent.SendRateWindowSeconds) * time.Second
 
+	a.sendMu.Lock()
+	defer a.sendMu.Unlock()
 	now := time.Now()
 	cutoff := now.Add(-window)
 	valid := a.sendTimestamps[:0]
