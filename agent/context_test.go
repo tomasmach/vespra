@@ -673,3 +673,58 @@ func TestSmartModeReadsTheMessageAfterTheBotSpoke(t *testing.T) {
 		})
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// People see that the bot is about to answer while it still waits for more
+// messages, but not when it may stay silent.
+func TestTypingShowsBeforeTheTurnStarts(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, content string
+		want                bool
+	}{
+		{"mention", config.ModeMention, "<@bot> ahoj", true},
+		{"smart, not for the bot", config.ModeSmart, "ahoj všichni", false},
+		{"all", config.ModeAll, "ahoj všichni", true},
+		{"none", config.ModeNone, "<@bot> ahoj", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := newContextTestAgent(t, tc.mode, `{"data":[]}`, nil)
+			turnCfg := &a.cfgStore.Get().Agent
+			turnCfg.IdleTimeoutMinutes, turnCfg.CoalesceDebounceMs, turnCfg.CoalesceMaxWaitMs = 10, 60_000, 120_000
+			typing := make(chan struct{}, 10)
+			next := a.resources.Session.Client.Transport
+			a.resources.Session.Client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/typing") {
+					typing <- struct{}{}
+				}
+				return next.RoundTrip(req)
+			})
+			for _, id := range []string{"100", "101"} {
+				a.msgCh <- queuedMessage{MessageCreate: guildMsg(id, "u2", "jacky32", tc.content, time.Time{}), arrivedAt: time.Now()}
+			}
+			ctx, stop := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				a.run(ctx, ctx)
+			}()
+			if tc.want {
+				select {
+				case <-typing:
+				case <-time.After(5 * time.Second):
+					t.Error("typing not shown before the turn")
+				}
+			}
+			select {
+			case <-typing:
+				t.Error("typing shown again, or for a message the bot may not answer")
+			case <-time.After(50 * time.Millisecond):
+			}
+			stop()
+			<-done
+		})
+	}
+}
