@@ -361,6 +361,18 @@ func TestReminderSurvivesAFailedTurn(t *testing.T) {
 	}
 }
 
+func TestWebSearchKeepsOtherModelsAwayFromGLM(t *testing.T) {
+	for model, want := range map[string]string{"google/gemini-3-pro": "", "glm-5": "glm-5"} {
+		a := &ChannelAgent{serverID: "server", cfgStore: config.NewStoreFromConfig(&config.Config{
+			LLM:    config.LLMConfig{GLMKey: "key", Model: "google/gemini-3-pro"},
+			Agents: []config.AgentConfig{{ServerID: "server", Model: model}},
+		})}
+		if got := a.webSearchDeps().Model; got != want {
+			t.Errorf("agent model %q: search model = %q, want %q", model, got, want)
+		}
+	}
+}
+
 // The answer to a web search stays in history so a follow-up question finds
 // it; the raw search results do not.
 func TestWebSearchAnswerStaysInHistory(t *testing.T) {
