@@ -317,6 +317,9 @@ const (
 	// than the 10 MB Discord allows in one file, so a connection that gets one
 	// such file within the client's timeout gets them too.
 	maxSharedDownloadBytes = 2_500_000
+	// A download that failed this fast is tried once more. A server that hangs
+	// would only make the answer wait twice as long.
+	maxQuickFailure = 2 * time.Second
 )
 
 func newDownloadSlots() chan struct{} {
@@ -347,7 +350,11 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, cache *ima
 			dataURL, cached := cache.get(cacheKey)
 			if !cached {
 				var err error
+				started := time.Now()
 				dataURL, err = downloadURLAsDataURL(ctx, httpClient, url, contentType)
+				if err != nil && time.Since(started) < maxQuickFailure {
+					dataURL, err = downloadURLAsDataURL(ctx, httpClient, url, contentType)
+				}
 				if err != nil {
 					slog.Warn("failed to download media, skipping", "error", err, "url", url)
 					return
