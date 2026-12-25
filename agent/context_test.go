@@ -31,6 +31,7 @@ type contextTestServer struct {
 	mu              sync.Mutex
 	requests        [][]string // per chat request: the content of each message after the system prompt; content parts stay JSON
 	historyRequests int
+	sent            []string // text of each message the bot sent to Discord
 }
 
 func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages []string, replies ...string) (*ChannelAgent, *contextTestServer) {
@@ -85,7 +86,16 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 			}
 			fmt.Fprint(w, "["+strings.Join(older, ",")+"]")
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages"):
+			var message struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&message); err != nil {
+				t.Error(err)
+			}
+			rec.sent = append(rec.sent, message.Content)
 			fmt.Fprint(w, `{"id":"reply"}`)
+		case strings.HasSuffix(req.URL.Path, "/guilds/server/messages/search"):
+			fmt.Fprint(w, `{"total_results":1,"messages":[[{"id":"m1","channel_id":"channel","timestamp":"2026-10-20T14:03:00Z","content":"na pivo jdu v osm","author":{"id":"1","username":"roytak"}}]]}`)
 		case strings.HasSuffix(req.URL.Path, ".png"):
 			w.Header().Set("Content-Type", "image/png")
 			fmt.Fprint(w, "\x89PNG\r\n\x1a\nPIXELS")
@@ -96,7 +106,7 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 	t.Cleanup(srv.Close)
 	cfgStore := config.NewStoreFromConfig(&config.Config{
 		LLM:      config.LLMConfig{BaseURL: srv.URL, Model: "main-model", RequestTimeoutSeconds: 2},
-		Agent:    config.TurnConfig{HistoryLimit: 20, HistoryBackfillLimit: 5, MaxToolIterations: 3, MaxReplyParts: 2, MemoryRecallLimit: 5, SendRateLimit: 20, SendRateWindowSeconds: 60},
+		Agent:    config.TurnConfig{HistoryLimit: 20, HistoryBackfillLimit: 5, MaxToolIterations: 5, MaxReplyParts: 2, MemoryRecallLimit: 5, SendRateLimit: 20, SendRateWindowSeconds: 60},
 		Response: config.ResponseConfig{DefaultMode: mode},
 	})
 	client := llm.New(cfgStore)
@@ -134,12 +144,12 @@ func TestMentionChannelReadsMessagesSinceTheLastTurn(t *testing.T) {
 		[]string{channelMsg("105", "u1", "retard", "kolik je midnight", 35), channelMsg("090", "u9", "roytak", "kup si midnight", 30)},
 		`{"role":"assistant","content":"Ahoj."}`, `{"role":"assistant","content":"Základ stojí 50 eur."}`)
 
-	a.handleMessage(context.Background(), guildMsg("100", "u2", "jacky32", "<@bot> ahoj", at(31)))
-	a.handleMessage(context.Background(), guildMsg("105", "u1", "retard", "kolik je midnight", at(35)))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u2", "jacky32", "<@bot> ahoj", at(31))})
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("105", "u1", "retard", "kolik je midnight", at(35))})
 	if len(rec.requests) != 1 || rec.historyRequests != 1 {
 		t.Fatalf("a message not addressed to the bot caused a request: %d chat, %d Discord, want 1 and 1 from the turn before", len(rec.requests), rec.historyRequests)
 	}
-	a.handleMessage(context.Background(), guildMsg("110", "u2", "jacky32", "<@bot> kolik", at(36)))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("110", "u2", "jacky32", "<@bot> kolik", at(36))})
 
 	want := []string{
 		"[Dec 11 15:30] roytak (<@u9>): kup si midnight",
@@ -216,7 +226,7 @@ func TestEarlierMediaStaysOutOfTheNewMessageAndHistory(t *testing.T) {
 		[]string{`{"id":"090","content":"koukej","author":{"id":"u9","username":"roytak"},"attachments":[{"id":"a1","filename":"menza.png","content_type":"image/png","url":"{server}/menza.png"}]}`},
 		`{"role":"assistant","content":"Mám se dobře."}`)
 
-	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> jak se máš", time.Time{}))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "jacky32", "<@bot> jak se máš", time.Time{})})
 
 	if len(rec.requests) == 0 {
 		t.Fatal("no chat request")
@@ -278,7 +288,7 @@ func TestEarlierImageIsDownloadedOnce(t *testing.T) {
 		rec.mu.Lock()
 		channelMessages[0] = signed(fmt.Sprint(i + 1))
 		rec.mu.Unlock()
-		a.handleMessage(context.Background(), guildMsg(fmt.Sprint(101+i), "u2", "jacky32", "<@bot> co je na obrázku", time.Time{}))
+		a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg(fmt.Sprint(101+i), "u2", "jacky32", "<@bot> co je na obrázku", time.Time{})})
 
 		if len(rec.requests) != i+1 {
 			t.Fatalf("turn %d: %d chat requests in total, want %d", i+1, len(rec.requests), i+1)
@@ -331,7 +341,7 @@ func TestEarlierImagesNobodyCanSeeAreNotDownloaded(t *testing.T) {
 	downloads := &countingTransport{}
 	a.httpClient = &http.Client{Transport: downloads}
 
-	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> jak se máš", time.Time{}))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "jacky32", "<@bot> jak se máš", time.Time{})})
 
 	if n := downloads.requests.Load(); n != 0 {
 		t.Errorf("downloaded %d images for a text-only model without a vision model, want 0", n)
@@ -378,7 +388,7 @@ func TestReplySentBeforeTheModelFailedIsRemembered(t *testing.T) {
 		`{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Midnight stojí 50 eur.\"}"}}]}`,
 		`"not a message, so the second step fails to decode"`)
 
-	a.handleMessage(context.Background(), guildMsg("100", "u2", "jacky32", "<@bot> kolik stojí midnight", time.Time{}))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u2", "jacky32", "<@bot> kolik stojí midnight", time.Time{})})
 
 	if len(a.history) != 3 || a.history[0].Content != "jacky32 (<@u2>): @Vespra kolik stojí midnight" || !strings.Contains(fmt.Sprint(a.history[1].ToolCalls), "50 eur") {
 		t.Errorf("history = %+v, want the question and the reply that was sent", a.history)
@@ -394,8 +404,8 @@ func TestBotRemembersItsOwnPostsAfterARestart(t *testing.T) {
 		[]string{`{"id":"090","content":"Připomínka: tramvaj v 16:06","author":{"id":"bot","username":"Vespra","bot":true}}`},
 		`{"role":"assistant","content":"V 16:06."}`, `{"role":"assistant","content":"Není zač."}`)
 
-	a.handleMessage(context.Background(), guildMsg("100", "u1", "roytak", "<@bot> v kolik že to jede?", time.Time{}))
-	a.handleMessage(context.Background(), guildMsg("101", "u1", "roytak", "<@bot> dík", time.Time{}))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "<@bot> v kolik že to jede?", time.Time{})})
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u1", "roytak", "<@bot> dík", time.Time{})})
 
 	want := []string{ownPostsNote, "Připomínka: tramvaj v 16:06", "roytak (<@u1>): @Vespra v kolik že to jede?", "V 16:06.", "roytak (<@u1>): @Vespra dík"}
 	if len(rec.requests) != 2 || !slices.Equal(rec.requests[1], want) {
@@ -415,7 +425,7 @@ func TestScheduledTurnLeavesQueuedMessagesToTheirOwnTurn(t *testing.T) {
 	if waiting != queued {
 		t.Errorf("message set aside as %+v, want it with its arrival time: %+v", waiting, queued)
 	}
-	a.handleMessage(context.Background(), waiting.MessageCreate)
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{waiting.MessageCreate})
 
 	if len(rec.requests) != 2 || len(rec.requests[0]) != 2 || rec.requests[0][0] != "roytak (<@u1>): jdeme na pivo" {
 		t.Fatalf("model got %q, want the scheduled turn to see only the message before the queued one", rec.requests)
@@ -502,16 +512,16 @@ func TestNextTurnDoesNotWaitForDescriptionOfVisibleImage(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"Guláš v menze."}}]}`)
 	})
 
-	a.handleMessage(context.Background(), imageMsg(a))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{imageMsg(a)})
 	a.history = recordReaction(a.history, reactionNote{userLabel: "roytak", emoji: "👍", snippet: "Hezký."}, 20)
-	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> co to je", time.Time{}))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "jacky32", "<@bot> co to je", time.Time{})})
 	pending := a.history[0].MediaNote
 	close(describe)
 	if pending == nil {
 		t.Fatal("history lost the description that was still being written")
 	}
 	<-pending.Ready
-	a.handleMessage(context.Background(), guildMsg("102", "u2", "jacky32", "<@bot> fakt", time.Time{}))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("102", "u2", "jacky32", "<@bot> fakt", time.Time{})})
 
 	if len(rec.requests) != 3 {
 		t.Fatalf("%d chat requests, want 3", len(rec.requests))
@@ -533,8 +543,8 @@ func TestNextTurnWaitsForDescriptionOfImageItCannotSee(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"Guláš v menze."}}]}`)
 	})
 
-	a.handleMessage(context.Background(), imageMsg(a))
-	a.handleMessage(context.Background(), guildMsg("101", "u2", "jacky32", "<@bot> co to je", time.Time{}))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{imageMsg(a)})
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "jacky32", "<@bot> co to je", time.Time{})})
 
 	want := "jacky32 (<@u2>): @Vespra koukej [image]\n" + mediaDescriptionLabel + "Guláš v menze.]"
 	if len(rec.requests) != 2 || rec.requests[1][0] != want {
@@ -562,13 +572,13 @@ func TestSmartModeSkipsMessagesToOthers(t *testing.T) {
 
 	addBotMember(t, a)
 	a.awaitsAnswer.Store(false)
-	a.handleMessage(context.Background(), toMylan("100"))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{toMylan("100")})
 	a.handleMessages(context.Background(), []*discordgo.MessageCreate{toMylan("100"), toMylan("101")})
 	if len(rec.requests) != 0 || rec.historyRequests != 0 {
 		t.Fatalf("%d chat and %d Discord requests for messages to someone else, want none", len(rec.requests), rec.historyRequests)
 	}
 
-	a.handleMessage(context.Background(), guildMsg("110", "u2", "jacky32", "<@bot> ptal se někdo?", time.Time{}))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("110", "u2", "jacky32", "<@bot> ptal se někdo?", time.Time{})})
 	if len(rec.requests) != 1 || !strings.Contains(strings.Join(rec.requests[0], "\n"), "jdeš na pivo?") {
 		t.Errorf("model got %q, want the skipped message in it", rec.requests)
 	}
@@ -622,7 +632,7 @@ func TestSmartModeReadsTheMessageAfterTheBotSpoke(t *testing.T) {
 	}{
 		{"new agent", func(*ChannelAgent) {}},
 		{"answer with a reaction to it", func(a *ChannelAgent) {
-			a.handleMessage(context.Background(), guildMsg("100", "u1", "roytak", "<@bot> pozvi někoho", time.Time{}))
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "<@bot> pozvi někoho", time.Time{})})
 			a.history = recordReaction(a.history, reactionNote{userLabel: "mylan", emoji: "👍", snippet: "Koho?"}, 20)
 		}},
 		{"scheduled task", func(a *ChannelAgent) {
@@ -635,14 +645,14 @@ func TestSmartModeReadsTheMessageAfterTheBotSpoke(t *testing.T) {
 			tc.speak(a)
 			before := len(rec.requests)
 
-			a.handleMessage(context.Background(), toMylan)
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{toMylan})
 			if n := len(rec.requests) - before; n != 1 {
 				t.Errorf("%d chat requests for a possible answer to the bot, want 1", n)
 			}
 			if before == 0 {
 				return
 			}
-			a.handleMessage(context.Background(), &later)
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{&later})
 			if n := len(rec.requests) - before; n != 1 {
 				t.Errorf("%d chat requests after the next message to someone else, want still 1", n)
 			}
