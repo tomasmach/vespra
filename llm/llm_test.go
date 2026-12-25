@@ -192,6 +192,38 @@ func TestChatRetriesErrorSentWithStatus200(t *testing.T) {
 	}
 }
 
+func TestChatAnswersWithoutImagesTheProviderRefuses(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			w.Write([]byte(`{"data":[{"id":"test-model","architecture":{"input_modalities":["image"]}}]}`))
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		bodies = append(bodies, string(body))
+		if strings.Contains(string(body), "image_url") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hello"}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	choice, err := clientWithBaseURL(t, srv.URL).Chat(context.Background(), []llm.Message{{Role: "user", ContentParts: []llm.ContentPart{
+		{Type: "text", Text: "what is this"},
+		{Type: "image_url", ImageURL: &llm.ImageURL{URL: "data:image/png;base64,AAAA"}},
+	}}}, nil, nil)
+	if err != nil || choice.Message.Content != "hello" {
+		t.Errorf("answer = %q, %v, want an answer without the image", choice.Message.Content, err)
+	}
+	if len(bodies) != 2 || !strings.Contains(bodies[1], "what is this") {
+		t.Errorf("requests = %q, want a second one that keeps the text", bodies)
+	}
+}
+
 func TestChatFailsFastOn4xx(t *testing.T) {
 	var callCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

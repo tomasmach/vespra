@@ -417,7 +417,25 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefin
 		messages = stripMedia(messages, false)
 	}
 
-	return c.complete(ctx, r, messages, tools, opts, vision)
+	choice, err := c.complete(ctx, r, messages, tools, opts, vision)
+	var refused *refusedError
+	if !vision && messagesHaveImages(messages) && errors.As(err, &refused) && refused.maybeForContent() {
+		slog.Warn("request with images refused, asking once more without them", "error", err)
+		return c.complete(ctx, r, stripMedia(messages, false), tools, opts, vision)
+	}
+	return choice, err
+}
+
+// refusedError is an answer that sending the same request again would not change.
+type refusedError struct {
+	status int
+	body   string
+}
+
+func (e *refusedError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.status, e.body) }
+
+func (e *refusedError) maybeForContent() bool {
+	return e.status == http.StatusBadRequest || e.status == http.StatusRequestEntityTooLarge || e.status == http.StatusUnprocessableEntity
 }
 
 // complete sends one chat completion request to r and returns the first choice.
@@ -625,7 +643,7 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 				"request_body", bodyForLog(data),
 				"response_body", strings.TrimSpace(string(respBody)),
 			)
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+			return nil, &refusedError{status: resp.StatusCode, body: strings.TrimSpace(string(respBody))}
 		}
 
 		// Cancel the per-attempt context when the caller closes the body,
