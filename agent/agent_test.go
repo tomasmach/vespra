@@ -222,7 +222,7 @@ func TestHistoryUserContentWithReply(t *testing.T) {
 func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.T) {
 	currentData := []byte("\x89PNG\r\n\x1a\ncurrent image")
 	refData := []byte("\xff\xd8\xff referenced image")
-	var refDownloads atomic.Int32
+	var refDownloads, failedDownloads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/current.png":
@@ -235,6 +235,11 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Write(refData)
 		case "/ignored.mp4":
+		case "/photo.heic":
+			w.Write([]byte("heic photo"))
+		case "/failed.png":
+			failedDownloads.Add(1)
+			w.WriteHeader(http.StatusNotFound)
 		default:
 			t.Errorf("unexpected image request path %q", r.URL.Path)
 		}
@@ -253,23 +258,32 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 		Author:  &discordgo.User{ID: "1", Username: "alice"},
 		Attachments: []*discordgo.MessageAttachment{
 			{ContentType: "image/png", URL: srv.URL + "/current.png"},
+			{ContentType: "image/png", URL: srv.URL + "/failed.png"},
+			{ContentType: "image/heic", URL: srv.URL + "/photo.heic"},
 		},
 		ReferencedMessage: refMsg,
 	}
 
-	downloaded := downloadMediaParts(context.Background(), srv.Client(), &imageCache{}, newDownloadSlots(), true, refMsg)
+	downloaded := downloadMediaParts(context.Background(), srv.Client(), &imageCache{}, newDownloadSlots(), true, m, refMsg)
+	triedForModel := failedDownloads.Load()
 	got := collectImageDataURLs(context.Background(), srv.Client(), []*discordgo.MessageCreate{{Message: m}}, downloaded)
 
 	wantCurrent := fmt.Sprintf("data:image/png;base64,%s", base64.StdEncoding.EncodeToString(currentData))
 	wantRef := fmt.Sprintf("data:image/jpeg;base64,%s", base64.StdEncoding.EncodeToString(refData))
-	if len(got) != 2 {
-		t.Fatalf("expected 2 image data URLs, got %d: %#v", len(got), got)
+	if n := failedDownloads.Load(); n != triedForModel {
+		t.Errorf("an image that just failed was tried %d more times", n-triedForModel)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 image data URLs, got %d: %#v", len(got), got)
+	}
+	if want := "data:image/heic;base64," + base64.StdEncoding.EncodeToString([]byte("heic photo")); got[1] != want {
+		t.Errorf("image in a format models do not take = %q, want %q", got[1], want)
 	}
 	if got[0] != wantCurrent {
 		t.Errorf("first image URL = %q, want %q", got[0], wantCurrent)
 	}
-	if got[1] != wantRef {
-		t.Errorf("second image URL = %q, want %q", got[1], wantRef)
+	if got[2] != wantRef {
+		t.Errorf("third image URL = %q, want %q", got[2], wantRef)
 	}
 }
 
@@ -340,9 +354,9 @@ func TestHasGifEmbeds(t *testing.T) {
 }
 
 func TestBuildCombinedUserMessageIncludesReferencedImageOnce(t *testing.T) {
-	var requests int
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		requests.Add(1)
 		w.Write([]byte("GIF89a screenshot bytes")) //nolint:errcheck
 	}))
 	defer srv.Close()
@@ -373,8 +387,8 @@ func TestBuildCombinedUserMessageIncludesReferencedImageOnce(t *testing.T) {
 	if m.ContentParts[1].Type != "image_url" {
 		t.Errorf("expected second part type=image_url, got %q", m.ContentParts[1].Type)
 	}
-	if requests != 2 {
-		t.Errorf("expected each image to be downloaded once, got %d requests", requests)
+	if n := requests.Load(); n != 2 {
+		t.Errorf("expected each image to be downloaded once, got %d requests", n)
 	}
 }
 

@@ -64,9 +64,6 @@ func (t *imageGenTool) Description() string {
 		"Send a short status message as inline text alongside the call, not via the reply tool."
 }
 
-// Parameters intentionally omits the deprecated image_size field: Call still
-// accepts it for backwards compatibility, but advertising it to the model only
-// costs prompt tokens.
 func (t *imageGenTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
@@ -85,7 +82,6 @@ func (t *imageGenTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		Prompt       string   `json:"prompt"`
 		Mode         string   `json:"mode"`
 		AspectRatio  string   `json:"aspect_ratio"`
-		ImageSize    string   `json:"image_size"`
 		ReferenceIDs []string `json:"reference_image_ids"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
@@ -94,7 +90,7 @@ func (t *imageGenTool) Call(ctx context.Context, args json.RawMessage) (string, 
 	if p.Prompt == "" {
 		return "Error: prompt is required", nil
 	}
-	aspectRatio := cmp.Or(p.AspectRatio, legacyImageSizeToAspectRatio(p.ImageSize), "auto")
+	aspectRatio := cmp.Or(p.AspectRatio, "auto")
 	mode := cmp.Or(p.Mode, "generate")
 	if mode != "generate" && mode != "edit" {
 		return "Error: mode must be either generate or edit", nil
@@ -146,23 +142,6 @@ func (t *imageGenTool) referenceImageDataURLs(ctx context.Context, ids []string)
 		return nil, fmt.Errorf("no reference IDs provided")
 	}
 	return urls, nil
-}
-
-func legacyImageSizeToAspectRatio(imageSize string) string {
-	switch imageSize {
-	case "square_hd", "square":
-		return "1:1"
-	case "portrait_4_3":
-		return "3:4"
-	case "portrait_16_9":
-		return "9:16"
-	case "landscape_4_3":
-		return "4:3"
-	case "landscape_16_9":
-		return "16:9"
-	default:
-		return imageSize
-	}
 }
 
 type falRequest struct {

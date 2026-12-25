@@ -317,6 +317,9 @@ const (
 	// than the 10 MB Discord allows in one file, so a connection that gets one
 	// such file within the client's timeout gets them too.
 	maxSharedDownloadBytes = 2_500_000
+	// A download that failed this fast is tried once more. A server that hangs
+	// would only make the answer wait twice as long.
+	maxQuickFailure = 2 * time.Second
 )
 
 func newDownloadSlots() chan struct{} {
@@ -347,7 +350,11 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, cache *ima
 			dataURL, cached := cache.get(cacheKey)
 			if !cached {
 				var err error
+				started := time.Now()
 				dataURL, err = downloadURLAsDataURL(ctx, httpClient, url, contentType)
+				if err != nil && time.Since(started) < maxQuickFailure {
+					dataURL, err = downloadURLAsDataURL(ctx, httpClient, url, contentType)
+				}
 				if err != nil {
 					slog.Warn("failed to download media, skipping", "error", err, "url", url)
 					return
@@ -566,7 +573,10 @@ func downloadedImage(parts []llm.ContentPart, sourceURL string) string {
 
 // collectImageDataURLs returns the images of msgs and of the messages they reply
 // to, for use as fal.ai edit inputs. It takes them from downloaded, the media
-// parts of the user message, and downloads only those that are missing there.
+// parts of the user message. It downloads only formats downloadMediaParts leaves
+// out: what is missing there otherwise has just failed to download or is not the
+// image it claims to be, and a server that does not answer would make the reply
+// wait again.
 func collectImageDataURLs(ctx context.Context, client *http.Client, msgs []*discordgo.MessageCreate, downloaded []llm.ContentPart) []string {
 	var attachments []*discordgo.MessageAttachment
 	for _, m := range msgs {
@@ -585,6 +595,9 @@ func collectImageDataURLs(ctx context.Context, client *http.Client, msgs []*disc
 		}
 		if dataURL := downloadedImage(downloaded, a.URL); dataURL != "" {
 			urls = append(urls, dataURL)
+			continue
+		}
+		if isModelImage(a.ContentType) {
 			continue
 		}
 		dataURL, err := downloadURLAsDataURL(ctx, client, a.URL, a.ContentType)

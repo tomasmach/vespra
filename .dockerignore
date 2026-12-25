@@ -3,6 +3,7 @@
 .env
 .playwright-mcp
 .worktrees
+/.dev
 /config/config.toml*
 /config/soul.md
 /config/souls

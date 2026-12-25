@@ -2,6 +2,7 @@ vespra
 *.png
 .playwright-mcp/
 .worktrees/
+/.dev/
 CLAUDE.LOCAL.md
 .DS_Store
 
