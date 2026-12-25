@@ -162,6 +162,7 @@ func TestChatRetriesTransientStatus(t *testing.T) {
 func TestChatRetriesErrorSentWithStatus200(t *testing.T) {
 	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
 	for name, failure := range map[string]string{
+		"cut off":            `{"choices":[{"message":{"role":"assistant","content":"hel`,
 		"instead of choices": `{"error":{"code":502,"message":"Provider returned error"}}`,
 		"inside a choice":    `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"error","error":{"code":502}}]}`,
 	} {
@@ -170,6 +171,10 @@ func TestChatRetriesErrorSentWithStatus200(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if requests.Add(1) == 1 {
 					w.Write([]byte(failure))
+					if name == "cut off" {
+						w.(http.Flusher).Flush() // sent in chunks, so the client sees the missing end
+						panic(http.ErrAbortHandler)
+					}
 					return
 				}
 				w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hello"}}]}`))
