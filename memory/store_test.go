@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tomasmach/vespra/config"
 	"github.com/tomasmach/vespra/llm"
@@ -447,6 +448,41 @@ func TestRecallRespectsSimThreshold(t *testing.T) {
 	}
 	if len(results3) != 0 {
 		t.Errorf("expected no results above the similarity threshold, got %d", len(results3))
+	}
+}
+
+func TestRecallSearchesKeywordsWhenEmbeddingHangs(t *testing.T) {
+	var hang atomic.Bool
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hang.Load() {
+			<-release
+			return
+		}
+		w.Write([]byte(`{"data":[{"embedding":[1,0]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	store := newTestStore(t, srv)
+	ctx := context.Background()
+	if _, err := store.Save(ctx, "Tomas likes hiking", "srv1", "user1", "", 0.5, 0); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+	original := recallEmbedTimeout
+	recallEmbedTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { recallEmbedTimeout = original })
+	hang.Store(true)
+
+	start := time.Now()
+	rows, err := store.Recall(ctx, "hiking", "srv1", 5, 0)
+	if err != nil {
+		t.Fatalf("Recall() error: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Errorf("expected the memory found by keyword, got %d", len(rows))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("Recall() waited %v for the hanging embedding", elapsed)
 	}
 }
 
