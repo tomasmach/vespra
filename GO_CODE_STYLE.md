@@ -4,30 +4,7 @@ Conventions for Vespra. Follow these exactly. When in doubt, consistency with ex
 
 ## Project Structure
 
-Single binary. No workspace, no sub-modules. Entry point is `main.go`.
-
-```
-.
-├── main.go             — wires everything together: config → LLM → memory → bot → router
-├── agent/
-│   ├── agent.go        — per-channel conversation loop
-│   └── router.go       — maps channel IDs to running agent goroutines
-├── bot/
-│   └── bot.go          — thin discordgo wrapper
-├── config/
-│   └── config.go       — TOML loading and validation
-├── llm/
-│   └── llm.go          — HTTP client for the Experiential Labs gateway (chat + embeddings)
-├── memory/
-│   ├── store.go        — SQLite save/forget/load
-│   ├── search.go       — hybrid cosine + LIKE search
-│   └── rrf.go          — Reciprocal Rank Fusion
-├── migrations/         — SQL migration files
-├── soul/
-│   └── soul.go         — personality prompt resolution
-└── tools/
-    └── tools.go        — Tool interface and registry
-```
+Single binary. No workspace, no sub-modules. Entry point is `main.go`. `README.md` lists the packages.
 
 Prefer adding to existing files over creating new ones. New files only for new logical components.
 
@@ -60,13 +37,13 @@ Use blank imports (`_ "pkg"`) only for side-effect registration (e.g., database 
 | Kind | Convention | Examples |
 |------|-----------|----------|
 | Packages | short, lowercase, no underscores | `agent`, `llm`, `memory` |
-| Types | `PascalCase`, descriptive | `ChannelAgent`, `MemoryStore`, `ToolRegistry` |
-| Interfaces | noun or noun phrase | `Tool`, `Store` |
+| Types | `PascalCase`, descriptive | `ChannelAgent`, `AgentResources`, `Registry` |
+| Interfaces | noun or noun phrase | `Tool`, `AgentOps` |
 | Functions (public) | `PascalCase`, verb-first for actions | `Route`, `Save`, `WaitForDrain` |
 | Functions (private) | `camelCase`, verb-first for actions | `buildMessages`, `splitMessage` |
 | Methods | same as functions | `(a *ChannelAgent) run(...)` |
 | Variables | `camelCase`, full words | `channelID`, `serverID`, `httpClient` |
-| Constants | `camelCase` (private) or `PascalCase` (public) | `maxRetries`, `DefaultMode` |
+| Constants | `camelCase` (private) or `PascalCase` (public) | `spamThreshold`, `ModeSmart` |
 | Receiver names | short, one or two letters | `a` for Agent, `r` for Router, `s` for Store, `c` for Client |
 
 Never abbreviate: `channelID` not `chID`, `serverID` not `sid`. Common short forms are fine when universally understood: `cfg`, `ctx`, `err`.
@@ -76,7 +53,7 @@ Never abbreviate: `channelID` not `chID`, `serverID` not `sid`. Common short for
 Field ordering:
 
 1. Identity (`id`, `channelID`, `serverID`)
-2. Dependencies and shared resources (`cfg`, `llm`, `mem`, `session`)
+2. Dependencies and shared resources (`cfgStore`, `llm`, `resources`)
 3. State and data (`history`, `soulText`)
 4. Channels (always last: `msgCh`)
 
@@ -85,10 +62,9 @@ type ChannelAgent struct {
     channelID string
     serverID  string
 
-    cfg     *config.Config
-    llm     *llm.Client
-    mem     *memory.Store
-    session *discordgo.Session
+    cfgStore  *config.Store
+    llm       *llm.Client
+    resources *AgentResources
 
     soulText string
     history  []llm.Message
@@ -104,15 +80,14 @@ Fields are private by default. Only export what forms the package's public API.
 Name constructors `New` or `new` (private). Return a pointer. Set defaults explicitly.
 
 ```go
-func newChannelAgent(channelID, serverID string, cfg *config.Config, llmClient *llm.Client, mem *memory.Store, session *discordgo.Session, soulText string) *ChannelAgent {
+func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClient *llm.Client, ...) *ChannelAgent {
     return &ChannelAgent{
         channelID: channelID,
         serverID:  serverID,
-        cfg:       cfg,
+        cfgStore:  cfgStore,
         llm:       llmClient,
-        mem:       mem,
-        session:   session,
-        soulText:  soulText,
+        // ...
+        soulText:  soul.Load(cfgStore.Get(), serverID),
         msgCh:     make(chan *discordgo.MessageCreate, 100),
     }
 }
@@ -183,8 +158,8 @@ slog.Info("channel agent idle timeout", "channel_id", a.channelID)
 Pass `ctx context.Context` as the first parameter to any function that does I/O.
 
 ```go
-func (s *Store) Save(ctx context.Context, content string, ...) (string, error)
-func (c *Client) Chat(ctx context.Context, msgs []Message, ...) (*Response, error)
+func (s *Store) Save(ctx context.Context, content string, ...) (SaveResult, error)
+func (c *Client) Chat(ctx context.Context, messages []Message, ...) (Choice, error)
 ```
 
 Use `context.WithTimeout` or `context.WithCancel` to bound operations. Propagate cancellation through goroutines via `ctx.Done()`.
@@ -207,7 +182,7 @@ case <-ctx.Done():
 r.wg.Add(1)
 go func() {
     defer r.wg.Done()
-    a.run(r.ctx)
+    a.run(agentCtx, turnCtx)
     // cleanup after goroutine exits
     r.mu.Lock()
     delete(r.agents, channelID)
@@ -306,7 +281,7 @@ package memory
 **Exported symbols** get doc comments:
 ```go
 // Route delivers a message to the appropriate channel agent, spawning one if needed.
-func (r *Router) Route(msg *discordgo.MessageCreate) {
+func (r *Router) Route(s *discordgo.Session, msg *discordgo.MessageCreate) {
 ```
 
 **Inline comments** for non-obvious behavior:
@@ -359,13 +334,13 @@ Pass behavior as `func` values rather than creating new interfaces when there's 
 
 ```go
 sendFn := func(content string) error {
-    _, err := a.session.ChannelMessageSend(msg.ChannelID, content)
+    _, err := a.resources.Session.ChannelMessageSend(msg.ChannelID, content)
     return err
 }
 reactFn := func(emoji string) error {
-    return a.session.MessageReactionAdd(msg.ChannelID, msg.ID, emoji)
+    return a.resources.Session.MessageReactionAdd(msg.ChannelID, msg.ID, emoji)
 }
-reg := tools.NewDefaultRegistry(a.mem, a.serverID, sendFn, reactFn)
+reg := tools.NewReplyOnlyRegistry(sendFn, reactFn, cfg.Agent.MaxReplyParts)
 ```
 
 ## String Building
@@ -426,7 +401,7 @@ Test files live alongside the code they test (`store_test.go` next to `store.go`
 ```go
 func TestMemoryRoundtrip(t *testing.T) {
     store := openTestStore(t)
-    id, err := store.Save(context.Background(), "test fact", ...)
+    _, err := store.Save(context.Background(), "test fact", ...)
     if err != nil {
         t.Fatal(err)
     }
