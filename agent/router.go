@@ -62,6 +62,8 @@ type Router struct {
 	agents           map[string]*ChannelAgent // keyed by channelID
 	ctx              context.Context
 	cfgStore         *config.Store
+	appliedCfg       *config.Config // config agentsByServerID was built from
+	globalDBPath     string         // memory.db_path at startup; a new one needs a restart
 	llm              *llm.Client
 	defaultSession   *discordgo.Session
 	agentsByServerID map[string]*AgentResources
@@ -87,6 +89,8 @@ func NewRouter(ctx context.Context, cfgStore *config.Store, llmClient *llm.Clien
 		agents:           make(map[string]*ChannelAgent),
 		ctx:              ctx,
 		cfgStore:         cfgStore,
+		appliedCfg:       cfg,
+		globalDBPath:     cfg.Memory.DBPath,
 		llm:              llmClient,
 		defaultSession:   defaultSession,
 		agentsByServerID: agentsByServerID,
@@ -147,6 +151,7 @@ func (r *Router) Route(msg *discordgo.MessageCreate) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.applyConfig()
 
 	resources, ok := r.agentsByServerID[serverID]
 	if !ok {
@@ -193,6 +198,7 @@ func (r *Router) Route(msg *discordgo.MessageCreate) {
 // several bots in a channel only the one owning the agent records it.
 func (r *Router) RouteReaction(s *discordgo.Session, reaction *discordgo.MessageReactionAdd) {
 	r.mu.Lock()
+	r.applyConfig()
 	agent, ok := r.agents[reaction.ChannelID]
 	r.mu.Unlock()
 	if !ok || agent.resources.Session != s {
@@ -288,6 +294,7 @@ func (r *Router) FireTask(ctx context.Context, task schedule.Task) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	r.applyConfig()
 	resources := r.agentsByServerID[task.ServerID]
 	if resources == nil {
 		resources = r.loadAgent(task.ServerID)
@@ -309,6 +316,7 @@ func (r *Router) FireTask(ctx context.Context, task schedule.Task) bool {
 func (r *Router) MemoryForServer(serverID string) *memory.Store {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.applyConfig()
 	if res, ok := r.agentsByServerID[serverID]; ok {
 		return res.Memory
 	}
@@ -339,6 +347,21 @@ func (r *Router) sessionFor(a *config.AgentConfig) *discordgo.Session {
 	return nil
 }
 
+// applyConfig reloads every loaded agent when the config changed since the last
+// call. Must be called with r.mu held.
+func (r *Router) applyConfig() {
+	cfg := r.cfgStore.Get()
+	if cfg == r.appliedCfg {
+		return
+	}
+	r.appliedCfg = cfg
+	for serverID := range r.agentsByServerID {
+		if !strings.HasPrefix(serverID, "DM:") {
+			r.loadAgent(serverID)
+		}
+	}
+}
+
 // loadAgent makes agentsByServerID match the current config for one server and
 // returns its resources, or nil when the config has no usable agent for it. An
 // agent that is already loaded keeps its Discord session when its new token needs
@@ -358,6 +381,11 @@ func (r *Router) loadAgent(serverID string) *AgentResources {
 
 	old := r.agentsByServerID[serverID]
 	delete(r.agentsByServerID, serverID)
+	defer func() {
+		if old != nil && !old.sameForChannels(r.agentsByServerID[serverID]) {
+			r.detachChannels(serverID)
+		}
+	}()
 	a := cfg.AgentByServerID(serverID)
 	if a == nil {
 		return nil
@@ -374,7 +402,7 @@ func (r *Router) loadAgent(serverID string) *AgentResources {
 		slog.Warn("agent has custom token and was added after startup; restart required", "agent", a.ID, "server_id", serverID)
 		return nil
 	}
-	mem, err := r.memoryStore(a.ResolveDBPath(cfg.Memory.DBPath))
+	mem, err := r.memoryStore(a.ResolveDBPath(r.globalDBPath))
 	if err != nil {
 		slog.Error("failed to open memory store for agent", "agent", a.ID, "server_id", serverID, "error", err)
 		return nil
@@ -383,6 +411,24 @@ func (r *Router) loadAgent(serverID string) *AgentResources {
 	r.agentsByServerID[serverID] = res
 	slog.Info("loaded agent from config", "agent", a.ID, "server_id", serverID)
 	return res
+}
+
+// sameForChannels reports whether channel agents running on res can go on after
+// the agent was reloaded as other. The rest of the config they read live.
+func (res *AgentResources) sameForChannels(other *AgentResources) bool {
+	return other != nil && res.Session == other.Session && res.Memory == other.Memory &&
+		slices.Equal(res.Config.IgnoreUsers, other.Config.IgnoreUsers)
+}
+
+// detachChannels makes the next message in each channel of a server start a new
+// channel agent. The running ones get no more messages, finish what they have
+// and exit when idle. Must be called with r.mu held.
+func (r *Router) detachChannels(serverID string) {
+	for channelID, a := range r.agents {
+		if a.serverID == serverID {
+			delete(r.agents, channelID)
+		}
+	}
 }
 
 // UnloadAgent applies the current config to a server's agent and drops the
