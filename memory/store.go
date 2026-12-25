@@ -167,7 +167,8 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 		slog.Warn("embed failed, skipping embedding", "error", embedErr)
 	}
 
-	// Dedup check: find an existing similar memory that is not about another user.
+	// Dedup check: find an existing similar memory about the same user, or about
+	// no user when this one names none.
 	if embedErr == nil && dedupThreshold > 0 {
 		matches, err := s.similar(ctx, serverID, vec, dedupThreshold)
 		if err != nil {
@@ -179,8 +180,8 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 			var existingContent string
 			err := s.db.QueryRowContext(ctx,
 				`SELECT content FROM memories WHERE id = ? AND server_id = ? AND forgotten = 0
-				 AND (? = '' OR TRIM(COALESCE(user_id, ''), ?) IN ('', ?))`,
-				match.id, serverID, bareUserID, tagMarks, bareUserID,
+				 AND TRIM(COALESCE(user_id, ''), ?) = ?`,
+				match.id, serverID, tagMarks, bareUserID,
 			).Scan(&existingContent)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue

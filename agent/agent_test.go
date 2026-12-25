@@ -354,9 +354,9 @@ func TestHasGifEmbeds(t *testing.T) {
 }
 
 func TestBuildCombinedUserMessageIncludesReferencedImageOnce(t *testing.T) {
-	var requests int
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		requests.Add(1)
 		w.Write([]byte("GIF89a screenshot bytes")) //nolint:errcheck
 	}))
 	defer srv.Close()
@@ -387,8 +387,8 @@ func TestBuildCombinedUserMessageIncludesReferencedImageOnce(t *testing.T) {
 	if m.ContentParts[1].Type != "image_url" {
 		t.Errorf("expected second part type=image_url, got %q", m.ContentParts[1].Type)
 	}
-	if requests != 2 {
-		t.Errorf("expected each image to be downloaded once, got %d requests", requests)
+	if n := requests.Load(); n != 2 {
+		t.Errorf("expected each image to be downloaded once, got %d requests", n)
 	}
 }
 

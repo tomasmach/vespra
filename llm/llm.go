@@ -479,7 +479,11 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 	case <-ctx.Done():
 		return choice, err
 	}
-	return c.requestChoice(ctx, r, body)
+	choice, err = c.requestChoice(ctx, r, body)
+	if err == nil && choice.failed() {
+		err = fmt.Errorf("provider error: %.512s", choice.Error)
+	}
+	return choice, err
 }
 
 var (
