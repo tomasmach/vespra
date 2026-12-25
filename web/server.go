@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -88,12 +89,42 @@ func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Rout
 
 	s.httpServer = &http.Server{
 		Addr:    addr,
-		Handler: mux,
+		Handler: refuseCrossSiteWrites(mux),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.shutdown = ctx.Done()
 	s.httpServer.RegisterOnShutdown(cancel)
 	return s
+}
+
+// refuseCrossSiteWrites answers 403 to state-changing requests that a browser
+// sends on behalf of another site. Clients that send neither Sec-Fetch-Site nor
+// Origin, such as curl, are not browsers and pass.
+func refuseCrossSiteWrites(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && isCrossSite(r) {
+			http.Error(w, "cross-site request refused", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isCrossSite(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return false
+	case "":
+		// Browsers leave Sec-Fetch-Site out on plain HTTP to anything but localhost.
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return false
+		}
+		u, err := url.Parse(origin)
+		return err != nil || u.Host != r.Host
+	default:
+		return true
+	}
 }
 
 // absPath returns path as an absolute path, or unchanged when the working

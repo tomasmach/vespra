@@ -413,6 +413,43 @@ func TestConfigSaveKeepsFileMode(t *testing.T) {
 	}
 }
 
+func TestCrossSiteWritesAreRefused(t *testing.T) {
+	ts := newTestServer(t, "")
+	for _, tc := range []struct {
+		name, fetchSite, origin string
+		want                    int
+	}{
+		{"curl", "", "", http.StatusOK},
+		{"web UI", "same-origin", ts.URL, http.StatusOK},
+		{"web UI over plain HTTP", "", ts.URL, http.StatusOK},
+		{"other site", "cross-site", "https://other.example", http.StatusForbidden},
+		{"other port on the same host", "same-site", "http://127.0.0.1:1", http.StatusForbidden},
+		{"other site over plain HTTP", "", "https://other.example", http.StatusForbidden},
+		{"sandboxed page", "", "null", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest("PUT", ts.URL+"/api/soul", strings.NewReader(`{"content":"x"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
 func TestUpsertAgent(t *testing.T) {
 	t.Run("valid input creates agent", func(t *testing.T) {
 		srv := newTestWebServer(t, "")
