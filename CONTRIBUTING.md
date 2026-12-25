@@ -26,9 +26,12 @@ Read [GO_CODE_STYLE.md](./GO_CODE_STYLE.md) before writing any code. It covers n
 make build
 make test
 make test JUNIT=report.xml   # also writes a JUnit report
+make dev                     # web UI on a free local port, without Discord
 ```
 
 The `Makefile` passes `-tags sqlite_fts5`, which the bot needs, and `-trimpath`, which lets every worktree and copy of the repo on one machine share compiled packages and most test results; tests that depend on where the copy is run again. Use the same flags for a single package: `go test -trimpath -tags sqlite_fts5 ./agent`.
+
+`make dev` needs no token or API key and prints the address it listens on. Its config, databases and logs are in `.dev/` of that worktree, so several copies run side by side; delete the folder to start over. The bot does not answer messages there and scheduled tasks do not run.
 
 ---
 
