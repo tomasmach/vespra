@@ -673,3 +673,40 @@ func TestSmartModeReadsTheMessageAfterTheBotSpoke(t *testing.T) {
 		})
 	}
 }
+
+// The model gets no further request after a reply that was its only call, but it
+// still gets one while content fetched next to a status reply waits for an answer.
+func TestTurnEndsAfterLoneReply(t *testing.T) {
+	step := func(calls ...string) string {
+		return `{"role":"assistant","tool_calls":[` + strings.Join(calls, ",") + `]}`
+	}
+	reply := func(text string) string {
+		return fmt.Sprintf(`{"id":"r","type":"function","function":{"name":"reply","arguments":"{\"content\":\"%s\"}"}}`, text)
+	}
+	const (
+		search = `{"id":"s","type":"function","function":{"name":"search_messages","arguments":"{\"content\":\"pivo\"}"}}`
+		react  = `{"id":"e","type":"function","function":{"name":"react","arguments":"{\"emoji\":\"👍\"}"}}`
+	)
+	for _, tc := range []struct {
+		name         string
+		steps        []string
+		wantRequests int
+	}{
+		{"answer", []string{step(reply("V osm."))}, 1},
+		{"status reply with search, then answer", []string{step(reply("Hledám."), search), step(reply("V osm."))}, 2},
+		{"status reply repeated before the answer", []string{step(reply("Hledám."), search), step(reply("Hledám.")), step(reply("V osm."))}, 3},
+		{"reply with a reaction", []string{step(reply("V osm."), react)}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, tc.steps...)
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u2", "jacky32", "<@bot> kdy jde roytak na pivo", time.Time{})})
+			if len(rec.requests) != tc.wantRequests {
+				t.Errorf("%d chat requests, want %d", len(rec.requests), tc.wantRequests)
+			}
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "jacky32", "<@bot> dík", time.Time{})})
+			if next := rec.requests[len(rec.requests)-1]; !strings.Contains(next[len(next)-1], "dík") {
+				t.Errorf("the next turn sent %q, want it to end with the new message", next)
+			}
+		})
+	}
+}

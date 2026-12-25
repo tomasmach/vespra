@@ -2084,6 +2084,14 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			break
 		}
 
+		// A lone reply is the answer unless fetched content still waits for one.
+		// Scheduled tasks go on: a recurring one may still have to cancel itself.
+		onlyReplied := len(choice.Message.ToolCalls) == 1 && choice.Message.ToolCalls[0].Function.Name == tools.ToolNameReply
+		startedByMessage := tp.lastMessageID != ""
+		if onlyReplied && startedByMessage && tp.reg.Replied && !tp.reg.WebFetchCalled {
+			break
+		}
+
 		// General post-reply cap: allow 1 more iteration for react/memory, then stop.
 		if tp.reg.Replied && postReplyIter < 0 {
 			postReplyIter = iter
