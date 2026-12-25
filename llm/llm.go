@@ -15,6 +15,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -488,7 +489,7 @@ var (
 
 func (c *Client) requestChoice(ctx context.Context, r route, body map[string]any) (Choice, error) {
 	slog.Debug("llm chat dispatch", "model", r.model, "base_url", r.apiBase)
-	respBody, err := c.post(ctx, r.apiBase+"/chat/completions", r.apiKey, body)
+	respBody, err := c.post(ctx, r.apiBase+"/chat/completions", r.apiKey, body, maxChatWait)
 	if err != nil {
 		return Choice{}, err
 	}
@@ -553,7 +554,7 @@ func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
 	}
 
 	base := cmp.Or(cfg.EmbeddingBaseURL, c.apiBase())
-	respBody, err := c.post(ctx, base+"/embeddings", cmp.Or(cfg.EmbeddingKey, cfg.ExplabsKey), body)
+	respBody, err := c.post(ctx, base+"/embeddings", cmp.Or(cfg.EmbeddingKey, cfg.ExplabsKey), body, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -585,11 +586,27 @@ func (c *cancelOnClose) Close() error {
 	return err
 }
 
+// maxChatWait is the longest pause a busy provider can ask for before a chat
+// request is sent again. The channel answers nobody in that time.
+const maxChatWait = 10 * time.Second
+
+// retryAfter returns the seconds in the Retry-After header, 0 when it is
+// missing or a date.
+func retryAfter(resp *http.Response) time.Duration {
+	seconds, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 var retryDelays = []time.Duration{500 * time.Millisecond, 1000 * time.Millisecond}
 
 // post sends a JSON POST request to the given URL with retry on transient errors.
 // Returns the response body on success; the caller must close it.
-func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCloser, error) {
+// maxWait is the longest pause a Retry-After header can ask for; a longer one is
+// ignored, because the next try would fail as well.
+func (c *Client) post(ctx context.Context, url, key string, body any, maxWait time.Duration) (io.ReadCloser, error) {
 	cfg := c.cfgStore.Get()
 	timeout := time.Duration(cfg.LLM.RequestTimeoutSeconds) * time.Second
 
@@ -602,14 +619,17 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 	}
 
 	var lastErr error
+	var askedWait time.Duration
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			select {
-			case <-time.After(retryDelays[attempt-1]):
+			case <-time.After(max(retryDelays[attempt-1], askedWait)):
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		}
+
+		askedWait = 0
 
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, timeout)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, url, bytes.NewReader(data))
@@ -630,6 +650,10 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			resp.Body.Close()
 			attemptCancel()
+			askedWait = retryAfter(resp)
+			if askedWait > maxWait {
+				askedWait = 0
+			}
 			lastErr = fmt.Errorf("transient HTTP %d", resp.StatusCode)
 			continue
 		}

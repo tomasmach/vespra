@@ -224,6 +224,30 @@ func TestChatAnswersWithoutImagesTheProviderRefuses(t *testing.T) {
 	}
 }
 
+// Saving a memory must not wait: it goes on without the embedding, and a memory
+// extraction that runs out of time saves nothing.
+func TestOnlyChatWaitsAsLongAsTheProviderAsks(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	client := clientWithBaseURL(t, srv.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := client.Embed(ctx, "hi"); err == nil || ctx.Err() != nil || requests.Load() != 3 {
+		t.Errorf("Embed() = %v after %d requests, want an error after 3 without a wait", err, requests.Load())
+	}
+	requests.Store(0)
+	if _, err := client.Chat(ctx, []llm.Message{{Role: "user", Content: "hi"}}, nil, nil); err == nil || requests.Load() != 1 {
+		t.Errorf("Chat() = %v after %d requests, want it to wait for the provider", err, requests.Load())
+	}
+}
+
 func TestChatFailsFastOn4xx(t *testing.T) {
 	var callCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
