@@ -159,6 +159,34 @@ func TestChatRetriesTransientStatus(t *testing.T) {
 	}
 }
 
+func TestChatRetriesErrorSentWithStatus200(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
+	for name, failure := range map[string]string{
+		"instead of choices": `{"error":{"code":502,"message":"Provider returned error"}}`,
+		"inside a choice":    `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"error","error":{"code":502}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					w.Write([]byte(failure))
+					return
+				}
+				w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hello"}}]}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			choice, err := clientWithBaseURL(t, srv.URL).Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
+			if err != nil || choice.Message.Content != "hello" {
+				t.Errorf("answer = %q, %v, want the answer to the second request", choice.Message.Content, err)
+			}
+			if n := requests.Load(); n != 2 {
+				t.Errorf("%d requests, want 2", n)
+			}
+		})
+	}
+}
+
 func TestChatFailsFastOn4xx(t *testing.T) {
 	var callCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +206,7 @@ func TestChatFailsFastOn4xx(t *testing.T) {
 }
 
 func TestChatReportsErrorSentWithStatus200(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"error":{"code":502,"message":"Provider returned error"}}`))
 	}))

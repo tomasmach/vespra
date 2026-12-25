@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -154,6 +155,15 @@ type Choice struct {
 	Model        string `json:"-"`
 	Provider     string `json:"-"`
 	Usage        Usage  `json:"-"`
+}
+
+// failed reports whether the provider returned an error instead of an answer.
+func (c Choice) failed() bool {
+	return isError(c.Error) && c.Message.Content == "" && len(c.Message.ToolCalls) == 0
+}
+
+func isError(field json.RawMessage) bool {
+	return len(field) > 0 && string(field) != "null"
 }
 
 // LogAttrs returns response metadata for diagnosing empty or failed completions.
@@ -411,6 +421,8 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefin
 }
 
 // complete sends one chat completion request to r and returns the first choice.
+// A provider can report a passing failure inside a successful response, which
+// post cannot see, so such a request is sent once more.
 // vision marks a request to the vision model, which gets no reasoning effort.
 func (c *Client) complete(ctx context.Context, r route, messages []Message, tools []ToolDefinition, opts *ChatOptions, vision bool) (Choice, error) {
 	cfg := c.cfgStore.Get().LLM
@@ -437,6 +449,22 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 		}
 	}
 
+	choice, err := c.requestChoice(ctx, r, body)
+	if !errors.Is(err, errNoChoices) && !choice.failed() {
+		return choice, err
+	}
+	slog.Warn("no answer in a successful llm response, retrying once", append(choice.LogAttrs(), "request_error", err)...)
+	select {
+	case <-time.After(retryDelays[0]):
+	case <-ctx.Done():
+		return choice, err
+	}
+	return c.requestChoice(ctx, r, body)
+}
+
+var errNoChoices = errors.New("no choices in response")
+
+func (c *Client) requestChoice(ctx context.Context, r route, body map[string]any) (Choice, error) {
 	slog.Debug("llm chat dispatch", "model", r.model, "base_url", r.apiBase)
 	respBody, err := c.post(ctx, r.apiBase+"/chat/completions", r.apiKey, body)
 	if err != nil {
@@ -449,10 +477,10 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 		return Choice{}, fmt.Errorf("decode response: %w", err)
 	}
 	if len(result.Choices) == 0 {
-		if len(result.Error) > 0 && string(result.Error) != "null" {
-			return Choice{}, fmt.Errorf("error in response: %.512s", result.Error)
+		if isError(result.Error) {
+			return Choice{}, fmt.Errorf("%w: %.512s", errNoChoices, result.Error)
 		}
-		return Choice{}, fmt.Errorf("no choices in response")
+		return Choice{}, errNoChoices
 	}
 	choice := result.Choices[0]
 	choice.GenerationID = result.ID
