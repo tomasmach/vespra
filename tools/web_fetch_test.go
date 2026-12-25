@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -56,6 +57,24 @@ func TestIsPublicAddress(t *testing.T) {
 	} {
 		if got := isPublicAddress(netip.MustParseAddr(address)); got != want {
 			t.Errorf("isPublicAddress(%s) = %v, want %v", address, got, want)
+		}
+	}
+}
+
+func TestIsOwnAddress(t *testing.T) {
+	ownAddresses := []net.Addr{
+		&net.IPNet{IP: net.ParseIP("203.0.113.5"), Mask: net.CIDRMask(24, 32)},
+		&net.IPNet{IP: net.ParseIP("2a01:4f8:1::5"), Mask: net.CIDRMask(64, 128)},
+	}
+	for address, want := range map[string]bool{
+		"203.0.113.5":        true,
+		"::ffff:203.0.113.5": true,
+		"2a01:4f8:1::5":      true,
+		"203.0.113.6":        false,
+		"2a01:4f8:1::6":      false,
+	} {
+		if got := isOwnAddress(netip.MustParseAddr(address), ownAddresses); got != want {
+			t.Errorf("isOwnAddress(%s) = %v, want %v", address, got, want)
 		}
 	}
 }
