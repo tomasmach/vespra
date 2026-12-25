@@ -522,6 +522,28 @@ func TestCustomTokenAgentSurvivesSettingsChange(t *testing.T) {
 	}
 }
 
+func TestFireTaskKeepsTaskWhenMemoryStoreCannotOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	writeAgentsConfig(t, path, "[[agents]]\nid=\"a\"\nserver_id=\"srv1\"\n")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "agents"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore, err := config.NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRouter(t.Context(), cfgStore, llm.New(cfgStore), newTestDiscordSession("bot1", "Vespra"), map[string]*AgentResources{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.FireTask(t.Context(), schedule.Task{ID: 1, ServerID: "srv1", ChannelID: "chan1"}) {
+		t.Error("task of a configured server was dropped")
+	}
+	if r.FireTask(t.Context(), schedule.Task{ID: 2, ServerID: "removed", ChannelID: "chan1"}) {
+		t.Error("task of a removed server was kept")
+	}
+}
+
 type scheduledTaskTransport struct {
 	baseURL string
 }

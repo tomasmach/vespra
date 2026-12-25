@@ -292,7 +292,9 @@ func (r *Router) SetScheduleStore(store *schedule.Store) {
 }
 
 // FireTask hands a due task to its channel agent. It returns false when the
-// task's server no longer has an agent, so the task should be dropped.
+// config no longer has the task's server, so the task should be dropped. An agent
+// that cannot run now keeps its tasks: a recurring one waits for its next run, a
+// one-shot one is retried.
 func (r *Router) FireTask(ctx context.Context, task schedule.Task) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -303,6 +305,10 @@ func (r *Router) FireTask(ctx context.Context, task schedule.Task) bool {
 	resources := r.agentsByServerID[task.ServerID]
 	if resources == nil {
 		resources = r.loadAgent(task.ServerID)
+		if resources == nil && r.appliedCfg.AgentByServerID(task.ServerID) != nil {
+			slog.Warn("postponing task, its agent cannot run now", "server_id", task.ServerID, "task_id", task.ID)
+			return true
+		}
 		if resources == nil {
 			slog.Warn("dropping task for unavailable agent", "server_id", task.ServerID, "task_id", task.ID)
 			return false
