@@ -53,6 +53,7 @@ Change one of these only when the task asks for it, and update the line here in 
 
 - Discord messages split at the 2000-char limit, after a line break or space so words stay whole. Discord has no tables, so the prompt forbids them and any markdown table outside a code block is sent as a list
 - Bot messages may ping users but never @everyone, @here or roles. In a server channel the first part of an answer is a Discord reply to the triggering message only when other messages arrived after it; later parts, scheduled tasks and search results are plain messages
+- The typing indicator shows as soon as a message arrives that is addressed to the bot (in `all` mode every message), while the bot still waits for more messages. In `smart` mode other messages never show it, because the bot may stay silent
 - Bot messages suppress link previews; generated images still show because they are uploaded as attachments
 
 ### Memory and scheduled tasks

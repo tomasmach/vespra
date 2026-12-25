@@ -741,6 +741,7 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 
 	var (
 		coalesceBuffer []*discordgo.MessageCreate
+		typingShown    bool // for the messages in coalesceBuffer
 		debounceTimer  *time.Timer
 		deadlineTimer  *time.Timer
 		// An answer that skipped time already waited in the queue ends sooner.
@@ -763,6 +764,7 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 		}
 		msgs := coalesceBuffer
 		coalesceBuffer = nil
+		typingShown = false
 		stopTimer(debounceTimer)
 		debounceTimer = nil
 		stopTimer(deadlineTimer)
@@ -794,6 +796,10 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 				a.handleMessages(turnCtx, []*discordgo.MessageCreate{msg.MessageCreate})
 			} else {
 				coalesceBuffer = append(coalesceBuffer, msg.MessageCreate)
+				if !typingShown && a.showsTypingFor(cfg, msg.MessageCreate) {
+					typingShown = true
+					go a.showTyping()
+				}
 				stopTimer(debounceTimer)
 				debounce := time.Duration(cfg.Agent.CoalesceDebounceMs) * time.Millisecond
 				debounceTimer = time.NewTimer(time.Until(msg.arrivedAt.Add(debounce)))
@@ -2260,14 +2266,31 @@ func (a *ChannelAgent) runMemoryExtraction(ctx context.Context, history []llm.Me
 	}()
 }
 
+// showsTypingFor reports whether msg alone is enough for a turn that shows the
+// typing indicator. In smart mode the bot may stay silent on other messages.
+func (a *ChannelAgent) showsTypingFor(cfg *config.Config, msg *discordgo.MessageCreate) bool {
+	switch cfg.ResolveResponseMode(a.serverID, msg.ChannelID, a.parentID) {
+	case config.ModeNone:
+		return false
+	case config.ModeAll:
+		return true
+	}
+	bot := a.resources.Session.State.User
+	return isAddressedToBot(msg, bot.ID, bot.Username)
+}
+
+func (a *ChannelAgent) showTyping() {
+	if err := a.resources.Session.ChannelTyping(a.channelID); err != nil {
+		a.logger.Warn("channel typing error", "error", err, "channel_id", a.channelID)
+	}
+}
+
 // startTyping sends a typing indicator immediately and refreshes every 8 seconds
 // until the returned cancel function is called.
 func (a *ChannelAgent) startTyping(ctx context.Context) context.CancelFunc {
 	typingCtx, cancel := context.WithCancel(ctx)
 	go func() {
-		if err := a.resources.Session.ChannelTyping(a.channelID); err != nil {
-			a.logger.Warn("channel typing error", "error", err, "channel_id", a.channelID)
-		}
+		a.showTyping()
 		ticker := time.NewTicker(8 * time.Second)
 		defer ticker.Stop()
 		for {
