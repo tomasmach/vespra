@@ -167,7 +167,7 @@ Use `context.WithTimeout` or `context.WithCancel` to bound operations. Propagate
 ```go
 select {
 case msg := <-a.msgCh:
-    a.handleMessage(ctx, msg)
+    a.handleMessages(ctx, []*discordgo.MessageCreate{msg})
 case <-time.After(idleTimeout):
     return
 case <-ctx.Done():
