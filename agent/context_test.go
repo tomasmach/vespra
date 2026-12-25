@@ -258,17 +258,31 @@ func (c *countingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-type failFirstTransport struct{ countingTransport }
+type failFirstTransport struct {
+	countingTransport
+	failures int32
+}
 
 func (f *failFirstTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := f.countingTransport.RoundTrip(req)
-	if err == nil && f.requests.Load() == 1 {
+	if err == nil && f.requests.Load() <= f.failures {
 		resp.StatusCode = http.StatusInternalServerError
 	}
 	return resp, err
 }
 
-// A failed download is tried again on the next turn. Once the image is here,
+func TestImageDownloadThatFailsOnceStillReachesTheModel(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, seesImagesModelList, nil, `{"role":"assistant","content":"Hezký."}`)
+	a.httpClient = &http.Client{Transport: &failFirstTransport{failures: 1}}
+
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{imageMsg(a)})
+
+	if len(rec.requests) != 1 || !strings.Contains(rec.requests[0][0], `"image_url"`) {
+		t.Errorf("model got %.300q, want the attached image", rec.requests)
+	}
+}
+
+// A download that failed twice is tried again on the next turn. Once the image is here,
 // later turns reuse it even though Discord has signed its URL anew.
 func TestEarlierImageIsDownloadedOnce(t *testing.T) {
 	signed := func(signature string) string {
@@ -278,13 +292,13 @@ func TestEarlierImageIsDownloadedOnce(t *testing.T) {
 	channelMessages := []string{signed("1")}
 	a, rec := newContextTestAgent(t, config.ModeMention,
 		`{"data":[{"id":"main-model","architecture":{"input_modalities":["image","text"]}}]}`, channelMessages, reply, reply, reply)
-	downloads := &failFirstTransport{}
+	downloads := &failFirstTransport{failures: 2}
 	a.httpClient = &http.Client{Transport: downloads}
 
 	for i, turn := range []struct {
 		wantImage     bool
 		wantDownloads int32
-	}{{false, 1}, {true, 2}, {true, 2}} {
+	}{{false, 2}, {true, 3}, {true, 3}} {
 		rec.mu.Lock()
 		channelMessages[0] = signed(fmt.Sprint(i + 1))
 		rec.mu.Unlock()
