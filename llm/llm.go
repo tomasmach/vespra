@@ -421,8 +421,9 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefin
 }
 
 // complete sends one chat completion request to r and returns the first choice.
-// A provider can report a passing failure inside a successful response, which
-// post cannot see, so such a request is sent once more.
+// A provider can report a passing failure inside a successful response or drop
+// the connection in the middle of it. post cannot see either, so such a request
+// is sent once more.
 // vision marks a request to the vision model, which gets no reasoning effort.
 func (c *Client) complete(ctx context.Context, r route, messages []Message, tools []ToolDefinition, opts *ChatOptions, vision bool) (Choice, error) {
 	cfg := c.cfgStore.Get().LLM
@@ -450,7 +451,7 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 	}
 
 	choice, err := c.requestChoice(ctx, r, body)
-	if !errors.Is(err, errNoChoices) && !choice.failed() {
+	if !errors.Is(err, errNoChoices) && !errors.Is(err, errInterrupted) && !choice.failed() {
 		return choice, err
 	}
 	slog.Warn("no answer in a successful llm response, retrying once", append(choice.LogAttrs(), "request_error", err)...)
@@ -462,7 +463,10 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 	return c.requestChoice(ctx, r, body)
 }
 
-var errNoChoices = errors.New("no choices in response")
+var (
+	errNoChoices   = errors.New("no choices in response")
+	errInterrupted = errors.New("response interrupted")
+)
 
 func (c *Client) requestChoice(ctx context.Context, r route, body map[string]any) (Choice, error) {
 	slog.Debug("llm chat dispatch", "model", r.model, "base_url", r.apiBase)
@@ -474,7 +478,14 @@ func (c *Client) requestChoice(ctx context.Context, r route, body map[string]any
 
 	var result ChatResponse
 	if err := json.NewDecoder(respBody).Decode(&result); err != nil {
-		return Choice{}, fmt.Errorf("decode response: %w", err)
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		notJSON := errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
+		outOfTime := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+		if notJSON || outOfTime {
+			return Choice{}, fmt.Errorf("decode response: %w", err)
+		}
+		return Choice{}, fmt.Errorf("%w: %w", errInterrupted, err)
 	}
 	if len(result.Choices) == 0 {
 		if isError(result.Error) {
