@@ -41,7 +41,8 @@ type Config struct {
 }
 
 type WebConfig struct {
-	Addr string `toml:"addr"` // default "127.0.0.1:8080"
+	Addr         string   `toml:"addr"`          // default "127.0.0.1:8080"
+	AllowedHosts []string `toml:"allowed_hosts"` // names the web UI may be opened under besides localhost, IP addresses and the name in addr
 }
 
 type BotConfig struct {
