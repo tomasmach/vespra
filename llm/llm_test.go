@@ -192,6 +192,20 @@ func TestChatRetriesErrorSentWithStatus200(t *testing.T) {
 	}
 }
 
+// A one-shot reminder is deleted when its model call returns no error.
+func TestChatFailsWhenTheErrorInsideAChoiceRepeats(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"error","error":{"code":502}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := clientWithBaseURL(t, srv.URL).Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "502") {
+		t.Errorf("error = %v, want the provider error", err)
+	}
+}
+
 func TestChatAnswersWithoutImagesTheProviderRefuses(t *testing.T) {
 	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
