@@ -46,7 +46,8 @@ Change one of these only when the task asks for it, and update the line here in 
 - Agents without custom tokens can be hot-loaded from config changes. A custom-token agent is reloaded after a settings change too and keeps the Discord session opened at startup; only a new or changed token needs a restart. When Discord refuses an agent's own bot at startup (invalid token or disallowed intents), only that bot stays offline and its tasks wait; any other failure to start a bot ends the program
 - A saved config applies to every loaded server on its next event. A changed `ignore_users`, `db_path` or bot connection makes the server's channels start over from recent Discord messages. An agent whose token changed keeps its current session until a restart, and a changed global `memory.db_path` needs a restart
 - Config writes use a temp-file-then-rename pattern with validation before overwriting
-- Web server defaults to `:8080`; set `[web] addr` in config to change
+- Web server defaults to `127.0.0.1:8080`, so only the machine the bot runs on reaches it; `VESPRA_WEB_ADDR` or `[web] addr` in config changes it. In Docker the bot listens on all addresses of the container and `docker-compose.yml` publishes the port on `127.0.0.1`, or on `VESPRA_WEB_BIND`
+- The web server answers only requests whose `Host` is `localhost`, an IP address, the name in its address or one of `[web] allowed_hosts`; any port is fine, so SSH tunnels work. Everything else gets 403
 - `web_fetch` connects only to public internet addresses. It checks the IP of every connection, including redirects, so loopback, private, link-local and Tailscale (`100.64.0.0/10`) addresses are refused and the bot cannot read its own web UI or other local services
 
 ## Z.AI (GLM) endpoints

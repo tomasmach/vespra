@@ -41,7 +41,8 @@ type Config struct {
 }
 
 type WebConfig struct {
-	Addr string `toml:"addr"` // default ":8080"
+	Addr         string   `toml:"addr"`          // default "127.0.0.1:8080"
+	AllowedHosts []string `toml:"allowed_hosts"` // names the web UI may be opened under besides localhost, IP addresses and the name in addr
 }
 
 type BotConfig struct {
@@ -186,6 +187,10 @@ func Load(path string) (*Config, error) {
 		cfg.Memory.DBPath = v
 		slog.Info("db path overridden by env var", "VESPRA_DB_PATH", v)
 	}
+	if v := os.Getenv("VESPRA_WEB_ADDR"); v != "" {
+		cfg.Web.Addr = v
+		slog.Info("web address overridden by env var", "VESPRA_WEB_ADDR", v)
+	}
 	if v := os.Getenv("EXPLABS_API_KEY"); v != "" {
 		cfg.LLM.ExplabsKey = v
 		slog.Info("explabs api key overridden by env var", "EXPLABS_API_KEY", "***")
@@ -207,7 +212,7 @@ func Load(path string) (*Config, error) {
 	}
 
 	if cfg.Web.Addr == "" {
-		cfg.Web.Addr = ":8080"
+		cfg.Web.Addr = "127.0.0.1:8080"
 	}
 	if cfg.LLM.GLMBaseURL == "" {
 		cfg.LLM.GLMBaseURL = "https://open.bigmodel.cn/api/paas/v4"

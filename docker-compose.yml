@@ -2,13 +2,14 @@ services:
   vespra:
     build: .
     ports:
-      - "8080:8080"
+      - "${VESPRA_WEB_BIND:-127.0.0.1}:8080:8080"
     volumes:
       - ./data:/data
       - ./config:/config
     environment:
       - TZ=Europe/Prague
       - VESPRA_DB_PATH=/data/vespra.db
+      - VESPRA_WEB_ADDR=:8080
     command: ["/app/vespra", "--config", "/config/config.toml", "--log-level", "debug"]
     dns:
       - 192.168.1.1

@@ -436,6 +436,84 @@ func TestConfigSaveKeepsFileMode(t *testing.T) {
 	}
 }
 
+func TestWebUIAnswersOnlyUnderKnownHostNames(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfgText := "[bot]\ntoken=\"x\"\n[llm]\nexplabs_key=\"test\"\n[memory]\ndb_path=\"" + filepath.ToSlash(filepath.Join(dir, "dm.db")) + "\"\n[web]\nallowed_hosts=[\"Vespra.example\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := web.New("bot-machine:8080", store, cfgPath, newTestRouter(t, store), nil).Handler()
+
+	for host, want := range map[string]int{
+		"localhost:8080":          http.StatusOK,
+		"localhost:9000":          http.StatusOK,
+		"127.0.0.1:8080":          http.StatusOK,
+		"[::1]:8080":              http.StatusOK,
+		"[::1]":                   http.StatusOK,
+		"100.64.0.7:8080":         http.StatusOK,
+		"bot-machine:8080":        http.StatusOK,
+		"vespra.example":          http.StatusOK,
+		"VESPRA.example.:443":     http.StatusOK,
+		"other.example:8080":      http.StatusForbidden,
+		"sub.vespra.example":      http.StatusForbidden,
+		"localhost.other.example": http.StatusForbidden,
+		"127.0.0.1.other.example": http.StatusForbidden,
+		"":                        http.StatusForbidden,
+	} {
+		for _, path := range []string{"/", "/api/config", "/api/agents"} {
+			r := httptest.NewRequest("GET", path, nil)
+			r.Host = host
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != want {
+				t.Errorf("GET %s for host %q: status = %d, want %d", path, host, w.Code, want)
+			}
+		}
+	}
+}
+
+func TestCrossSiteWritesAreRefused(t *testing.T) {
+	ts := newTestServer(t, "")
+	for _, tc := range []struct {
+		name, fetchSite, origin string
+		want                    int
+	}{
+		{"curl", "", "", http.StatusOK},
+		{"web UI", "same-origin", ts.URL, http.StatusOK},
+		{"web UI over plain HTTP", "", ts.URL, http.StatusOK},
+		{"other site", "cross-site", "https://other.example", http.StatusForbidden},
+		{"other port on the same host", "same-site", "http://127.0.0.1:1", http.StatusForbidden},
+		{"other site over plain HTTP", "", "https://other.example", http.StatusForbidden},
+		{"sandboxed page", "", "null", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest("PUT", ts.URL+"/api/soul", strings.NewReader(`{"content":"x"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
 func TestUpsertAgent(t *testing.T) {
 	t.Run("valid input creates agent", func(t *testing.T) {
 		srv := newTestWebServer(t, "")

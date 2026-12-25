@@ -183,7 +183,8 @@ edit_model = "fal-ai/nano-banana-2/edit"
 timeout_seconds = 120       # image generation/editing timeout
 
 [web]
-addr = ":8080"              # management UI address (default :8080)
+addr = "127.0.0.1:8080"     # management UI address (default 127.0.0.1:8080, this machine only), or set VESPRA_WEB_ADDR
+allowed_hosts = []          # names to open the web UI under besides localhost, IP addresses and the name in addr
 
 # Per-server agents (optional; multiple allowed)
 [[agents]]
@@ -229,7 +230,13 @@ Resolution order: per-agent `soul_file` → global `soul_file` → built-in defa
 
 ## Web UI
 
-Vespra ships an embedded HTTP management UI accessible at `http://localhost:8080` by default. It provides:
+Vespra ships an embedded HTTP management UI accessible at `http://localhost:8080`, by default only from the machine the bot runs on. To open it from another computer:
+
+- **SSH tunnel, no change of settings** — run `ssh -L 8080:127.0.0.1:8080 <machine>` and open `http://localhost:8080`
+- **Direct access** — set `[web] addr` to an address of the machine, for example `"192.168.1.10:8080"`, or to `":8080"` for all of them, and restart the bot. With `docker-compose.yml` set `VESPRA_WEB_BIND` in `.env` instead, for example `VESPRA_WEB_BIND=192.168.1.10`, and run `docker compose up -d`. Do this only on a network where you trust everyone with the bot's settings
+- **Under a name** — a machine name, domain or reverse proxy works after you add the name to `allowed_hosts` under `[web]`, for example `allowed_hosts = ["vespra.example.com"]`, and restart the bot. `localhost` and IP addresses work on any port without it
+
+It provides:
 
 - **Config editor** — read and write the raw TOML config; changes are validated before applying and hot-reloaded. A new or changed bot token, the default `memory.db_path` and the web address need a restart
 - **Memory browser** — browse, search, edit, and delete memories by server

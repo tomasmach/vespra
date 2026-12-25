@@ -16,4 +16,4 @@ dev:
 	@mkdir -p .dev
 	@test -f .dev/config.toml || cp config/dev.toml .dev/config.toml
 	go build $(GO_FLAGS) -o .dev/vespra .
-	env -u VESPRA_DB_PATH .dev/vespra --no-discord --config .dev/config.toml
+	env -u VESPRA_DB_PATH -u VESPRA_WEB_ADDR .dev/vespra --no-discord --config .dev/config.toml
