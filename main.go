@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/tomasmach/vespra/agent"
 	"github.com/tomasmach/vespra/bot"
 	"github.com/tomasmach/vespra/config"
@@ -21,6 +23,12 @@ import (
 	"github.com/tomasmach/vespra/memory"
 	"github.com/tomasmach/vespra/schedule"
 	"github.com/tomasmach/vespra/web"
+)
+
+// Close codes of the Discord gateway after which a new attempt cannot succeed.
+const (
+	discordInvalidToken      = 4004
+	discordDisallowedIntents = 4014
 )
 
 func main() {
@@ -77,6 +85,7 @@ func main() {
 
 	agentsByServerID := make(map[string]*agent.AgentResources, len(cfg.Agents))
 	bots := []*bot.Bot{defaultBot}
+	agentsWithOwnBot := make(map[*bot.Bot]*config.AgentConfig)
 
 	for i := range cfg.Agents {
 		agentCfg := &cfg.Agents[i]
@@ -95,6 +104,7 @@ func main() {
 				os.Exit(1)
 			}
 			bots = append(bots, b)
+			agentsWithOwnBot[b] = agentCfg
 			session = b.Session()
 		}
 
@@ -136,13 +146,22 @@ func main() {
 	if *noDiscord {
 		bots = nil
 	}
+	started := 0
 	for _, b := range bots {
-		if err := b.Start(); err != nil {
+		err := b.Start()
+		if err == nil {
+			started++
+			continue
+		}
+		agentCfg := agentsWithOwnBot[b]
+		if agentCfg == nil || !websocket.IsCloseError(err, discordInvalidToken, discordDisallowedIntents) {
 			slog.Error("failed to start bot", "error", err)
 			os.Exit(1)
 		}
+		slog.Error("Discord refused this agent's bot; it stays offline until its token is fixed and the bot restarts",
+			"error", err, "agent", agentCfg.ID, "server_id", agentCfg.ServerID)
 	}
-	slog.Info("bots started", "count", len(bots))
+	slog.Info("bots started", "count", started)
 
 	schedulerCtx, schedulerCancel := context.WithCancel(ctx)
 	defer schedulerCancel()

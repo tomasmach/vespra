@@ -10,13 +10,13 @@ require (
 )
 
 require (
+	github.com/gorilla/websocket v1.4.2
 	github.com/robfig/cron/v3 v3.0.1
 	golang.org/x/net v0.50.0
 	golang.org/x/text v0.34.0
 )
 
 require (
-	github.com/gorilla/websocket v1.4.2 // indirect
 	golang.org/x/crypto v0.48.0 // indirect
 	golang.org/x/sys v0.41.0 // indirect
 )
