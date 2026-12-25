@@ -5,11 +5,13 @@ Vespra is a Discord AI companion with persistent memory and a web management UI,
 ## Build and run
 
 ```bash
-go build -tags sqlite_fts5 -o vespra .
+make build
 ./vespra --config ./config.toml --log-level debug
 ```
 
-Always pass `-tags sqlite_fts5`: without it a new database falls back to `LIKE` search with only a warning, and a database already opened by a build with the tag fails to open (`no such module: fts5`), so the bot does not start. The build uses CGO (`go-sqlite3`), so it needs a C compiler. The config path is `--config` when given, otherwise `VESPRA_CONFIG`, otherwise `~/.config/vespra/config.toml`.
+When you call `go` directly, always pass `-trimpath -tags sqlite_fts5`, for example `go test -trimpath -tags sqlite_fts5 ./agent`. With `-trimpath` a new worktree or copy reuses the compiled packages and most test results of the others; without it everything in this repo compiles and tests again. Without `-tags sqlite_fts5` a new database falls back to `LIKE` search with only a warning, and a database already opened by a build with the tag fails to open (`no such module: fts5`), so the bot does not start. The build uses CGO (`go-sqlite3`), so it needs a C compiler. The config path is `--config` when given, otherwise `VESPRA_CONFIG`, otherwise `~/.config/vespra/config.toml`.
+
+To check a change in the running web UI without a token, run `make dev`: it prints a free local address and keeps its config and data in `.dev/` of the worktree, so several copies run side by side. The bot does not connect to Discord or answer messages there. Never start the bot with the default config or data folder; they belong to the real bot.
 
 ## Testing
 
@@ -19,8 +21,11 @@ It is acceptable to add small test-infrastructure items to production code when 
 
 Run all tests:
 ```bash
-go test -tags sqlite_fts5 ./...
+make test
+make test JUNIT=report.xml   # also writes a JUnit report, e.g. pr-preflight main --tests 'make test JUNIT={junit}'
 ```
+
+Leave out `-count=1` unless you look for a flaky test: Go runs a test again by itself when its code or the files it reads change.
 
 ## Behavior to preserve
 
