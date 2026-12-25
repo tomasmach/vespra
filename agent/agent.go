@@ -410,6 +410,12 @@ func downloadMediaParts(ctx context.Context, httpClient *http.Client, cache *ima
 	return parts
 }
 
+func hasLargeImage(m *discordgo.Message) bool {
+	return slices.ContainsFunc(m.Attachments, func(a *discordgo.MessageAttachment) bool {
+		return strings.HasPrefix(a.ContentType, "image/") && a.Size > maxSharedDownloadBytes
+	})
+}
+
 const earlierMediaLookback = 30
 
 // earlierMediaHeader and earlierMediaDescribedHeader open the message that
@@ -440,12 +446,20 @@ func messagesWithEarlierMedia(msgs, attached []*discordgo.Message) []*discordgo.
 // earlierMediaParts downloads the images and GIFs in msgs, which are newest
 // first as Discord returns them, up to maxImageDownloads files at once. Each
 // message's media follows a text part with its time, author and text, and
-// messages are in chronological order.
+// messages are in chronological order. Messages with a large image come last
+// and one at a time, or a slow connection would finish none of them. They must
+// be done within the time of one download from the start; what is left waits
+// for a later turn, which finds the others in cache.
 func earlierMediaParts(ctx context.Context, httpClient *http.Client, cache *imageCache, msgs []*discordgo.Message, botID, botName string) []llm.ContentPart {
 	media := make([][]llm.ContentPart, len(msgs))
 	slots := newDownloadSlots()
+	largeCtx, cancel := context.WithTimeout(ctx, mediaDownloadTimeout)
+	defer cancel()
 	var wg sync.WaitGroup
 	for i, m := range msgs {
+		if hasLargeImage(m) {
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -453,6 +467,11 @@ func earlierMediaParts(ctx context.Context, httpClient *http.Client, cache *imag
 		}()
 	}
 	wg.Wait()
+	for i, m := range msgs {
+		if hasLargeImage(m) {
+			media[i] = downloadMediaParts(largeCtx, httpClient, cache, slots, false, m)
+		}
+	}
 
 	var parts []llm.ContentPart
 	for i, m := range slices.Backward(msgs) {
@@ -673,7 +692,10 @@ func (a *ChannelAgent) channelSendFn(channelID string, replyTo *discordgo.Messag
 // file on a slow connection still gets the client's whole timeout.
 var mediaTransport = newMediaTransport()
 
-const mediaAnswerTimeout = 10 * time.Second
+const (
+	mediaAnswerTimeout   = 10 * time.Second
+	mediaDownloadTimeout = 30 * time.Second
+)
 
 func newMediaTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -688,7 +710,7 @@ func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClie
 		serverID:   serverID,
 		cfgStore:   cfgStore,
 		llm:        llmClient,
-		httpClient: &http.Client{Timeout: 30 * time.Second, Transport: mediaTransport},
+		httpClient: &http.Client{Timeout: mediaDownloadTimeout, Transport: mediaTransport},
 		images:     images,
 		resources:  resources,
 		soulText:   soul.Load(cfgStore.Get(), serverID),

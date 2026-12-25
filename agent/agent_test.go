@@ -1547,3 +1547,35 @@ func TestAttachedImagesDownloadTogetherInOrder(t *testing.T) {
 		t.Errorf("%d downloads ran at once, want %d", most.Load(), maxImageDownloads)
 	}
 }
+
+// Large images of different messages must not share a slow connection, where
+// all of them would run into the download timeout.
+func TestLargeEarlierImagesDownloadAlone(t *testing.T) {
+	var running atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		now := running.Add(1)
+		defer running.Add(-1)
+		if now > 1 {
+			t.Errorf("%s downloads next to another file", r.URL.Path)
+		}
+		time.Sleep(10 * time.Millisecond)
+		fmt.Fprint(w, "\x89PNG\r\n\x1a\n"+r.URL.Path)
+	}))
+	defer srv.Close()
+	var msgs []*discordgo.Message
+	for i := range 4 {
+		large := attachment("image/png", fmt.Sprintf("%s/%d.png", srv.URL, i))
+		large.Size = maxSharedDownloadBytes + 1
+		msgs = append(msgs, &discordgo.Message{ID: fmt.Sprint(i), Author: &discordgo.User{ID: "u1"}, Attachments: []*discordgo.MessageAttachment{large}})
+	}
+
+	images := 0
+	for _, p := range earlierMediaParts(context.Background(), srv.Client(), &imageCache{}, msgs, "", "") {
+		if p.ImageURL != nil {
+			images++
+		}
+	}
+	if images != len(msgs) {
+		t.Errorf("%d images, want %d", images, len(msgs))
+	}
+}
