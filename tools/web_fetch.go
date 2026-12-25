@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -66,7 +67,11 @@ func rejectNonPublicAddress(_, address string, _ syscall.RawConn) error {
 	if err != nil {
 		return err
 	}
-	if !isPublicAddress(ip) {
+	ownAddresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return fmt.Errorf("list own addresses: %w", err)
+	}
+	if !isPublicAddress(ip) || isOwnAddress(ip, ownAddresses) {
 		return fmt.Errorf("%w: %s", errNonPublicAddress, ip)
 	}
 	return nil
@@ -75,6 +80,13 @@ func rejectNonPublicAddress(_, address string, _ syscall.RawConn) error {
 func isPublicAddress(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	return ip.Zone() == "" && ip.IsGlobalUnicast() && !ip.IsPrivate() && !tailscaleAddresses.Contains(ip)
+}
+
+func isOwnAddress(ip netip.Addr, ownAddresses []net.Addr) bool {
+	return slices.ContainsFunc(ownAddresses, func(own net.Addr) bool {
+		prefix, err := netip.ParsePrefix(own.String())
+		return err == nil && prefix.Addr().Unmap() == ip.Unmap()
+	})
 }
 
 type webFetchTool struct {
