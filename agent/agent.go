@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -635,13 +636,26 @@ func (a *ChannelAgent) channelSendFn(channelID string, replyTo *discordgo.Messag
 	}
 }
 
+// mediaTransport gives up on a server that does not start to answer. A large
+// file on a slow connection still gets the client's whole timeout.
+var mediaTransport = newMediaTransport()
+
+const mediaAnswerTimeout = 10 * time.Second
+
+func newMediaTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: mediaAnswerTimeout, KeepAlive: 30 * time.Second}).DialContext
+	transport.ResponseHeaderTimeout = mediaAnswerTimeout
+	return transport
+}
+
 func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClient *llm.Client, images *imageCache, resources *AgentResources) *ChannelAgent {
 	a := &ChannelAgent{
 		channelID:  channelID,
 		serverID:   serverID,
 		cfgStore:   cfgStore,
 		llm:        llmClient,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{Timeout: 30 * time.Second, Transport: mediaTransport},
 		images:     images,
 		resources:  resources,
 		soulText:   soul.Load(cfgStore.Get(), serverID),
