@@ -227,6 +227,10 @@ export async function render(container, params) {
       configSaveBtn.disabled = true;
       configSaveBtn.textContent = 'Saving...';
       try {
+        const latest = await API.getConfig();
+        if (latest.replace(/\r\n?/g, '\n') !== loadedConfig) {
+          throw new Error('the file changed while you were editing. Copy your edits, reload the page and add them again.');
+        }
         const saved = configTextarea.value;
         await API.setConfig(saved);
         loadedConfig = saved;
