@@ -2135,8 +2135,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 				effectiveModel = chatOpts.Model
 			}
 			a.logger.Error("llm chat error", "error", err, "model", effectiveModel)
-			if !answerRound || ctx.Err() != nil {
-				return tp.reg.ReplyText, err
+			nothingToRecord := !tp.reg.Replied && !tp.reg.Polled
+			if nothingToRecord && (!answerRound || ctx.Err() != nil) {
+				return "", err
 			}
 			chatErr = err
 			break
@@ -2294,7 +2295,8 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		if responseText == "" && tp.reg.Replied {
 			responseText = tp.reg.ReplyText
 		}
-		if err := a.resources.Memory.LogConversation(ctx, a.channelID, tp.userMsgText, toolCallsJSON, responseText); err != nil {
+		// The answer is already in Discord, so an aborted turn must not keep it out of the log.
+		if err := a.resources.Memory.LogConversation(context.WithoutCancel(ctx), a.channelID, tp.userMsgText, toolCallsJSON, responseText); err != nil {
 			a.logger.Warn("log conversation error", "error", err)
 		}
 	}
