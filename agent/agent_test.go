@@ -40,12 +40,6 @@ func attachment(contentType, url string) *discordgo.MessageAttachment {
 	return &discordgo.MessageAttachment{ContentType: contentType, URL: url}
 }
 
-func attachmentWithSize(contentType, url string, size int) *discordgo.MessageAttachment {
-	return &discordgo.MessageAttachment{ContentType: contentType, URL: url, Size: size}
-}
-
-// imageServer starts a test HTTP server that serves fakeData for any request.
-// Returns the server and a cleanup func.
 func imageServer(t *testing.T, fakeData []byte) (*httptest.Server, func()) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -107,25 +101,58 @@ func TestBuildUserMessageTextOnly(t *testing.T) {
 	}
 }
 
-func TestBuildUserMessageWithImage(t *testing.T) {
-	fakeData := []byte("\x89PNG\r\n\x1a\nfake png bytes")
-	srv, cleanup := imageServer(t, fakeData)
-	defer cleanup()
-
-	a := attachment("image/png", srv.URL+"/img.png")
-	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("look", a), "", "")
-	if len(m.ContentParts) != 2 {
-		t.Fatalf("expected 2 content parts, got %d", len(m.ContentParts))
+func TestBuildUserMessageMedia(t *testing.T) {
+	srv := pathEchoServer(t)
+	file := func(contentType, name string) *discordgo.MessageAttachment {
+		return attachment(contentType, srv.URL+"/"+name)
 	}
-	if m.ContentParts[0].Type != "text" {
-		t.Errorf("expected first part type=text, got %q", m.ContentParts[0].Type)
+	replyTo := func(a *discordgo.MessageAttachment) *discordgo.MessageCreate {
+		m := msg("look")
+		m.ReferencedMessage = msg("", a).Message
+		return m
 	}
-	if m.ContentParts[1].Type != "image_url" {
-		t.Errorf("expected second part type=image_url, got %q", m.ContentParts[1].Type)
+	gif := func(thumbnail *discordgo.MessageEmbedThumbnail) *discordgo.MessageCreate {
+		m := msg("look")
+		m.Embeds = []*discordgo.MessageEmbed{{Type: discordgo.EmbedTypeGifv, Thumbnail: thumbnail}}
+		return m
 	}
-	wantURL := fmt.Sprintf("data:image/png;base64,%s", base64.StdEncoding.EncodeToString(fakeData))
-	if m.ContentParts[1].ImageURL.URL != wantURL {
-		t.Errorf("unexpected image URL: %q", m.ContentParts[1].ImageURL.URL)
+	part := func(partType, contentType, name string) string {
+		return partType + " data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString([]byte("GIF89a/"+name))
+	}
+	for _, tt := range []struct {
+		name string
+		msg  *discordgo.MessageCreate
+		want []string
+	}{
+		{"image", msg("look", file("image/png", "img.png")), []string{"text alice (<@1>): look [image]", part("image_url", "image/gif", "img.png")}},
+		{"image without text", msg("", file("image/gif", "anim.gif")), []string{"text alice (<@1>): [image]", part("image_url", "image/gif", "anim.gif")}},
+		{"images around a file", msg("look", file("image/jpeg", "a.jpg"), file("application/pdf", "doc.pdf"), file("image/webp", "b.webp")), []string{"text alice (<@1>): look [image], [file: ]", part("image_url", "image/gif", "a.jpg"), part("image_url", "image/gif", "b.webp")}},
+		{"video", msg("look", file("video/mp4", "clip.mp4")), []string{"text alice (<@1>): look [video]", part("video_url", "video/mp4", "clip.mp4")}},
+		{"replied-to image", replyTo(file("image/jpeg", "ref.jpg")), []string{`text alice (<@1>) (replying to alice (<@1>): "[image]"): look`, part("image_url", "image/gif", "ref.jpg")}},
+		{"replied-to video", replyTo(file("video/mp4", "ref.mp4")), []string{`text alice (<@1>) (replying to alice (<@1>): "[video]"): look`, part("video_url", "video/mp4", "ref.mp4")}},
+		{"gif", gif(&discordgo.MessageEmbedThumbnail{ProxyURL: srv.URL + "/thumb.jpg", URL: "https://tenor.com/original.gif"}), []string{"text alice (<@1>): look [gif]", part("image_url", "image/gif", "thumb.jpg")}},
+		{"gif without thumbnail", gif(nil), []string{"alice (<@1>): look"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, tt.msg, "", "")
+			var got []string
+			if m.Content != "" {
+				got = append(got, m.Content)
+			}
+			for _, p := range m.ContentParts {
+				switch {
+				case p.Type == "image_url" && p.ImageURL != nil:
+					got = append(got, p.Type+" "+p.ImageURL.URL)
+				case p.Type == "video_url" && p.VideoURL != nil:
+					got = append(got, p.Type+" "+p.VideoURL.URL)
+				default:
+					got = append(got, p.Type+" "+p.Text)
+				}
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -140,49 +167,14 @@ func TestBuildUserMessageNamesNonImageAttachment(t *testing.T) {
 	}
 }
 
-func TestBuildUserMessageMixedAttachments(t *testing.T) {
-	fakeData := []byte("GIF89a fake image bytes")
-	srv, cleanup := imageServer(t, fakeData)
-	defer cleanup()
-
-	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("mixed",
-		attachment("image/jpeg", srv.URL+"/photo.jpg"),
-		attachment("application/pdf", "https://cdn.example.com/doc.pdf"),
-		attachment("image/webp", srv.URL+"/pic.webp"),
-	), "", "")
-	if len(m.ContentParts) != 3 { // text + 2 images
-		t.Fatalf("expected 3 content parts (text + 2 images), got %d", len(m.ContentParts))
-	}
-}
-
 func TestBuildUserMessageImageDownloadFails(t *testing.T) {
-	// Use an unreachable URL to simulate download failure
 	a := attachment("image/png", "http://127.0.0.1:1") // nothing listening
 	m := buildUserMessage(context.Background(), &http.Client{}, &imageCache{}, msg("look", a), "", "")
-	// All images failed → falls back to plain text
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts when download fails, got %d", len(m.ContentParts))
 	}
 	if m.Content != "alice (<@1>): look [image]" {
 		t.Errorf("unexpected content: %q", m.Content)
-	}
-}
-
-func TestBuildUserMessageEmptyText(t *testing.T) {
-	fakeData := []byte("GIF89a fake gif bytes")
-	srv, cleanup := imageServer(t, fakeData)
-	defer cleanup()
-
-	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("", attachment("image/gif", srv.URL+"/anim.gif")), "", "")
-	if len(m.ContentParts) != 2 {
-		t.Fatalf("expected 2 parts, got %d", len(m.ContentParts))
-	}
-	// the text part names the author and what the message carries
-	if m.ContentParts[0].Text != "alice (<@1>): [image]" {
-		t.Errorf("unexpected text part: %q", m.ContentParts[0].Text)
-	}
-	if !strings.HasPrefix(m.ContentParts[1].ImageURL.URL, "data:image/gif;base64,") {
-		t.Errorf("expected base64 data URL, got: %q", m.ContentParts[1].ImageURL.URL)
 	}
 }
 
@@ -201,93 +193,36 @@ func TestHistoryUserContentShowsNicknameAndMentionTags(t *testing.T) {
 }
 
 func TestHistoryUserContentWithReply(t *testing.T) {
-	m := &discordgo.Message{
-		Author:  &discordgo.User{ID: "1", Username: "alice"},
-		Content: "I agree",
-		ReferencedMessage: &discordgo.Message{
-			Author:  &discordgo.User{ID: "2", Username: "bob"},
-			Content: "What do you think?",
-		},
-	}
-	got := historyUserContent(m, "", "")
-	want := `alice (<@1>) (replying to bob (<@2>): "What do you think?"): I agree`
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func TestHistoryUserContentReplyWithImageOnly(t *testing.T) {
-	m := &discordgo.Message{
-		Author:  &discordgo.User{ID: "1", Username: "alice"},
-		Content: "nice",
-		ReferencedMessage: &discordgo.Message{
-			Author:  &discordgo.User{ID: "2", Username: "bob"},
-			Content: "",
-			Attachments: []*discordgo.MessageAttachment{
-				{ContentType: "image/png", URL: "https://cdn.example.com/img.png"},
-			},
-		},
-	}
-	got := historyUserContent(m, "", "")
-	want := `alice (<@1>) (replying to bob (<@2>): "[image]"): nice`
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func TestHistoryUserContentReplyNoAuthor(t *testing.T) {
-	// ReferencedMessage exists but author is nil (deleted user) — should not panic
-	m := &discordgo.Message{
-		Author:            &discordgo.User{ID: "1", Username: "alice"},
-		Content:           "hello",
-		ReferencedMessage: &discordgo.Message{},
-	}
-	got := historyUserContent(m, "", "")
-	want := "alice (<@1>): hello"
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func TestBuildUserMessageReferencedImage(t *testing.T) {
-	fakeData := []byte("\xff\xd8\xff fake ref image bytes")
-	srv, cleanup := imageServer(t, fakeData)
-	defer cleanup()
-
-	refMsg := &discordgo.Message{
-		Author:  &discordgo.User{ID: "2", Username: "bob"},
-		Content: "",
-		Attachments: []*discordgo.MessageAttachment{
-			{ContentType: "image/jpeg", URL: srv.URL + "/ref.jpg"},
-		},
-	}
-	m := &discordgo.MessageCreate{
-		Message: &discordgo.Message{
-			Content:           "look at this",
-			Author:            &discordgo.User{ID: "1", Username: "alice"},
-			ReferencedMessage: refMsg,
-		},
-	}
-	result := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, m, "", "")
-	if len(result.ContentParts) != 2 {
-		t.Fatalf("expected 2 content parts (text + ref image), got %d", len(result.ContentParts))
-	}
-	if result.ContentParts[0].Type != "text" {
-		t.Errorf("expected first part type=text, got %q", result.ContentParts[0].Type)
-	}
-	if result.ContentParts[1].Type != "image_url" {
-		t.Errorf("expected second part type=image_url, got %q", result.ContentParts[1].Type)
-	}
-	wantURL := fmt.Sprintf("data:image/jpeg;base64,%s", base64.StdEncoding.EncodeToString(fakeData))
-	if result.ContentParts[1].ImageURL.URL != wantURL {
-		t.Errorf("unexpected image URL: %q", result.ContentParts[1].ImageURL.URL)
+	bob := &discordgo.User{ID: "2", Username: "bob"}
+	image, video := attachment("image/png", "https://cdn.example.com/img.png"), attachment("video/mp4", "https://cdn.example.com/clip.mp4")
+	gif := &discordgo.MessageEmbed{Type: discordgo.EmbedTypeGifv, Thumbnail: &discordgo.MessageEmbedThumbnail{URL: "https://tenor.com/thumb.jpg"}}
+	for _, tt := range []struct {
+		name    string
+		replyTo *discordgo.Message
+		want    string
+	}{
+		{"no reply", nil, "alice (<@1>): I agree"},
+		{"text", &discordgo.Message{Author: bob, Content: "What do you think?"}, `alice (<@1>) (replying to bob (<@2>): "What do you think?"): I agree`},
+		{"image", &discordgo.Message{Author: bob, Attachments: []*discordgo.MessageAttachment{image}}, `alice (<@1>) (replying to bob (<@2>): "[image]"): I agree`},
+		{"video", &discordgo.Message{Author: bob, Attachments: []*discordgo.MessageAttachment{video}}, `alice (<@1>) (replying to bob (<@2>): "[video]"): I agree`},
+		{"image and video", &discordgo.Message{Author: bob, Attachments: []*discordgo.MessageAttachment{image, video}}, `alice (<@1>) (replying to bob (<@2>): "[image], [video]"): I agree`},
+		{"gif", &discordgo.Message{Author: bob, Embeds: []*discordgo.MessageEmbed{gif}}, `alice (<@1>) (replying to bob (<@2>): "[gif]"): I agree`},
+		{"deleted author", &discordgo.Message{}, "alice (<@1>): I agree"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := msg("I agree")
+			m.ReferencedMessage = tt.replyTo
+			if got := historyUserContent(m.Message, "", ""); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
 func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.T) {
 	currentData := []byte("\x89PNG\r\n\x1a\ncurrent image")
 	refData := []byte("\xff\xd8\xff referenced image")
-	var refDownloads atomic.Int32
+	var refDownloads, failedDownloads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/current.png":
@@ -300,6 +235,11 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Write(refData)
 		case "/ignored.mp4":
+		case "/photo.heic":
+			w.Write([]byte("heic photo"))
+		case "/failed.png":
+			failedDownloads.Add(1)
+			w.WriteHeader(http.StatusNotFound)
 		default:
 			t.Errorf("unexpected image request path %q", r.URL.Path)
 		}
@@ -318,27 +258,40 @@ func TestCollectImageDataURLsIncludesCurrentAndReferencedAttachments(t *testing.
 		Author:  &discordgo.User{ID: "1", Username: "alice"},
 		Attachments: []*discordgo.MessageAttachment{
 			{ContentType: "image/png", URL: srv.URL + "/current.png"},
+			{ContentType: "image/png", URL: srv.URL + "/failed.png"},
+			{ContentType: "image/heic", URL: srv.URL + "/photo.heic"},
 		},
 		ReferencedMessage: refMsg,
 	}
 
-	downloaded := downloadMediaParts(context.Background(), srv.Client(), &imageCache{}, true, refMsg)
-	got := collectImageDataURLs(context.Background(), srv.Client(), m, downloaded)
+	downloaded := downloadMediaParts(context.Background(), srv.Client(), &imageCache{}, newDownloadSlots(), true, m, refMsg)
+	triedForModel := failedDownloads.Load()
+	got := collectImageDataURLs(context.Background(), srv.Client(), []*discordgo.MessageCreate{{Message: m}}, downloaded)
 
 	wantCurrent := fmt.Sprintf("data:image/png;base64,%s", base64.StdEncoding.EncodeToString(currentData))
 	wantRef := fmt.Sprintf("data:image/jpeg;base64,%s", base64.StdEncoding.EncodeToString(refData))
-	if len(got) != 2 {
-		t.Fatalf("expected 2 image data URLs, got %d: %#v", len(got), got)
+	if n := failedDownloads.Load(); n != triedForModel {
+		t.Errorf("an image that just failed was tried %d more times", n-triedForModel)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 image data URLs, got %d: %#v", len(got), got)
+	}
+	if want := "data:image/heic;base64," + base64.StdEncoding.EncodeToString([]byte("heic photo")); got[1] != want {
+		t.Errorf("image in a format models do not take = %q, want %q", got[1], want)
 	}
 	if got[0] != wantCurrent {
 		t.Errorf("first image URL = %q, want %q", got[0], wantCurrent)
 	}
-	if got[1] != wantRef {
-		t.Errorf("second image URL = %q, want %q", got[1], wantRef)
+	if got[2] != wantRef {
+		t.Errorf("third image URL = %q, want %q", got[2], wantRef)
 	}
 }
 
-// msgAt creates a MessageCreate with the given username, content, and timestamp.
+func buildUserMessage(ctx context.Context, client *http.Client, cache *imageCache, m *discordgo.MessageCreate, botID, botName string) llm.Message {
+	a := &ChannelAgent{httpClient: client, images: cache}
+	return a.buildCombinedUserMessage(ctx, []*discordgo.MessageCreate{m}, botID, botName)
+}
+
 func msgAt(username, content string, ts time.Time) *discordgo.MessageCreate {
 	return &discordgo.MessageCreate{
 		Message: &discordgo.Message{
@@ -349,181 +302,29 @@ func msgAt(username, content string, ts time.Time) *discordgo.MessageCreate {
 	}
 }
 
-func TestBuildCombinedContentHeader(t *testing.T) {
-	now := time.Now()
-	msgs := []*discordgo.MessageCreate{
-		msgAt("alice", "hello", now),
-		msgAt("bob", "world", now),
-		msgAt("alice", "again", now),
-	}
-	got := buildCombinedContent(msgs, "", "")
-	firstLine := strings.Split(got, "\n")[0]
-	want := "[3 messages arrived rapidly in quick succession]"
-	if firstLine != want {
-		t.Errorf("got header %q, want %q", firstLine, want)
-	}
-}
-
-func TestBuildCombinedContentMessageLines(t *testing.T) {
-	now := time.Now()
-	msgs := []*discordgo.MessageCreate{
-		msgAt("alice", "hello", now),
-		msgAt("bob", "world", now),
-		msgAt("alice", "again", now),
-	}
-	got := buildCombinedContent(msgs, "", "")
-	lines := strings.Split(got, "\n")
-	// lines[0] = header, lines[1] = blank, lines[2..4] = messages
-	if len(lines) != 5 {
-		t.Fatalf("expected 5 lines, got %d: %q", len(lines), got)
-	}
-	if lines[1] != "" {
-		t.Errorf("expected blank separator line, got %q", lines[1])
-	}
-	sent := "[" + now.Format(messageTimeLayout) + "] "
-	for i, want := range []string{"alice (<@alice>): hello", "bob (<@bob>): world", "alice (<@alice>): again"} {
-		if lines[i+2] != sent+want {
-			t.Errorf("expected %q, got %q", sent+want, lines[i+2])
-		}
-	}
-}
-
-func TestBuildCombinedContentTimestampOnlyWhenGapAtLeastOneSecond(t *testing.T) {
-	base := time.Now()
-	msgs := []*discordgo.MessageCreate{
-		msgAt("alice", "first", base),
-		msgAt("bob", "quick", base.Add(500*time.Millisecond)),
-		msgAt("alice", "later", base.Add(2*time.Second)),
-	}
-	got := buildCombinedContent(msgs, "", "")
-	lines := strings.Split(got, "\n")
-	// lines[2] = first message (no timestamp, it is the reference)
-	// lines[3] = second message (gap < 1s, no timestamp)
-	// lines[4] = third message (gap >= 1s, timestamp appended)
-	if strings.Contains(lines[2], "(+") {
-		t.Errorf("first message should not have timestamp, got %q", lines[2])
-	}
-	if strings.Contains(lines[3], "(+") {
-		t.Errorf("second message (gap < 1s) should not have timestamp, got %q", lines[3])
-	}
-	if !strings.HasSuffix(lines[4], "(+2s)") {
-		t.Errorf("third message (gap 2s) should end with (+2s), got %q", lines[4])
+func TestBuildCombinedContent(t *testing.T) {
+	first := time.Now()
+	quick, later := first.Add(500*time.Millisecond), first.Add(2*time.Second)
+	got := buildCombinedContent([]*discordgo.MessageCreate{
+		msgAt("alice", "hello", first),
+		msgAt("bob", "world", quick),
+		msgAt("alice", "again", later),
+	}, "", "")
+	want := "[3 messages arrived rapidly in quick succession]\n\n" +
+		"[" + first.Format(messageTimeLayout) + "] alice (<@alice>): hello\n" +
+		"[" + quick.Format(messageTimeLayout) + "] bob (<@bob>): world\n" +
+		"[" + later.Format(messageTimeLayout) + "] alice (<@alice>): again (+2s)"
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
 func TestBuildCombinedContentSingleMessage(t *testing.T) {
-	// handleMessages delegates to handleMessage for single messages, but
-	// buildCombinedContent itself should still work correctly with one message.
-	now := time.Now()
-	msgs := []*discordgo.MessageCreate{
-		msgAt("alice", "solo", now),
-	}
-	got := buildCombinedContent(msgs, "", "")
-	if !strings.HasPrefix(got, "[1 messages arrived rapidly in quick succession]") {
-		t.Errorf("unexpected output for single message: %q", got)
-	}
-	if !strings.Contains(got, "alice (<@alice>): solo") {
-		t.Errorf("expected message line in output, got %q", got)
-	}
-	// No timestamp suffix for the only (first) message
-	if strings.Contains(got, "(+") {
-		t.Errorf("single message should not have timestamp suffix, got %q", got)
-	}
-}
-
-func TestHistoryUserContentReplyWithVideoOnly(t *testing.T) {
-	m := &discordgo.Message{
-		Author:  &discordgo.User{ID: "1", Username: "alice"},
-		Content: "nice",
-		ReferencedMessage: &discordgo.Message{
-			Author:  &discordgo.User{ID: "2", Username: "bob"},
-			Content: "",
-			Attachments: []*discordgo.MessageAttachment{
-				{ContentType: "video/mp4", URL: "https://cdn.example.com/clip.mp4"},
-			},
-		},
-	}
-	got := historyUserContent(m, "", "")
-	want := `alice (<@1>) (replying to bob (<@2>): "[video]"): nice`
+	sent := time.Now()
+	got := buildCombinedContent([]*discordgo.MessageCreate{msgAt("alice", "solo", sent)}, "", "")
+	want := "[" + sent.Format(messageTimeLayout) + "] alice (<@alice>): solo"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func TestHistoryUserContentReplyWithImageAndVideo(t *testing.T) {
-	m := &discordgo.Message{
-		Author:  &discordgo.User{ID: "1", Username: "alice"},
-		Content: "cool",
-		ReferencedMessage: &discordgo.Message{
-			Author:  &discordgo.User{ID: "2", Username: "bob"},
-			Content: "",
-			Attachments: []*discordgo.MessageAttachment{
-				{ContentType: "image/png", URL: "https://cdn.example.com/img.png"},
-				{ContentType: "video/mp4", URL: "https://cdn.example.com/clip.mp4"},
-			},
-		},
-	}
-	got := historyUserContent(m, "", "")
-	want := `alice (<@1>) (replying to bob (<@2>): "[image], [video]"): cool`
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func TestBuildUserMessageWithVideo(t *testing.T) {
-	fakeData := []byte("fake video bytes")
-	srv, cleanup := imageServer(t, fakeData)
-	defer cleanup()
-
-	a := attachment("video/mp4", srv.URL+"/clip.mp4")
-	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("watch this", a), "", "")
-	if len(m.ContentParts) != 2 {
-		t.Fatalf("expected 2 content parts, got %d", len(m.ContentParts))
-	}
-	if m.ContentParts[0].Type != "text" {
-		t.Errorf("expected first part type=text, got %q", m.ContentParts[0].Type)
-	}
-	if m.ContentParts[1].Type != "video_url" {
-		t.Errorf("expected second part type=video_url, got %q", m.ContentParts[1].Type)
-	}
-	wantURL := fmt.Sprintf("data:video/mp4;base64,%s", base64.StdEncoding.EncodeToString(fakeData))
-	if m.ContentParts[1].VideoURL.URL != wantURL {
-		t.Errorf("unexpected video URL: %q", m.ContentParts[1].VideoURL.URL)
-	}
-}
-
-func TestBuildUserMessageReferencedVideo(t *testing.T) {
-	fakeData := []byte("fake ref video bytes")
-	srv, cleanup := imageServer(t, fakeData)
-	defer cleanup()
-
-	refMsg := &discordgo.Message{
-		Author:  &discordgo.User{ID: "2", Username: "bob"},
-		Content: "",
-		Attachments: []*discordgo.MessageAttachment{
-			{ContentType: "video/mp4", URL: srv.URL + "/ref.mp4"},
-		},
-	}
-	m := &discordgo.MessageCreate{
-		Message: &discordgo.Message{
-			Content:           "check this out",
-			Author:            &discordgo.User{ID: "1", Username: "alice"},
-			ReferencedMessage: refMsg,
-		},
-	}
-	result := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, m, "", "")
-	if len(result.ContentParts) != 2 {
-		t.Fatalf("expected 2 content parts (text + ref video), got %d", len(result.ContentParts))
-	}
-	if result.ContentParts[0].Type != "text" {
-		t.Errorf("expected first part type=text, got %q", result.ContentParts[0].Type)
-	}
-	if result.ContentParts[1].Type != "video_url" {
-		t.Errorf("expected second part type=video_url, got %q", result.ContentParts[1].Type)
-	}
-	wantURL := fmt.Sprintf("data:video/mp4;base64,%s", base64.StdEncoding.EncodeToString(fakeData))
-	if result.ContentParts[1].VideoURL.URL != wantURL {
-		t.Errorf("unexpected video URL: %q", result.ContentParts[1].VideoURL.URL)
 	}
 }
 
@@ -531,7 +332,7 @@ func TestBuildUserMessageVideoSkippedWhenTooLarge(t *testing.T) {
 	srv, cleanup := imageServer(t, []byte("fake video bytes"))
 	defer cleanup()
 
-	a := attachmentWithSize("video/mp4", srv.URL+"/huge.mp4", maxVideoBytes+1)
+	a := &discordgo.MessageAttachment{ContentType: "video/mp4", URL: srv.URL + "/huge.mp4", Size: maxVideoBytes + 1}
 	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, msg("big video", a), "", "")
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for oversized video, got %d", len(m.ContentParts))
@@ -542,172 +343,20 @@ func TestBuildUserMessageVideoSkippedWhenTooLarge(t *testing.T) {
 }
 
 func TestHasGifEmbeds(t *testing.T) {
-	gifv := &discordgo.Message{
-		Embeds: []*discordgo.MessageEmbed{
-			{Type: discordgo.EmbedTypeGifv, Thumbnail: &discordgo.MessageEmbedThumbnail{URL: "https://tenor.com/thumb.jpg"}},
-		},
-	}
-	if !hasGifEmbeds(gifv) {
-		t.Error("expected hasGifEmbeds=true for gifv embed with thumbnail")
-	}
-
-	noThumb := &discordgo.Message{
-		Embeds: []*discordgo.MessageEmbed{
-			{Type: discordgo.EmbedTypeGifv},
-		},
-	}
-	if hasGifEmbeds(noThumb) {
-		t.Error("expected hasGifEmbeds=false for gifv embed without thumbnail")
-	}
-
 	rich := &discordgo.Message{
 		Embeds: []*discordgo.MessageEmbed{
 			{Type: discordgo.EmbedTypeRich, Thumbnail: &discordgo.MessageEmbedThumbnail{URL: "https://example.com/img.jpg"}},
 		},
 	}
-	if hasGifEmbeds(rich) {
-		t.Error("expected hasGifEmbeds=false for non-gifv embed")
-	}
-
-	empty := &discordgo.Message{}
-	if hasGifEmbeds(empty) {
-		t.Error("expected hasGifEmbeds=false for message with no embeds")
-	}
-}
-
-func TestHistoryUserContentReplyWithGif(t *testing.T) {
-	m := &discordgo.Message{
-		Author:  &discordgo.User{ID: "1", Username: "alice"},
-		Content: "look",
-		ReferencedMessage: &discordgo.Message{
-			Author:  &discordgo.User{ID: "2", Username: "bob"},
-			Content: "",
-			Embeds: []*discordgo.MessageEmbed{
-				{Type: discordgo.EmbedTypeGifv, Thumbnail: &discordgo.MessageEmbedThumbnail{URL: "https://tenor.com/thumb.jpg"}},
-			},
-		},
-	}
-	got := historyUserContent(m, "", "")
-	want := `alice (<@1>) (replying to bob (<@2>): "[gif]"): look`
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func TestBuildUserMessageWithGifEmbed(t *testing.T) {
-	fakeData := []byte("\xff\xd8\xff fake jpeg thumbnail bytes")
-	srv, cleanup := imageServer(t, fakeData)
-	defer cleanup()
-
-	gifMsg := &discordgo.MessageCreate{
-		Message: &discordgo.Message{
-			Content: "check this gif",
-			Author:  &discordgo.User{ID: "1", Username: "alice"},
-			Embeds: []*discordgo.MessageEmbed{
-				{
-					Type: discordgo.EmbedTypeGifv,
-					Thumbnail: &discordgo.MessageEmbedThumbnail{
-						ProxyURL: srv.URL + "/thumb.jpg",
-						URL:      "https://tenor.com/original.gif",
-					},
-				},
-			},
-		},
-	}
-	m := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, gifMsg, "", "")
-	if len(m.ContentParts) != 2 {
-		t.Fatalf("expected 2 content parts (text + gif thumbnail), got %d", len(m.ContentParts))
-	}
-	if m.ContentParts[0].Type != "text" {
-		t.Errorf("expected first part type=text, got %q", m.ContentParts[0].Type)
-	}
-	if m.ContentParts[1].Type != "image_url" {
-		t.Errorf("expected second part type=image_url, got %q", m.ContentParts[1].Type)
-	}
-	if m.ContentParts[1].ImageURL == nil {
-		t.Fatal("expected non-nil ImageURL")
-	}
-	if !strings.HasPrefix(m.ContentParts[1].ImageURL.URL, "data:") {
-		t.Errorf("expected base64 data URL, got: %q", m.ContentParts[1].ImageURL.URL)
-	}
-}
-
-func TestBuildUserMessageGifEmbedNoThumbnail(t *testing.T) {
-	gifMsg := &discordgo.MessageCreate{
-		Message: &discordgo.Message{
-			Content: "a gif with no thumbnail",
-			Author:  &discordgo.User{ID: "1", Username: "alice"},
-			Embeds: []*discordgo.MessageEmbed{
-				{Type: discordgo.EmbedTypeGifv}, // nil Thumbnail
-			},
-		},
-	}
-	m := buildUserMessage(context.Background(), nil, &imageCache{}, gifMsg, "", "")
-	if len(m.ContentParts) != 0 {
-		t.Errorf("expected no content parts for gifv embed with nil thumbnail, got %d", len(m.ContentParts))
-	}
-	if m.Content != "alice (<@1>): a gif with no thumbnail" {
-		t.Errorf("unexpected content: %q", m.Content)
-	}
-}
-
-func TestBuildCombinedUserMessageWithGifEmbed(t *testing.T) {
-	fakeData := []byte("\xff\xd8\xff fake jpeg thumbnail bytes")
-	srv, cleanup := imageServer(t, fakeData)
-	defer cleanup()
-
-	gifMsg := &discordgo.MessageCreate{
-		Message: &discordgo.Message{
-			Content: "check this gif",
-			Author:  &discordgo.User{ID: "1", Username: "alice"},
-			Embeds: []*discordgo.MessageEmbed{
-				{
-					Type: discordgo.EmbedTypeGifv,
-					Thumbnail: &discordgo.MessageEmbedThumbnail{
-						ProxyURL: srv.URL + "/thumb.jpg",
-						URL:      "https://tenor.com/original.gif",
-					},
-				},
-			},
-		},
-	}
-	plainMsg := &discordgo.MessageCreate{
-		Message: &discordgo.Message{
-			Content: "just a regular message",
-			Author:  &discordgo.User{ID: "2", Username: "bob"},
-		},
-	}
-
-	a := &ChannelAgent{httpClient: srv.Client(), images: &imageCache{}}
-	m := a.buildCombinedUserMessage(context.Background(), []*discordgo.MessageCreate{gifMsg, plainMsg}, "", "")
-
-	if len(m.ContentParts) == 0 {
-		t.Fatal("expected ContentParts to be non-empty")
-	}
-	if m.ContentParts[0].Type != "text" {
-		t.Errorf("expected first part type=text, got %q", m.ContentParts[0].Type)
-	}
-	hasImageURL := false
-	for _, part := range m.ContentParts {
-		if part.Type == "image_url" {
-			hasImageURL = true
-			if part.ImageURL == nil {
-				t.Fatal("expected non-nil ImageURL")
-			}
-			if !strings.HasPrefix(part.ImageURL.URL, "data:") {
-				t.Errorf("expected base64 data URL, got: %q", part.ImageURL.URL)
-			}
-		}
-	}
-	if !hasImageURL {
-		t.Error("expected an image_url part for the GIF thumbnail")
+	if len(gifEmbedURLs(rich)) > 0 {
+		t.Error("expected no GIF URL for non-gifv embed")
 	}
 }
 
 func TestBuildCombinedUserMessageIncludesReferencedImageOnce(t *testing.T) {
-	var requests int
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		requests.Add(1)
 		w.Write([]byte("GIF89a screenshot bytes")) //nolint:errcheck
 	}))
 	defer srv.Close()
@@ -727,19 +376,19 @@ func TestBuildCombinedUserMessageIncludesReferencedImageOnce(t *testing.T) {
 
 	a := &ChannelAgent{httpClient: srv.Client(), images: &imageCache{}}
 	m := a.buildCombinedUserMessage(context.Background(), []*discordgo.MessageCreate{
-		msg(":DDDDD"),
+		msg(":DDDDD", attachment("image/png", srv.URL+"/own.png")),
 		reply("read the comments in the picture"),
 		reply("and draw those people"),
 	}, "", "")
 
-	if len(m.ContentParts) != 2 {
-		t.Fatalf("expected text + 1 referenced image, got %d parts", len(m.ContentParts))
+	if len(m.ContentParts) != 3 {
+		t.Fatalf("expected text + own image + 1 referenced image, got %d parts", len(m.ContentParts))
 	}
 	if m.ContentParts[1].Type != "image_url" {
 		t.Errorf("expected second part type=image_url, got %q", m.ContentParts[1].Type)
 	}
-	if requests != 1 {
-		t.Errorf("expected the shared referenced image to be downloaded once, got %d requests", requests)
+	if n := requests.Load(); n != 2 {
+		t.Errorf("expected each image to be downloaded once, got %d requests", n)
 	}
 }
 
@@ -802,7 +451,7 @@ func fakeGateway(t *testing.T) (*httptest.Server, func() []recordedChat) {
 }
 
 // runMediaTurn prepares userMsg's media and runs one addressed turn against
-// fakeGateway, as handleMessage does. It returns the replies sent to Discord.
+// fakeGateway, as handleMessages does. It returns the replies sent to Discord.
 func runMediaTurn(t *testing.T, baseURL string, userMsg llm.Message) (*ChannelAgent, []string) {
 	t.Helper()
 	cfg := &config.Config{
@@ -1115,7 +764,7 @@ func TestShouldSuppressSmartMode(t *testing.T) {
 		},
 		{
 			name:       "non-smart mode not suppressed",
-			mode:       "always",
+			mode:       config.ModeAll,
 			hasContent: true,
 			want:       false,
 		},
@@ -1157,78 +806,54 @@ func TestShouldSuppressSmartMode(t *testing.T) {
 	}
 }
 
-func TestSendAllowed(t *testing.T) {
-	cfgStore := config.NewStoreFromConfig(&config.Config{
-		Agent: config.TurnConfig{
-			SendRateLimit:         3,
-			SendRateWindowSeconds: 60,
-		},
-	})
-	a := &ChannelAgent{cfgStore: cfgStore}
+func TestSendAllowedWindowExpiry(t *testing.T) {
+	for _, limit := range []int{2, 3} {
+		cfgStore := config.NewStoreFromConfig(&config.Config{
+			Agent: config.TurnConfig{SendRateLimit: limit, SendRateWindowSeconds: 60},
+		})
+		a := &ChannelAgent{cfgStore: cfgStore}
 
-	// First 3 sends are allowed.
-	for i := 0; i < 3; i++ {
+		for i := range limit {
+			if !a.sendAllowed() {
+				t.Fatalf("limit %d: send %d should be allowed", limit, i+1)
+			}
+		}
+		if a.sendAllowed() {
+			t.Fatalf("limit %d: next send should be rate-limited", limit)
+		}
+
+		for i := range a.sendTimestamps {
+			a.sendTimestamps[i] = a.sendTimestamps[i].Add(-time.Minute)
+		}
+
 		if !a.sendAllowed() {
-			t.Fatalf("send %d should be allowed", i+1)
+			t.Errorf("limit %d: send should be allowed after window expires", limit)
 		}
 	}
-
-	// 4th send exceeds the limit.
-	if a.sendAllowed() {
-		t.Error("4th send should be rate-limited")
-	}
 }
 
-func TestSendAllowedWindowExpiry(t *testing.T) {
-	cfgStore := config.NewStoreFromConfig(&config.Config{
-		Agent: config.TurnConfig{
-			SendRateLimit:         2,
-			SendRateWindowSeconds: 1,
-		},
-	})
-	a := &ChannelAgent{cfgStore: cfgStore}
-
-	// Fill the window.
-	a.sendAllowed()
-	a.sendAllowed()
-	if a.sendAllowed() {
-		t.Fatal("should be rate-limited after 2 sends")
-	}
-
-	// Backdate timestamps to simulate window expiry.
-	for i := range a.sendTimestamps {
-		a.sendTimestamps[i] = a.sendTimestamps[i].Add(-2 * time.Second)
-	}
-
-	if !a.sendAllowed() {
-		t.Error("send should be allowed after window expires")
-	}
-}
-
-func TestBuildSystemPromptSmartAddressed(t *testing.T) {
-	a := &ChannelAgent{soulText: "You are a test bot."}
-	cfg := &config.Config{}
-	got := a.buildSystemPrompt(cfg, "smart", "test-chan", nil, "TestBot", true)
-	if !strings.Contains(got, "MUST respond") {
-		t.Errorf("expected smart+addressed prompt to contain 'MUST respond', got:\n%s", got)
-	}
-}
-
-func TestBuildSystemPromptSmartNotAddressed(t *testing.T) {
-	a := &ChannelAgent{soulText: "You are a test bot."}
-	cfg := &config.Config{}
-	got := a.buildSystemPrompt(cfg, "smart", "test-chan", nil, "TestBot", false)
-	if !strings.Contains(got, "Decide whether to respond") {
-		t.Errorf("expected smart+not-addressed prompt to contain 'Decide whether to respond', got:\n%s", got)
-	}
-}
-
-func TestBuildSystemPromptNonSmart(t *testing.T) {
-	a := &ChannelAgent{soulText: "You are a test bot."}
-	cfg := &config.Config{}
-	got := a.buildSystemPrompt(cfg, "always", "test-chan", nil, "TestBot", false)
-	if strings.Contains(got, "smart mode") {
-		t.Errorf("non-smart prompt should not contain 'smart mode', got:\n%s", got)
+func TestBuildSystemPromptSmartMode(t *testing.T) {
+	const (
+		smart   = "smart mode"
+		respond = "MUST respond"
+		decide  = "Decide whether to respond"
+	)
+	for _, tt := range []struct {
+		mode      string
+		addressed bool
+		want      []string
+	}{
+		{config.ModeSmart, true, []string{smart, respond}},
+		{config.ModeSmart, false, []string{smart, decide}},
+		{config.ModeAll, false, nil},
+	} {
+		a := &ChannelAgent{soulText: "You are a test bot."}
+		got := a.buildSystemPrompt(&config.Config{}, tt.mode, "test-chan", nil, "TestBot", tt.addressed)
+		for _, s := range []string{smart, respond, decide} {
+			if want := slices.Contains(tt.want, s); strings.Contains(got, s) != want {
+				t.Errorf("mode %s, addressed %v: prompt contains %q = %v, want %v", tt.mode, tt.addressed, s, !want, want)
+			}
+		}
 	}
 }
 
@@ -1254,164 +879,35 @@ func TestIsDirectedAtOther(t *testing.T) {
 	const botName = "Machmonstrum"
 
 	tests := []struct {
-		name string
-		msg  *discordgo.MessageCreate
-		want bool
+		name, guildID, content string
+		mentions               []*discordgo.User
+		want                   bool
 	}{
-		{
-			name: "Discord mention of other user only",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID:  "g1",
-				Content:  "<@999> dáme fotbálek?",
-				Mentions: []*discordgo.User{{ID: "999"}},
-			}},
-			want: true,
-		},
-		{
-			name: "Discord mention of bot only",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID:  "g1",
-				Content:  "<@bot123> help",
-				Mentions: []*discordgo.User{{ID: botID}},
-			}},
-			want: false,
-		},
-		{
-			name: "both bot and other mentioned",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID:  "g1",
-				Content:  "<@bot123> <@999> what?",
-				Mentions: []*discordgo.User{{ID: botID}, {ID: "999"}},
-			}},
-			want: false,
-		},
-		{
-			name: "plain text @Name, at start",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@Petře, dáme fotbálek?",
-			}},
-			want: true,
-		},
-		{
-			name: "plain text @Name: at start",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@Petr: kdy máš čas?",
-			}},
-			want: true,
-		},
-		{
-			name: "plain text @Name space at start",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@Petr what time?",
-			}},
-			want: true,
-		},
-		{
-			name: "plain text @BotName vocative form",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@Machmonstře, řekni vtip",
-			}},
-			want: false,
-		},
-		{
-			name: "plain text @BotName exact match",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@Machmonstrum řekni vtip",
-			}},
-			want: false,
-		},
-		{
-			name: "plain text @BotName case insensitive",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@machmonstrum hello",
-			}},
-			want: false,
-		},
-		{
-			name: "no mentions general question",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "Ví někdo jaký je počasí?",
-			}},
-			want: false,
-		},
-		{
-			name: "no mentions statement",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "Dal jsem si guláš",
-			}},
-			want: false,
-		},
-		{
-			name: "DM with other mention",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID:  "",
-				Content:  "<@999> hey",
-				Mentions: []*discordgo.User{{ID: "999"}},
-			}},
-			want: false,
-		},
-		{
-			name: "lone @ with space",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@ something",
-			}},
-			want: false,
-		},
-		{
-			name: "email mid-message",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "send to user@example.com",
-			}},
-			want: false,
-		},
-		{
-			name: "@everyone",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@everyone check this",
-			}},
-			want: false,
-		},
-		{
-			name: "@here",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@here meeting now",
-			}},
-			want: false,
-		},
-		{
-			name: "mid-message @name",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "Hey @Petr, co říkáš?",
-			}},
-			want: false,
-		},
-		{
-			// plainTextMentionRe requires a trailing [\s,:] so a bare @Name at
-			// end-of-message (no trailing character) does NOT match.
-			name: "bare @Name at end of message",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "@Petr",
-			}},
-			want: false,
-		},
+		{"Discord mention of other user only", "g1", "<@999> dáme fotbálek?", []*discordgo.User{{ID: "999"}}, true},
+		{"Discord mention of bot only", "g1", "<@bot123> help", []*discordgo.User{{ID: botID}}, false},
+		{"both bot and other mentioned", "g1", "<@bot123> <@999> what?", []*discordgo.User{{ID: botID}, {ID: "999"}}, false},
+		{"plain text @Name, at start", "g1", "@Petře, dáme fotbálek?", nil, true},
+		{"plain text @Name: at start", "g1", "@Petr: kdy máš čas?", nil, true},
+		{"plain text @Name space at start", "g1", "@Petr what time?", nil, true},
+		{"plain text @BotName vocative form", "g1", "@Machmonstře, řekni vtip", nil, false},
+		{"plain text @BotName exact match", "g1", "@Machmonstrum řekni vtip", nil, false},
+		{"plain text @BotName case insensitive", "g1", "@machmonstrum hello", nil, false},
+		{"no mentions general question", "g1", "Ví někdo jaký je počasí?", nil, false},
+		{"no mentions statement", "g1", "Dal jsem si guláš", nil, false},
+		{"DM with other mention", "", "<@999> hey", []*discordgo.User{{ID: "999"}}, false},
+		{"lone @ with space", "g1", "@ something", nil, false},
+		{"email mid-message", "g1", "send to user@example.com", nil, false},
+		{"@everyone", "g1", "@everyone check this", nil, false},
+		{"@here", "g1", "@here meeting now", nil, false},
+		{"mid-message @name", "g1", "Hey @Petr, co říkáš?", nil, false},
+		// plainTextMentionRe requires a trailing [\s,:] so a bare @Name at
+		// end-of-message (no trailing character) does NOT match.
+		{"bare @Name at end of message", "g1", "@Petr", nil, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := isDirectedAtOther(tt.msg, botID, botName)
+			m := &discordgo.MessageCreate{Message: &discordgo.Message{GuildID: tt.guildID, Content: tt.content, Mentions: tt.mentions}}
+			got := isDirectedAtOther(m, botID, botName)
 			if got != tt.want {
 				t.Errorf("isDirectedAtOther() = %v, want %v", got, tt.want)
 			}
@@ -1476,66 +972,24 @@ func TestIsAddressedToBotNameMention(t *testing.T) {
 	const botName = "Machmonstrum"
 
 	tests := []struct {
-		name string
-		msg  *discordgo.MessageCreate
-		want bool
+		name, guildID, content string
+		repliedTo              *discordgo.Message
+		want                   bool
 	}{
-		{
-			name: "plain-text vocative in guild",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "Machmonstře, řekni vtip",
-			}},
-			want: true,
-		},
-		{
-			name: "exact name in guild",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "Hey Machmonstrum!",
-			}},
-			want: true,
-		},
-		{
-			name: "unrelated message in guild",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "petr dáme fotbálek",
-			}},
-			want: false,
-		},
-		{
-			name: "DM always true",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "",
-				Content: "random message",
-			}},
-			want: true,
-		},
-		{
-			name: "Discord @mention still works",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID: "g1",
-				Content: "<@bot123> help",
-			}},
-			want: true,
-		},
-		{
-			name: "reply to bot in guild",
-			msg: &discordgo.MessageCreate{Message: &discordgo.Message{
-				GuildID:          "g1",
-				Content:          "yes exactly",
-				MessageReference: &discordgo.MessageReference{MessageID: "ref1"},
-				ReferencedMessage: &discordgo.Message{
-					Author: &discordgo.User{ID: botID},
-				},
-			}},
-			want: true,
-		},
+		{"plain-text vocative in guild", "g1", "Machmonstře, řekni vtip", nil, true},
+		{"exact name in guild", "g1", "Hey Machmonstrum!", nil, true},
+		{"unrelated message in guild", "g1", "petr dáme fotbálek", nil, false},
+		{"DM always true", "", "random message", nil, true},
+		{"Discord @mention still works", "g1", "<@bot123> help", nil, true},
+		{"reply to bot in guild", "g1", "yes exactly", &discordgo.Message{Author: &discordgo.User{ID: botID}}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := isAddressedToBot(tt.msg, botID, botName)
+			m := &discordgo.MessageCreate{Message: &discordgo.Message{GuildID: tt.guildID, Content: tt.content, ReferencedMessage: tt.repliedTo}}
+			if tt.repliedTo != nil {
+				m.MessageReference = &discordgo.MessageReference{MessageID: "ref1"}
+			}
+			got := isAddressedToBot(m, botID, botName)
 			if got != tt.want {
 				t.Errorf("isAddressedToBot() = %v, want %v", got, tt.want)
 			}
@@ -1618,7 +1072,7 @@ func TestProducedNoOutput(t *testing.T) {
 
 func TestBuildSystemPromptAlwaysIncludesHumanizer(t *testing.T) {
 	a := &ChannelAgent{soulText: "You are a test bot."}
-	for _, mode := range []string{"always", "mention", "smart"} {
+	for _, mode := range []string{config.ModeAll, config.ModeMention, config.ModeSmart} {
 		got := a.buildSystemPrompt(&config.Config{}, mode, "test-chan", nil, "TestBot", false)
 		if !strings.Contains(got, soul.Humanizer) {
 			t.Errorf("mode %q: system prompt is missing the humanizer block", mode)
@@ -1642,12 +1096,12 @@ func TestForgetMediaWithoutDescriptionLeavesNote(t *testing.T) {
 	}
 }
 
-// pathEchoServer answers each request with its path, so a test can tell which
+// pathEchoServer answers each request with a GIF made of its path, so a test can tell which
 // attachment a downloaded data URL came from.
 func pathEchoServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, r.URL.Path)
+		fmt.Fprint(w, "GIF89a"+r.URL.Path)
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -1765,73 +1219,16 @@ func TestSearchMessagesTurnAnswersFromResults(t *testing.T) {
 		{"more searches after status reply", []string{`{"role":"assistant","content":"","tool_calls":[` + status + `,` + search + `]}`, searchStep, searchStep}, []string{"Moment, hledám.", answer}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var chats []string
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if strings.HasSuffix(r.URL.Path, "/guilds/g1/messages/search") {
-					fmt.Fprint(w, `{"total_results":1,"messages":[[{"id":"m1","channel_id":"c1","timestamp":"2026-10-20T14:03:00Z","content":"na pivo jdu v osm","author":{"id":"1","username":"roytak"}}]]}`)
-					return
-				}
-				raw, err := io.ReadAll(r.Body)
-				if err != nil {
-					t.Errorf("read request: %v", err)
-				}
-				mu.Lock()
-				chats = append(chats, string(raw))
-				call := len(chats)
-				mu.Unlock()
-				switch {
-				case call <= len(tc.steps):
-					fmt.Fprintf(w, `{"choices":[{"message":%s}]}`, tc.steps[call-1])
-				case call == len(tc.steps)+1:
-					fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"r2","type":"function","function":{"name":"reply","arguments":"{\"content\":\"%s\"}"}}]}}]}`, answer)
-				default:
-					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":""}}]}`)
-				}
-			}))
-			defer srv.Close()
-			cfg := &config.Config{
-				LLM:   config.LLMConfig{BaseURL: srv.URL, Model: "main-model", RequestTimeoutSeconds: 5},
-				Agent: config.TurnConfig{HistoryLimit: 20, MaxToolIterations: 5, MaxReplyParts: 2},
-			}
-			store := config.NewStoreFromConfig(cfg)
-			client := llm.New(store)
-			mem, err := memory.New(&config.MemoryConfig{DBPath: filepath.Join(t.TempDir(), "memory.db")}, client)
-			if err != nil {
-				t.Fatalf("memory.New: %v", err)
-			}
-			session, err := discordgo.New("Bot fake")
-			if err != nil {
-				t.Fatal(err)
-			}
-			session.Client = &http.Client{Transport: scheduledTaskTransport{baseURL: srv.URL}, Timeout: 2 * time.Second}
-			a := &ChannelAgent{channelID: "c1", serverID: "g1", cfgStore: store, llm: client, resources: &AgentResources{Memory: mem}, logger: slog.Default()}
-			var sent []string
-			send := func(s string) error {
-				sent = append(sent, s)
-				return nil
-			}
-			reg := tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts)
-			tools.RegisterMessageSearch(reg, session, "g1", "c1", nil)
+			steps := append(tc.steps, `{"role":"assistant","content":"","tool_calls":[{"id":"r2","type":"function","function":{"name":"reply","arguments":"{\"content\":\"`+answer+`\"}"}}]}`)
+			a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, steps...)
 
-			a.processTurn(context.Background(), cfg, turnParams{
-				mode:         config.ModeAll,
-				systemPrompt: "system",
-				sendFn:       send,
-				reg:          reg,
-				llmMsgs:      []llm.Message{{Role: "user", Content: "mach: kdy jde roytak na pivo?"}},
-				userMsgText:  "mach: kdy jde roytak na pivo?",
-				addressed:    true,
-			})
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "mach", "<@bot> kdy jde roytak na pivo?", time.Time{})})
 
-			if !slices.Equal(sent, tc.wantSent) {
-				t.Errorf("sent = %q, want %q", sent, tc.wantSent)
+			if !slices.Equal(rec.sent, tc.wantSent) {
+				t.Errorf("sent = %q, want %q", rec.sent, tc.wantSent)
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if len(chats) <= len(tc.steps) || !strings.Contains(chats[len(tc.steps)], `roytak (\u003c@1\u003e): na pivo jdu v osm`) {
-				t.Errorf("the model never saw the search results in its %d steps", len(chats))
+			if len(rec.requests) <= len(tc.steps) || !strings.Contains(strings.Join(rec.requests[len(tc.steps)], "\n"), "roytak (<@1>): na pivo jdu v osm") {
+				t.Errorf("the model never saw the search results in its %d steps", len(rec.requests))
 			}
 		})
 	}
@@ -1930,12 +1327,12 @@ func TestBuildSystemPromptListsGuildEmojiFromState(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &ChannelAgent{serverID: "g1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := a.buildSystemPrompt(&config.Config{}, "always", "c1", nil, "Vespra", false); !strings.Contains(got, "<:kek:111>") {
+	if got := a.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); !strings.Contains(got, "<:kek:111>") {
 		t.Errorf("expected guild emoji in system prompt, got:\n%s", got)
 	}
 
 	dm := &ChannelAgent{serverID: "DM:u1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := dm.buildSystemPrompt(&config.Config{}, "always", "c1", nil, "Vespra", false); strings.Contains(got, "Server emoji") {
+	if got := dm.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); strings.Contains(got, "Server emoji") {
 		t.Errorf("DM prompt should not list server emoji, got:\n%s", got)
 	}
 }
@@ -2115,5 +1512,52 @@ func TestTurnAnswersWhenToolRoundsRunOut(t *testing.T) {
 				t.Errorf("history = %+v, want the request and the answer", a.history)
 			}
 		})
+	}
+}
+
+// Attached images download several at once, but the model gets them in the
+// order they were posted, each once, without the one that failed.
+func TestAttachedImagesDownloadTogetherInOrder(t *testing.T) {
+	var running, most atomic.Int32
+	allSlotsTaken := make(chan struct{})
+	reportOnce := sync.OnceFunc(func() { close(allSlotsTaken) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		now := running.Add(1)
+		defer running.Add(-1)
+		for seen := most.Load(); now > seen && !most.CompareAndSwap(seen, now); seen = most.Load() {
+		}
+		if now == maxImageDownloads {
+			reportOnce()
+		}
+		select {
+		case <-allSlotsTaken:
+		case <-time.After(2 * time.Second):
+		}
+		if r.URL.Path == "/2.png" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprint(w, "\x89PNG\r\n\x1a\n"+r.URL.Path)
+	}))
+	defer srv.Close()
+	image := func(i int) *discordgo.MessageAttachment {
+		return attachment("image/png", fmt.Sprintf("%s/%d.png", srv.URL, i))
+	}
+	m := msg("look", image(0), image(1), image(2), image(1), image(3))
+	m.ReferencedMessage = &discordgo.Message{Attachments: []*discordgo.MessageAttachment{image(4), image(0)}}
+
+	parts := buildUserMessage(context.Background(), srv.Client(), &imageCache{}, m, "", "").ContentParts
+
+	var got []string
+	for _, p := range parts {
+		if p.ImageURL != nil {
+			got = append(got, strings.TrimPrefix(p.ImageURL.SourceURL, srv.URL))
+		}
+	}
+	if want := []string{"/0.png", "/1.png", "/3.png", "/4.png"}; !slices.Equal(got, want) {
+		t.Errorf("images = %q, want %q", got, want)
+	}
+	if most.Load() != maxImageDownloads {
+		t.Errorf("%d downloads ran at once, want %d", most.Load(), maxImageDownloads)
 	}
 }

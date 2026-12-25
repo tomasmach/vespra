@@ -415,6 +415,27 @@ func TestAgentWritesKeepManualConfigEdits(t *testing.T) {
 	}
 }
 
+func TestConfigSaveKeepsFileMode(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[bot]\ntoken=\"x\"\n[llm]\nexplabs_key=\"test\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := web.New(":0", store, cfgPath, &agent.Router{}, nil).UpdateAgentMode("100", "all"); err != nil {
+		t.Fatal(err)
+	}
+	stat, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stat.Mode().Perm(); got != 0o600 {
+		t.Errorf("config file mode = %o, want 600", got)
+	}
+}
+
 func TestUpsertAgent(t *testing.T) {
 	t.Run("valid input creates agent", func(t *testing.T) {
 		srv := newTestWebServer(t, "")

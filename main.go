@@ -35,7 +35,12 @@ func main() {
 	logLevel := flag.String("log-level", "info", "Log level: debug, info, warn, error")
 	logFormat := flag.String("log-format", "text", "Log format: text or json")
 	configPath := flag.String("config", "", "Path to config file")
+	noDiscord := flag.Bool("no-discord", false, "Serve only the web UI, without Discord, replies or scheduled tasks. Editing a memory still calls the embedding model in the config. Needs --config")
 	flag.Parse()
+	if *noDiscord && *configPath == "" {
+		slog.Error("--no-discord needs --config, so that it does not open the data of the real bot")
+		os.Exit(1)
+	}
 
 	cfgPath := config.Resolve()
 	if *configPath != "" {
@@ -115,7 +120,9 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	go llmClient.LookUpImageSupport(ctx)
+	if !*noDiscord {
+		go llmClient.LookUpImageSupport(ctx)
+	}
 
 	router, err := agent.NewRouter(ctx, cfgStore, llmClient, defaultBot.Session(), agentsByServerID)
 	if err != nil {
@@ -131,12 +138,14 @@ func main() {
 
 	// Create web server and wire ops before starting bots so that GuildCreate
 	// events (which fire during session.Open) can register slash commands.
-	webAddr := cfgStore.Get().Web.Addr
-	webServer := web.New(webAddr, cfgStore, cfgPath, router, ls)
+	webServer := web.New(cfgStore.Get().Web.Addr, cfgStore, cfgPath, router, ls)
 	for _, b := range bots {
 		b.SetOps(webServer)
 	}
 
+	if *noDiscord {
+		bots = nil
+	}
 	started := 0
 	for _, b := range bots {
 		err := b.Start()
@@ -159,7 +168,9 @@ func main() {
 	schedulerDone := make(chan struct{})
 	go func() {
 		defer close(schedulerDone)
-		scheduleStore.Run(schedulerCtx, router.FireTask)
+		if !*noDiscord {
+			scheduleStore.Run(schedulerCtx, router.FireTask)
+		}
 	}()
 
 	webServer.StartStatusPoller(ctx)
@@ -168,7 +179,6 @@ func main() {
 			slog.Error("web server", "error", err)
 		}
 	}()
-	slog.Info("web server started", "addr", webAddr)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)

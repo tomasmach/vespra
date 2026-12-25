@@ -502,6 +502,7 @@ func TestCustomTokenAgentSurvivesSettingsChange(t *testing.T) {
 				Response: config.ResponseConfig{DefaultMode: config.ModeNone},
 				Agent:    config.TurnConfig{HistoryLimit: 20, IdleTimeoutMinutes: 10},
 				Memory:   config.MemoryConfig{DBPath: filepath.Join(dir, "test.db")},
+				LLM:      config.LLMConfig{BaseURL: srv.URL, RequestTimeoutSeconds: 5},
 				Agents:   []config.AgentConfig{{ID: "a1", ServerID: "srv1", Token: "own-token", DBPath: filepath.Join(dir, "a1.db")}},
 			}
 			own, err := discordgo.New("Bot own-token")

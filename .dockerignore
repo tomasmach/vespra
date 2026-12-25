@@ -1,0 +1,14 @@
+.git
+.github
+.env
+.playwright-mcp
+.worktrees
+/.dev
+/config/config.toml*
+/config/soul.md
+/config/souls
+/data
+/vespra
+*.bak-*
+*.md
+*.png

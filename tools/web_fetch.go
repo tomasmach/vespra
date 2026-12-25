@@ -49,10 +49,11 @@ func newPublicInternetClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DialContext = (&net.Dialer{
-		Timeout:   30 * time.Second,
+		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 		Control:   rejectNonPublicAddress,
 	}).DialContext
+	transport.ResponseHeaderTimeout = 15 * time.Second
 	return &http.Client{Transport: transport}
 }
 

@@ -20,7 +20,7 @@ func TestBotMessagesSuppressLinkPreviewsButKeepImages(t *testing.T) {
 	var flags []discordgo.MessageFlags
 	var files []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		payload := []byte{}
+		var payload []byte
 		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
 			if err := r.ParseMultipartForm(1 << 20); err != nil {
 				t.Error(err)
@@ -35,10 +35,14 @@ func TestBotMessagesSuppressLinkPreviewsButKeepImages(t *testing.T) {
 			payload, _ = io.ReadAll(r.Body)
 		}
 		var sent struct {
-			Flags discordgo.MessageFlags `json:"flags"`
+			Flags           discordgo.MessageFlags `json:"flags"`
+			AllowedMentions json.RawMessage        `json:"allowed_mentions"`
 		}
 		if err := json.Unmarshal(payload, &sent); err != nil {
 			t.Error(err)
+		}
+		if got, want := string(sent.AllowedMentions), `{"parse":["users"],"replied_user":true}`; got != want {
+			t.Errorf("allowed_mentions = %s, want %s", got, want)
 		}
 		mu.Lock()
 		flags = append(flags, sent.Flags)

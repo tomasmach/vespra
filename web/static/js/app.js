@@ -121,9 +121,17 @@ function setBreadcrumb(parts) {
   }
 }
 
+// A removed image keeps downloading and holds one of the browser's six
+// connections, so the next page would wait for it.
+function stopImageDownloads(container) {
+  for (const img of container.querySelectorAll('img')) img.removeAttribute('src');
+}
+
 async function handleView(view, params) {
   const page = el('div');
-  document.getElementById('content').replaceChildren(page);
+  const content = document.getElementById('content');
+  stopImageDownloads(content);
+  content.replaceChildren(page);
 
   currentAgentId = params.id;
   renderSidebar();

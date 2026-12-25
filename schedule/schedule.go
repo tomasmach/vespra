@@ -46,7 +46,8 @@ type Task struct {
 }
 
 type Store struct {
-	db *sql.DB
+	db        *sql.DB
+	pollEvery time.Duration // for testing: tests poll faster than once a second
 }
 
 func Open(dbPath string) (*Store, error) {
@@ -61,7 +62,7 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("schedule db migration: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, pollEvery: time.Second}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -202,7 +203,7 @@ func (s *Store) Finish(ctx context.Context, task Task, now time.Time) error {
 // the task.
 func (s *Store) Run(ctx context.Context, fire func(context.Context, Task) bool) {
 	started := time.Now()
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(s.pollEvery)
 	defer ticker.Stop()
 	for {
 		if ctx.Err() != nil {

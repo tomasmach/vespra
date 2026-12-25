@@ -159,6 +159,109 @@ func TestChatRetriesTransientStatus(t *testing.T) {
 	}
 }
 
+func TestChatRetriesErrorSentWithStatus200(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
+	for name, failure := range map[string]string{
+		"cut off":            `{"choices":[{"message":{"role":"assistant","content":"hel`,
+		"instead of choices": `{"error":{"code":502,"message":"Provider returned error"}}`,
+		"inside a choice":    `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"error","error":{"code":502}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					w.Write([]byte(failure))
+					if name == "cut off" {
+						w.(http.Flusher).Flush() // sent in chunks, so the client sees the missing end
+						panic(http.ErrAbortHandler)
+					}
+					return
+				}
+				w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hello"}}]}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			choice, err := clientWithBaseURL(t, srv.URL).Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
+			if err != nil || choice.Message.Content != "hello" {
+				t.Errorf("answer = %q, %v, want the answer to the second request", choice.Message.Content, err)
+			}
+			if n := requests.Load(); n != 2 {
+				t.Errorf("%d requests, want 2", n)
+			}
+		})
+	}
+}
+
+// A one-shot reminder is deleted when its model call returns no error.
+func TestChatFailsWhenTheErrorInsideAChoiceRepeats(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"error","error":{"code":502}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := clientWithBaseURL(t, srv.URL).Chat(context.Background(), []llm.Message{{Role: "user", Content: "hi"}}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "502") {
+		t.Errorf("error = %v, want the provider error", err)
+	}
+}
+
+func TestChatAnswersWithoutImagesTheProviderRefuses(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/models") {
+			w.Write([]byte(`{"data":[{"id":"test-model","architecture":{"input_modalities":["image"]}}]}`))
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		bodies = append(bodies, string(body))
+		if strings.Contains(string(body), "image_url") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hello"}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	choice, err := clientWithBaseURL(t, srv.URL).Chat(context.Background(), []llm.Message{{Role: "user", ContentParts: []llm.ContentPart{
+		{Type: "text", Text: "what is this"},
+		{Type: "image_url", ImageURL: &llm.ImageURL{URL: "data:image/png;base64,AAAA"}},
+	}}}, nil, nil)
+	if err != nil || choice.Message.Content != "hello" {
+		t.Errorf("answer = %q, %v, want an answer without the image", choice.Message.Content, err)
+	}
+	if len(bodies) != 2 || !strings.Contains(bodies[1], "what is this") {
+		t.Errorf("requests = %q, want a second one that keeps the text", bodies)
+	}
+}
+
+// Saving a memory must not wait: it goes on without the embedding, and a memory
+// extraction that runs out of time saves nothing.
+func TestOnlyChatWaitsAsLongAsTheProviderAsks(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	client := clientWithBaseURL(t, srv.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := client.Embed(ctx, "hi"); err == nil || ctx.Err() != nil || requests.Load() != 3 {
+		t.Errorf("Embed() = %v after %d requests, want an error after 3 without a wait", err, requests.Load())
+	}
+	requests.Store(0)
+	if _, err := client.Chat(ctx, []llm.Message{{Role: "user", Content: "hi"}}, nil, nil); err == nil || requests.Load() != 1 {
+		t.Errorf("Chat() = %v after %d requests, want it to wait for the provider", err, requests.Load())
+	}
+}
+
 func TestChatFailsFastOn4xx(t *testing.T) {
 	var callCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +281,7 @@ func TestChatFailsFastOn4xx(t *testing.T) {
 }
 
 func TestChatReportsErrorSentWithStatus200(t *testing.T) {
+	t.Cleanup(llm.SetRetryDelays([]time.Duration{0, 0}))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"error":{"code":502,"message":"Provider returned error"}}`))
 	}))
