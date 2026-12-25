@@ -25,7 +25,7 @@ import (
 
 // contextTestServer is the gateway and Discord in one. It serves those of
 // channelMessages (Discord messages as JSON, newest first) whose ID is below a
-// history request's "before", and answers each chat request with the next of
+// history request's "before", if it has one, and answers each chat request with the next of
 // replies, then with empty content.
 type contextTestServer struct {
 	mu              sync.Mutex
@@ -79,7 +79,7 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 				if err := json.Unmarshal([]byte(m), &id); err != nil {
 					t.Error(err)
 				}
-				if newerID(req.URL.Query().Get("before"), id.ID) {
+				if before := req.URL.Query().Get("before"); before == "" || newerID(before, id.ID) {
 					older = append(older, strings.ReplaceAll(m, "{server}", srv.URL))
 				}
 			}
@@ -400,6 +400,28 @@ func TestBotRemembersItsOwnPostsAfterARestart(t *testing.T) {
 	want := []string{ownPostsNote, "Připomínka: tramvaj v 16:06", "roytak (<@u1>): @Vespra v kolik že to jede?", "V 16:06.", "roytak (<@u1>): @Vespra dík"}
 	if len(rec.requests) != 2 || !slices.Equal(rec.requests[1], want) {
 		t.Errorf("model got %q, want the second request to be %q", rec.requests, want)
+	}
+}
+
+func TestScheduledTurnLeavesQueuedMessagesToTheirOwnTurn(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`,
+		[]string{`{"id":"101","content":"kde jste?","author":{"id":"u1","username":"roytak"}}`, `{"id":"100","content":"jdeme na pivo","author":{"id":"u1","username":"roytak"}}`},
+		`{"role":"assistant","content":"Za chvíli jede tramvaj."}`, `{"role":"assistant","content":"Na zastávce."}`)
+	queued := queuedMessage{MessageCreate: guildMsg("101", "u1", "roytak", "kde jste?", time.Time{}), arrivedAt: time.Now().Add(-time.Minute)}
+	a.msgCh <- queued
+
+	a.handleScheduledTask(context.Background(), schedule.Task{ServerID: "server", ChannelID: "channel", UserID: "u1", Prompt: "remind about the tram", Cron: "0 16 * * *"})
+	waiting := <-a.waitingCh
+	if waiting != queued {
+		t.Errorf("message set aside as %+v, want it with its arrival time: %+v", waiting, queued)
+	}
+	a.handleMessage(context.Background(), waiting.MessageCreate)
+
+	if len(rec.requests) != 2 || len(rec.requests[0]) != 2 || rec.requests[0][0] != "roytak (<@u1>): jdeme na pivo" {
+		t.Fatalf("model got %q, want the scheduled turn to see only the message before the queued one", rec.requests)
+	}
+	if n := strings.Count(strings.Join(rec.requests[1], "\n"), "kde jste?"); n != 1 {
+		t.Errorf("the queued message is in its own turn %d times, want 1: %q", n, rec.requests[1])
 	}
 }
 

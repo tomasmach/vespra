@@ -127,6 +127,7 @@ type ChannelAgent struct {
 
 	ctx        context.Context    // for background work of a turn; set at the start of run()
 	msgCh      chan queuedMessage // buffered 100
+	waitingCh  chan queuedMessage // buffered 100; messages a scheduled turn found in msgCh, answered right after it
 	taskCh     chan schedule.Task
 	internalCh chan string        // buffered; receives system messages (e.g., web search results)
 	reactionCh chan reactionNote  // buffered; reactions to the bot's messages, recorded without a reply
@@ -680,8 +681,8 @@ func (a *ChannelAgent) channelSendFn(channelID string, replyTo *discordgo.Messag
 	return func(content string) error {
 		var ref *discordgo.MessageReference
 		if !sent.Swap(true) {
-			// Messages that arrived while this turn ran wait in msgCh.
-			ref = replyReference(replyTo, len(a.msgCh) > 0)
+			// Messages that arrived while this turn ran wait in the channels.
+			ref = replyReference(replyTo, len(a.msgCh)+len(a.waitingCh) > 0)
 		}
 		return a.sendText(channelID, content, ref)
 	}
@@ -698,6 +699,7 @@ func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClie
 		resources:  resources,
 		soulText:   soul.Load(cfgStore.Get(), serverID),
 		msgCh:      make(chan queuedMessage, 100),
+		waitingCh:  make(chan queuedMessage, 100),
 		internalCh: make(chan string, 10),
 		reactionCh: make(chan reactionNote, 100),
 		taskCh:     make(chan schedule.Task, 100),
@@ -795,8 +797,12 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 	}
 
 	for {
+		incoming, tasks := a.msgCh, a.taskCh
+		if len(a.waitingCh) > 0 {
+			incoming, tasks = a.waitingCh, nil // the next task would load them into history
+		}
 		select {
-		case msg := <-a.msgCh:
+		case msg := <-incoming:
 			resetIdleTimer()
 
 			cfg := a.cfgStore.Get()
@@ -819,7 +825,7 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 				}
 			}
 
-		case task := <-a.taskCh:
+		case task := <-tasks:
 			flush(turnCtx)
 			resetIdleTimer()
 			a.handleScheduledTask(turnCtx, task)
@@ -845,7 +851,7 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			a.history = recordReaction(a.history, note, a.cfgStore.Get().Agent.HistoryLimit)
 
 		case <-timerC(debounceTimer):
-			moreQueued := len(a.msgCh) > 0
+			moreQueued := len(a.msgCh)+len(a.waitingCh) > 0
 			stopping := ctx.Err() != nil
 			if moreQueued || stopping {
 				continue
@@ -874,8 +880,13 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			drainCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			flush(drainCtx)
-			for len(a.taskCh) > 0 {
-				a.handleScheduledTask(drainCtx, <-a.taskCh)
+			for len(a.waitingCh)+len(a.taskCh) > 0 {
+				select {
+				case msg := <-a.waitingCh:
+					a.handleMessage(drainCtx, msg.MessageCreate)
+				default:
+					a.handleScheduledTask(drainCtx, <-a.taskCh)
+				}
 			}
 			n := len(a.msgCh)
 			for i := 0; i < n; i++ {
@@ -898,9 +909,9 @@ func newerID(id, than string) bool {
 }
 
 // catchUp adds to history the channel messages it does not cover yet: those
-// older than firstID, the first message of the turn ("" when no message
-// started it), and newer than lastSeenID, up to history_backfill_limit of
-// them. Reading them from Discord at the start of a turn, not when they arrive,
+// older than firstID, the first message of the turn ("" when no message started
+// it: then the first one waiting for its own turn), and newer than lastSeenID,
+// up to history_backfill_limit of them. Reading them from Discord at the start of a turn, not when they arrive,
 // costs nothing for a message nobody addressed to the bot and gives the text as
 // it stands now, without messages deleted since. The bot's own messages are
 // taken only on the first load; later ones are in history from the turns that
@@ -916,6 +927,9 @@ func (a *ChannelAgent) catchUp(ctx context.Context, cfg *config.Config, firstID,
 	}
 	botID := a.resources.Session.State.User.ID
 	botName := a.resources.Session.State.User.Username
+	if firstID == "" {
+		firstID = a.setWaitingMessagesAside()
+	}
 	firstLoad := a.lastSeenID == ""
 	var unseen []*discordgo.Message
 	for _, m := range msgs {
@@ -962,6 +976,20 @@ func introduceOwnPosts(history []llm.Message, limit int) []llm.Message {
 		return history
 	}
 	return append([]llm.Message{{Role: "user", Content: ownPostsNote}}, newest...)
+}
+
+// setWaitingMessagesAside moves the messages queued for a later turn to
+// waitingCh and returns the ID of the first one, "" when there is none.
+func (a *ChannelAgent) setWaitingMessagesAside() string {
+	firstID := ""
+	for n := len(a.msgCh); n > 0 && len(a.waitingCh) < cap(a.waitingCh); n-- {
+		msg := <-a.msgCh
+		if firstID == "" {
+			firstID = msg.ID
+		}
+		a.waitingCh <- msg
+	}
+	return firstID
 }
 
 // ignores reports whether userID is on the agent's ignore list, whose messages
