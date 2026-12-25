@@ -8,12 +8,14 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -154,6 +156,15 @@ type Choice struct {
 	Model        string `json:"-"`
 	Provider     string `json:"-"`
 	Usage        Usage  `json:"-"`
+}
+
+// failed reports whether the provider returned an error instead of an answer.
+func (c Choice) failed() bool {
+	return isError(c.Error) && c.Message.Content == "" && len(c.Message.ToolCalls) == 0
+}
+
+func isError(field json.RawMessage) bool {
+	return len(field) > 0 && string(field) != "null"
 }
 
 // LogAttrs returns response metadata for diagnosing empty or failed completions.
@@ -407,10 +418,31 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefin
 		messages = stripMedia(messages, false)
 	}
 
-	return c.complete(ctx, r, messages, tools, opts, vision)
+	choice, err := c.complete(ctx, r, messages, tools, opts, vision)
+	var refused *refusedError
+	if !vision && messagesHaveImages(messages) && errors.As(err, &refused) && refused.maybeForContent() {
+		slog.Warn("request with images refused, asking once more without them", "error", err)
+		return c.complete(ctx, r, stripMedia(messages, false), tools, opts, vision)
+	}
+	return choice, err
+}
+
+// refusedError is an answer that sending the same request again would not change.
+type refusedError struct {
+	status int
+	body   string
+}
+
+func (e *refusedError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.status, e.body) }
+
+func (e *refusedError) maybeForContent() bool {
+	return e.status == http.StatusBadRequest || e.status == http.StatusRequestEntityTooLarge || e.status == http.StatusUnprocessableEntity
 }
 
 // complete sends one chat completion request to r and returns the first choice.
+// A provider can report a passing failure inside a successful response or drop
+// the connection in the middle of it. post cannot see either, so such a request
+// is sent once more.
 // vision marks a request to the vision model, which gets no reasoning effort.
 func (c *Client) complete(ctx context.Context, r route, messages []Message, tools []ToolDefinition, opts *ChatOptions, vision bool) (Choice, error) {
 	cfg := c.cfgStore.Get().LLM
@@ -437,8 +469,31 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 		}
 	}
 
+	choice, err := c.requestChoice(ctx, r, body)
+	if !errors.Is(err, errNoChoices) && !errors.Is(err, errInterrupted) && !choice.failed() {
+		return choice, err
+	}
+	slog.Warn("no answer in a successful llm response, retrying once", append(choice.LogAttrs(), "request_error", err)...)
+	select {
+	case <-time.After(retryDelays[0]):
+	case <-ctx.Done():
+		return choice, err
+	}
+	choice, err = c.requestChoice(ctx, r, body)
+	if err == nil && choice.failed() {
+		err = fmt.Errorf("provider error: %.512s", choice.Error)
+	}
+	return choice, err
+}
+
+var (
+	errNoChoices   = errors.New("no choices in response")
+	errInterrupted = errors.New("response interrupted")
+)
+
+func (c *Client) requestChoice(ctx context.Context, r route, body map[string]any) (Choice, error) {
 	slog.Debug("llm chat dispatch", "model", r.model, "base_url", r.apiBase)
-	respBody, err := c.post(ctx, r.apiBase+"/chat/completions", r.apiKey, body)
+	respBody, err := c.post(ctx, r.apiBase+"/chat/completions", r.apiKey, body, maxChatWait)
 	if err != nil {
 		return Choice{}, err
 	}
@@ -446,13 +501,20 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 
 	var result ChatResponse
 	if err := json.NewDecoder(respBody).Decode(&result); err != nil {
-		return Choice{}, fmt.Errorf("decode response: %w", err)
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		notJSON := errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
+		outOfTime := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+		if notJSON || outOfTime {
+			return Choice{}, fmt.Errorf("decode response: %w", err)
+		}
+		return Choice{}, fmt.Errorf("%w: %w", errInterrupted, err)
 	}
 	if len(result.Choices) == 0 {
-		if len(result.Error) > 0 && string(result.Error) != "null" {
-			return Choice{}, fmt.Errorf("error in response: %.512s", result.Error)
+		if isError(result.Error) {
+			return Choice{}, fmt.Errorf("%w: %.512s", errNoChoices, result.Error)
 		}
-		return Choice{}, fmt.Errorf("no choices in response")
+		return Choice{}, errNoChoices
 	}
 	choice := result.Choices[0]
 	choice.GenerationID = result.ID
@@ -496,7 +558,7 @@ func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
 	}
 
 	base := cmp.Or(cfg.EmbeddingBaseURL, c.apiBase())
-	respBody, err := c.post(ctx, base+"/embeddings", cmp.Or(cfg.EmbeddingKey, cfg.ExplabsKey), body)
+	respBody, err := c.post(ctx, base+"/embeddings", cmp.Or(cfg.EmbeddingKey, cfg.ExplabsKey), body, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -528,11 +590,27 @@ func (c *cancelOnClose) Close() error {
 	return err
 }
 
+// maxChatWait is the longest pause a busy provider can ask for before a chat
+// request is sent again. The channel answers nobody in that time.
+const maxChatWait = 10 * time.Second
+
+// retryAfter returns the seconds in the Retry-After header, 0 when it is
+// missing or a date.
+func retryAfter(resp *http.Response) time.Duration {
+	seconds, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 var retryDelays = []time.Duration{500 * time.Millisecond, 1000 * time.Millisecond}
 
 // post sends a JSON POST request to the given URL with retry on transient errors.
 // Returns the response body on success; the caller must close it.
-func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCloser, error) {
+// maxWait is the longest pause a Retry-After header can ask for; a longer one is
+// ignored, because the next try would fail as well.
+func (c *Client) post(ctx context.Context, url, key string, body any, maxWait time.Duration) (io.ReadCloser, error) {
 	cfg := c.cfgStore.Get()
 	timeout := time.Duration(cfg.LLM.RequestTimeoutSeconds) * time.Second
 
@@ -545,14 +623,17 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 	}
 
 	var lastErr error
+	var askedWait time.Duration
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			select {
-			case <-time.After(retryDelays[attempt-1]):
+			case <-time.After(max(retryDelays[attempt-1], askedWait)):
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
 		}
+
+		askedWait = 0
 
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, timeout)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, url, bytes.NewReader(data))
@@ -573,6 +654,10 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			resp.Body.Close()
 			attemptCancel()
+			askedWait = retryAfter(resp)
+			if askedWait > maxWait {
+				askedWait = 0
+			}
 			lastErr = fmt.Errorf("transient HTTP %d", resp.StatusCode)
 			continue
 		}
@@ -586,7 +671,7 @@ func (c *Client) post(ctx context.Context, url, key string, body any) (io.ReadCl
 				"request_body", bodyForLog(data),
 				"response_body", strings.TrimSpace(string(respBody)),
 			)
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+			return nil, &refusedError{status: resp.StatusCode, body: strings.TrimSpace(string(respBody))}
 		}
 
 		// Cancel the per-attempt context when the caller closes the body,

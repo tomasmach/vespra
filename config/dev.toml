@@ -1,0 +1,20 @@
+# Used by `make dev`, which copies it to .dev/config.toml.
+[bot]
+token = "not-used"
+
+[llm]
+explabs_key = "not-used"
+base_url = "http://127.0.0.1:9"
+model = "not-used"
+embedding_model = "not-used"
+
+[memory]
+db_path = ".dev/vespra.db"
+
+[web]
+addr = "127.0.0.1:0"
+
+[[agents]]
+id = "example"
+server_id = "100000000000000001"
+response_mode = "mention"

@@ -16,6 +16,7 @@ func openTestStore(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
+	store.pollEvery = 20 * time.Millisecond
 	return store
 }
 
@@ -177,7 +178,8 @@ func TestRunFiresOnceWhenNextRunCannotBeSaved(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			store := openTestStore(t)
-			setDue(t, store, createTask(t, store, "server", cronSpec), time.Now().Add(time.Second))
+			due := time.Now().Truncate(time.Second).Add(2 * time.Second)
+			setDue(t, store, createTask(t, store, "server", cronSpec), due)
 			if _, err := store.db.Exec(`CREATE TRIGGER disk_full BEFORE UPDATE ON tasks BEGIN SELECT RAISE(FAIL, 'disk full'); END`); err != nil {
 				t.Fatal(err)
 			}
@@ -188,16 +190,22 @@ func TestRunFiresOnceWhenNextRunCannotBeSaved(t *testing.T) {
 				fired <- task
 				return true
 			})
-			time.Sleep(3500 * time.Millisecond)
+			time.Sleep(time.Until(due) + 300*time.Millisecond)
 			if n := len(fired); n > 1 {
 				t.Fatalf("fired %d times while its next run could not be saved", n)
 			}
 			if _, err := store.db.Exec(`DROP TRIGGER disk_full`); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(2500 * time.Millisecond)
-			if n := len(fired); n != 1 {
-				t.Errorf("fired %d times in total, want 1", n)
+			select {
+			case <-fired:
+			case <-time.After(3 * time.Second):
+				t.Fatal("did not fire once its next run could be saved")
+			}
+			select {
+			case <-fired:
+				t.Error("fired twice")
+			case <-time.After(300 * time.Millisecond):
 			}
 		})
 	}
@@ -232,7 +240,7 @@ func TestRunSurvivesFailedFirstQuery(t *testing.T) {
 	select {
 	case task := <-fired:
 		t.Errorf("also fired %+v, want the missed recurring run skipped", task)
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(300 * time.Millisecond):
 	}
 }
 

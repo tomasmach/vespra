@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -393,6 +395,37 @@ func TestSaveDedupKeepsFactsAboutDifferentUsersApart(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].Content != "Petr likes coffee" {
 		t.Errorf("memory about Petr changed: %+v", rows)
+	}
+}
+
+func TestSaveDedupKeepsAFactWithoutAUserApartFromFactsAboutUsers(t *testing.T) {
+	for name, order := range map[string][]string{
+		"without a user first":   {"", "petr", "pavel"},
+		"without a user between": {"petr", "", "pavel"},
+		"without a user last":    {"petr", "pavel", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newTestStore(t, fakeEmbeddingServer(t, 4))
+			ctx := context.Background()
+			facts := map[string]string{"": "Likes coffee", "petr": "Petr likes coffee", "pavel": "Pavel likes coffee a lot"}
+			for _, userID := range slices.Concat(order, order) {
+				if _, err := store.Save(ctx, facts[userID], "srv1", userID, "", 0.5, 0.85); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			rows, _, err := store.List(ctx, ListOptions{ServerID: "srv1", Limit: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]string)
+			for _, row := range rows {
+				got[row.UserID] = row.Content
+			}
+			if len(rows) != len(facts) || !maps.Equal(got, facts) {
+				t.Errorf("memories = %+v, want one for each of %v", rows, facts)
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ FROM golang:1.24-bookworm AS builder
 WORKDIR /build
 COPY go.mod go.sum ./
 RUN go mod download
+RUN CGO_ENABLED=1 GOOS=linux go build -tags sqlite_fts5 github.com/mattn/go-sqlite3
 COPY . .
 RUN CGO_ENABLED=1 GOOS=linux go build -tags sqlite_fts5 -o vespra .
 

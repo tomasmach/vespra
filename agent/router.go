@@ -269,6 +269,7 @@ func (r *Router) channelAgent(channelID, serverID string, resources *AgentResour
 	turnCtx, abortTurn := context.WithCancel(context.WithoutCancel(r.ctx))
 	a := newChannelAgent(channelID, serverID, r.cfgStore, r.llm, r.images, resources)
 	a.scheduleStore = r.scheduleStore
+	a.lastActive.Store(time.Now().UnixNano())
 	a.cancel = func() {
 		stopAgent()
 		abortTurn()
