@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -157,7 +158,12 @@ func (w *gzipResponseWriter) Write(data []byte) (int, error) {
 }
 
 func (s *Server) Start() error {
-	return s.httpServer.ListenAndServe()
+	listener, err := net.Listen("tcp", s.httpServer.Addr)
+	if err != nil {
+		return err
+	}
+	slog.Info("web server started", "addr", listener.Addr().String())
+	return s.httpServer.Serve(listener)
 }
 
 // Handler returns the underlying HTTP handler (for testing).
