@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -384,15 +385,19 @@ func (s *Store) Get() *Config {
 	return s.cfg
 }
 
+// Reload reads the config file again. When nothing in it changed, it keeps and
+// returns the current Config, so the router does not reload every server.
 func (s *Store) Reload() (*Config, error) {
 	cfg, err := Load(s.path)
 	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
-	s.cfg = cfg
-	s.mu.Unlock()
-	return cfg, nil
+	defer s.mu.Unlock()
+	if !reflect.DeepEqual(cfg, s.cfg) {
+		s.cfg = cfg
+	}
+	return s.cfg, nil
 }
 
 // AgentByServerID returns the agent configured for a server, or nil if there is none.
