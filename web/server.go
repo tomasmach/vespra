@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -89,12 +90,42 @@ func New(addr string, cfgStore *config.Store, cfgPath string, router *agent.Rout
 
 	s.httpServer = &http.Server{
 		Addr:    addr,
-		Handler: refuseCrossSiteWrites(mux),
+		Handler: s.refuseUnknownHosts(refuseCrossSiteWrites(mux)),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.shutdown = ctx.Done()
 	s.httpServer.RegisterOnShutdown(cancel)
 	return s
+}
+
+// refuseUnknownHosts answers 403 to requests for a host name the web UI is not
+// known under.
+func (s *Server) refuseUnknownHosts(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isKnownHost(hostName(r.Host)) {
+			http.Error(w, "unknown host name: open the web UI under localhost or an IP address, or add the name to allowed_hosts under [web] in config.toml and restart the bot", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isKnownHost(host string) bool {
+	if _, err := netip.ParseAddr(host); err == nil || host == "localhost" {
+		return true
+	}
+	sameHost := func(name string) bool { return name != "" && hostName(name) == host }
+	return sameHost(s.httpServer.Addr) || slices.ContainsFunc(s.cfgStore.Get().Web.AllowedHosts, sameHost)
+}
+
+// hostName returns the host of a Host header or listen address in lower case,
+// without the port, the brackets of an IPv6 address and a final dot.
+func hostName(hostport string) string {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host = strings.Trim(hostport, "[]")
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 // refuseCrossSiteWrites answers 403 to state-changing requests that a browser
