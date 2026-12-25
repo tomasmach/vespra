@@ -1183,7 +1183,7 @@ func TestSendAllowedWindowExpiry(t *testing.T) {
 	cfgStore := config.NewStoreFromConfig(&config.Config{
 		Agent: config.TurnConfig{
 			SendRateLimit:         2,
-			SendRateWindowSeconds: 1,
+			SendRateWindowSeconds: 60,
 		},
 	})
 	a := &ChannelAgent{cfgStore: cfgStore}
@@ -1197,7 +1197,7 @@ func TestSendAllowedWindowExpiry(t *testing.T) {
 
 	// Backdate timestamps to simulate window expiry.
 	for i := range a.sendTimestamps {
-		a.sendTimestamps[i] = a.sendTimestamps[i].Add(-2 * time.Second)
+		a.sendTimestamps[i] = a.sendTimestamps[i].Add(-time.Minute)
 	}
 
 	if !a.sendAllowed() {
