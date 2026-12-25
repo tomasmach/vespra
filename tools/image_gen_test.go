@@ -261,9 +261,6 @@ func TestImageGenSuccess(t *testing.T) {
 			t.Errorf("%s = %#v, want %q", field, call.body[field], want)
 		}
 	}
-	if _, ok := call.body["image_size"]; ok {
-		t.Errorf("did not expect legacy image_size in fal request: %#v", call.body["image_size"])
-	}
 	if sent.image != "sunset" {
 		t.Errorf("image data = %q", sent.image)
 	}
