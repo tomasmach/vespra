@@ -207,6 +207,9 @@ type ChatOptions struct {
 	// ReasoningEffort is sent as reasoning_effort ("low", "medium", ...);
 	// "" leaves the model default. Ignored for vision, GLM and Fireworks requests.
 	ReasoningEffort string
+	// SingleUse says that no later request starts the same way, so Claude is not
+	// asked to cache it: writing to the cache costs more than reading the text.
+	SingleUse bool
 }
 
 const (
@@ -485,7 +488,7 @@ func (e *refusedError) maybeForContent() bool {
 // and no cache breakpoints, because no later request starts the same way.
 func (c *Client) complete(ctx context.Context, r route, messages []Message, tools []ToolDefinition, opts *ChatOptions, vision bool) (Choice, error) {
 	cfg := c.cfgStore.Get().LLM
-	if strings.Contains(r.model, "claude") && !vision {
+	if strings.Contains(r.model, "claude") && !vision && (opts == nil || !opts.SingleUse) {
 		messages = withCacheBreakpoints(messages)
 	}
 	body := map[string]any{

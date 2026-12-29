@@ -578,13 +578,13 @@ func TestTurnPostsWhatTheModelWrote(t *testing.T) {
 			[]string{toolStep("Jasně.\nPamatuju si.", "memory_save", save), textStep("Tohle už nikdo nechtěl.")},
 			[]string{"Jasně.\nPamatuju si."}},
 		"plain text in smart mode": {config.ModeSmart,
-			[]string{textStep("Stojí 50.")},
+			[]string{textStep(decisionSpeakUp), textStep("Stojí 50.")},
 			[]string{"Stojí 50."}},
-		"silence in smart mode": {config.ModeSmart, []string{textStep("")}, nil},
+		"silence in smart mode": {config.ModeSmart, []string{textStep(decisionSpeakUp), textStep("")}, nil},
 		"one line next to a call before silence in smart mode": {config.ModeSmart,
-			[]string{toolStep("Baví se spolu, jen si to uložím.", "memory_save", save), textStep("")}, nil},
+			[]string{textStep(decisionSpeakUp), toolStep("Baví se spolu, jen si to uložím.", "memory_save", save), textStep("")}, nil},
 		"several lines next to a call before silence in smart mode": {config.ModeSmart,
-			[]string{toolStep("Baví se spolu.\nJen si to uložím.", "memory_save", save), textStep("")}, nil},
+			[]string{textStep(decisionSpeakUp), toolStep("Baví se spolu.\nJen si to uložím.", "memory_save", save), textStep("")}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, rec := newContextTestAgent(t, tc.mode, `{"data":[]}`, nil, tc.replies...)
@@ -967,7 +967,7 @@ func TestBotUsesARestrictedEmojiOnlyWithItsRole(t *testing.T) {
 			if err := a.resources.Session.State.GuildAdd(&discordgo.Guild{ID: "server", Emojis: []*discordgo.Emoji{restricted, normal}, Members: tc.members}); err != nil {
 				t.Fatal(err)
 			}
-			prompt, _ := a.buildSystemPrompt(a.cfgStore.Get(), config.ModeAll, "channel", nil, "Vespra", true)
+			prompt, _ := a.buildSystemPrompt(a.cfgStore.Get(), "channel", nil, "Vespra", false)
 			_, list, _ := strings.Cut(prompt, "not in every message.\n")
 			if got := strings.Count(list, ":cat:"); got != tc.listed {
 				t.Errorf("prompt lists :cat: %d times, want %d", got, tc.listed)
