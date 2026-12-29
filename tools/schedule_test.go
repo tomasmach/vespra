@@ -51,8 +51,8 @@ func TestScheduleToolsValidationAndServerScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			result, err := reg.Dispatch(ctx, "schedule_task", args)
-			if err != nil || !strings.Contains(result, tc.want) {
-				t.Fatalf("result %q, %v; want %q", result, err, tc.want)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("result %q, %v; want error %q", result, err, tc.want)
 			}
 		})
 	}
@@ -73,7 +73,7 @@ func TestScheduleToolsValidationAndServerScope(t *testing.T) {
 		}
 	}
 	result, err := reg.Dispatch(ctx, "schedule_task", []byte(fmt.Sprintf(`{"prompt":"21st","at":%q}`, future)))
-	if err != nil || !strings.Contains(result, "maximum 20") {
+	if err == nil || !strings.Contains(err.Error(), "maximum 20") {
 		t.Fatalf("limit: %q, %v", result, err)
 	}
 	listed, err := store.List(ctx, "server1")
@@ -90,7 +90,7 @@ func TestScheduleToolsValidationAndServerScope(t *testing.T) {
 	other := tools.NewRegistry()
 	tools.RegisterScheduleTools(other, store, "server2", "channel2", "user2")
 	result, err = other.Dispatch(ctx, "cancel_task", []byte(fmt.Sprintf(`{"task_id":%d}`, listed[0].ID)))
-	if err != nil || !strings.Contains(result, "not found") {
+	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("cross-server cancel: %q, %v", result, err)
 	}
 	result, err = other.Dispatch(ctx, "list_tasks", []byte(`{}`))

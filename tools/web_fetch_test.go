@@ -151,7 +151,7 @@ func fetchFromLocalServer(t *testing.T, handler http.HandlerFunc) string {
 	return result
 }
 
-func TestStartWebFetchesDownloadsTogetherAndKeepsCallOrder(t *testing.T) {
+func TestStartWebRequestsDownloadsTogetherAndKeepsCallOrder(t *testing.T) {
 	bothRequested := make(chan struct{})
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,23 +172,23 @@ func TestStartWebFetchesDownloadsTogetherAndKeepsCallOrder(t *testing.T) {
 	call := func(name, args string) llm.ToolCall {
 		return llm.ToolCall{Function: llm.FunctionCall{Name: name, Arguments: args}}
 	}
-	fetches := reg.StartWebFetches(context.Background(), []llm.ToolCall{
+	fetches := reg.StartWebRequests(context.Background(), []llm.ToolCall{
 		call(ToolNameWebFetch, `{"url":"`+srv.URL+`/first"}`),
 		call(ToolNameReply, `{"content":"Looking."}`),
 		call(ToolNameWebFetch, `{"url":"`+srv.URL+`/second"}`),
 	})
-	if len(fetches) != 2 || reg.WebFetchCalled {
-		t.Fatalf("started %d fetches, WebFetchCalled = %v; want 2, false", len(fetches), reg.WebFetchCalled)
+	if len(fetches) != 2 || reg.NewResults {
+		t.Fatalf("started %d fetches, NewResults = %v; want 2, false", len(fetches), reg.NewResults)
 	}
 
-	if result, err := fetches[0](); err != nil || result != "page /first" || !reg.WebFetchCalled {
-		t.Errorf("first fetch = %q, %v, WebFetchCalled = %v", result, err, reg.WebFetchCalled)
+	if result, err := fetches[0](); err != nil || result != "page /first" || !reg.NewResults {
+		t.Errorf("first fetch = %q, %v, NewResults = %v", result, err, reg.NewResults)
 	}
-	if _, err := reg.Dispatch(context.Background(), ToolNameReply, []byte(`{"content":"Looking."}`)); err != nil || reg.WebFetchCalled {
-		t.Errorf("reply: error %v, WebFetchCalled = %v; want nil, false", err, reg.WebFetchCalled)
+	if _, err := reg.Dispatch(context.Background(), ToolNameReply, []byte(`{"content":"Looking."}`)); err != nil || reg.NewResults {
+		t.Errorf("reply: error %v, NewResults = %v; want nil, false", err, reg.NewResults)
 	}
-	if result, err := fetches[2](); err != nil || result != "page /second" || !reg.WebFetchCalled {
-		t.Errorf("second fetch = %q, %v, WebFetchCalled = %v", result, err, reg.WebFetchCalled)
+	if result, err := fetches[2](); err != nil || result != "page /second" || !reg.NewResults {
+		t.Errorf("second fetch = %q, %v, NewResults = %v", result, err, reg.NewResults)
 	}
 }
 

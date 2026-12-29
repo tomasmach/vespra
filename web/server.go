@@ -1297,6 +1297,10 @@ func (s *Server) reloadForWrite(w http.ResponseWriter) bool {
 
 // writeAgents replaces the [[agents]] section in the config file and reloads.
 func (s *Server) writeAgents(agents []config.AgentConfig) error {
+	needsKey := func(a config.AgentConfig) bool { return a.Provider == "openrouter" }
+	if i := slices.IndexFunc(agents, needsKey); i != -1 && s.cfgStore.Get().LLM.OpenRouterKey == "" {
+		return fmt.Errorf("%w: agent %s uses provider %q but llm.openrouter_key is not configured", errInvalidConfig, agents[i].ID, agents[i].Provider)
+	}
 	return s.patchConfig(func(raw map[string]any) {
 		if len(agents) == 0 {
 			delete(raw, "agents")

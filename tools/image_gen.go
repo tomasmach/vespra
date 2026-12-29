@@ -36,6 +36,7 @@ type ImageGenDeps struct {
 	Model           string
 	EditModel       string
 	SourceImageURLs []string
+	RecentImages    map[int]string // data URLs of the recent channel images by the number in their label
 	SafetyChecker   bool
 	TimeoutSeconds  int
 	Resolution      string
@@ -46,32 +47,39 @@ type ImageGenDeps struct {
 	SourceMessageID string
 }
 
+// imageGenTool generates the images of one turn, one after another.
 type imageGenTool struct {
 	deps        *ImageGenDeps
 	imageCalled *bool
+
+	started  int
+	lastDone chan struct{} // closed when the last started image is finished
+
+	mu      sync.Mutex // guards pending and the ImageRunning change that goes with it
+	pending int
 }
 
 const (
+	maxImagesPerTurn       = 3
 	maxImageEditSourceURLs = 14
 	maxGeneratedImageBytes = 20 << 20
 )
 
 func (t *imageGenTool) Name() string { return ToolNameImageGen }
 func (t *imageGenTool) Description() string {
-	return "Generate an image from a text prompt, or edit attached/replied-to source images. " +
-		"Call it whenever the user asks you to draw, create, generate, visualize, show, edit, restyle, or change an image. " +
-		"Never describe the generation in text instead of calling this. " +
-		"Send a short status message as inline text alongside the call, not via the reply tool."
+	return "Generate an image, or edit images attached to the message you answer or to the one it replies to, or recent ones by number. Only when someone asks for a picture. " +
+		"It is posted by itself when done. Next to the call write one short line saying you are working on it. At most 3 images per turn, one call each."
 }
 
 func (t *imageGenTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"prompt": {"type": "string", "description": "A detailed English prompt describing the image."},
-			"mode": {"type": "string", "description": "generate, or edit when modifying attached/replied-to source images."},
-			"aspect_ratio": {"type": "string", "description": "One of: auto, 21:9, 16:9, 3:2, 4:3, 5:4, 1:1, 4:5, 3:4, 2:3, 9:16. Default auto."},
-			"reference_image_ids": {"type": "array", "items": {"type": "string"}, "description": "IDs from visual_memory_recall to use as source images."}
+			"prompt": {"type": "string", "description": "In English: subject, scene, style, composition, light, mood."},
+			"mode": {"type": "string", "enum": ["generate", "edit"], "description": "Default generate."},
+			"aspect_ratio": {"type": "string", "enum": ["auto", "21:9", "16:9", "3:2", "4:3", "5:4", "1:1", "4:5", "3:4", "2:3", "9:16"], "description": "Default auto."},
+			"image_numbers": {"type": "array", "items": {"type": "integer"}, "description": "Recent images to edit: 7 for (image 7)."},
+			"reference_image_ids": {"type": "array", "items": {"type": "string"}, "description": "IDs from visual_memory_recall."}
 		},
 		"required": ["prompt"]
 	}`)
@@ -82,6 +90,7 @@ func (t *imageGenTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		Prompt       string   `json:"prompt"`
 		Mode         string   `json:"mode"`
 		AspectRatio  string   `json:"aspect_ratio"`
+		ImageNumbers []int    `json:"image_numbers"`
 		ReferenceIDs []string `json:"reference_image_ids"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
@@ -96,6 +105,14 @@ func (t *imageGenTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		return "Error: mode must be either generate or edit", nil
 	}
 	sourceImageURLs := t.deps.SourceImageURLs
+	if len(p.ImageNumbers) > 0 {
+		recentURLs, err := numberedImages(t.deps.RecentImages, p.ImageNumbers)
+		if err != nil {
+			return "", err
+		}
+		sourceImageURLs = append(recentURLs, sourceImageURLs...)
+		mode = "edit"
+	}
 	if len(p.ReferenceIDs) > 0 {
 		referenceURLs, err := t.referenceImageDataURLs(ctx, p.ReferenceIDs)
 		if err != nil {
@@ -108,17 +125,56 @@ func (t *imageGenTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		sourceImageURLs = sourceImageURLs[:maxImageEditSourceURLs]
 	}
 	if mode == "edit" && len(sourceImageURLs) == 0 {
-		return "Image editing requires an attached or replied-to image.", nil
+		return "Image editing requires an attached or replied-to image, or image_numbers.", nil
 	}
 
-	if !t.deps.ImageRunning.CompareAndSwap(false, true) {
+	if t.started == 0 && t.deps.ImageRunning.Load() {
 		return "An image generation is already running, please wait.", nil
 	}
+	if t.started == maxImagesPerTurn {
+		return fmt.Sprintf("Not started: at most %d images per turn.", maxImagesPerTurn), nil
+	}
 	*t.imageCalled = true
+	t.start(func() { t.runGenerate(p.Prompt, aspectRatio, mode, sourceImageURLs) })
+	return "Started. The image, or an error message, appears in the channel later.", nil
+}
 
+// start runs generate in the background once the images started before it are finished.
+func (t *imageGenTool) start(generate func()) {
+	previous, done := t.lastDone, make(chan struct{})
+	t.lastDone = done
+	t.started++
+	t.addPending(1)
 	t.deps.ImageWg.Add(1)
-	go t.runGenerate(p.Prompt, aspectRatio, mode, sourceImageURLs)
-	return fmt.Sprintf("Image generation started for prompt: %q — the image will be sent shortly.", p.Prompt), nil
+	go func() {
+		defer t.deps.ImageWg.Done()
+		defer t.addPending(-1)
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		generate()
+	}()
+}
+
+func (t *imageGenTool) addPending(n int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pending += n
+	t.deps.ImageRunning.Store(t.pending > 0)
+}
+
+// numberedImages returns the images whose labels have the given numbers.
+func numberedImages(images map[int]string, numbers []int) ([]string, error) {
+	urls := make([]string, 0, len(numbers))
+	for _, number := range numbers {
+		url, ok := images[number]
+		if !ok {
+			return nil, fmt.Errorf("no recent image has number %d now; use a number from the image labels, or none for an attached or replied-to image", number)
+		}
+		urls = append(urls, url)
+	}
+	return urls, nil
 }
 
 func (t *imageGenTool) referenceImageDataURLs(ctx context.Context, ids []string) ([]string, error) {
@@ -201,9 +257,6 @@ var (
 )
 
 func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImageURLs []string) {
-	defer t.deps.ImageWg.Done()
-	defer t.deps.ImageRunning.Store(false)
-
 	model := t.deps.Model
 	if mode == "edit" {
 		model = t.deps.EditModel
@@ -224,6 +277,7 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 	if mode == "edit" {
 		reqBody.ImageURLs = sourceImageURLs
 	}
+	reqBody.SafetyTolerance = "6" // the loosest
 	if t.deps.SafetyChecker {
 		reqBody.SafetyTolerance = "4"
 	}
@@ -265,17 +319,11 @@ func (t *imageGenTool) runGenerate(prompt, aspectRatio, mode string, sourceImage
 
 	slog.Debug("image gen fal response", "images", len(falResp.Images), "nsfw", falResp.HasNSFWConcepts, "safety_checker", t.deps.SafetyChecker)
 
-	if t.deps.SafetyChecker && (mode != "edit" || len(falResp.HasNSFWConcepts) > 0) {
-		if len(falResp.HasNSFWConcepts) == 0 {
-			slog.Warn("image gen safety check: has_nsfw_concepts absent, blocking image", "prompt", prompt)
-			t.notify("The generated image could not be safety-checked and was not sent.")
-			return
-		}
-		if falResp.HasNSFWConcepts[0] {
-			slog.Warn("image gen NSFW content blocked", "prompt", prompt)
-			t.notify("The generated image was flagged as inappropriate and was not sent.")
-			return
-		}
+	// Nano Banana does not report has_nsfw_concepts; it filters by safety_tolerance itself.
+	if t.deps.SafetyChecker && len(falResp.HasNSFWConcepts) > 0 && falResp.HasNSFWConcepts[0] {
+		slog.Warn("image gen NSFW content blocked", "prompt", prompt)
+		t.notify("The generated image was flagged as inappropriate and was not sent.")
+		return
 	}
 
 	if len(falResp.Images) == 0 || falResp.Images[0].URL == "" {
