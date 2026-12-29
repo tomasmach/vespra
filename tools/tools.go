@@ -584,7 +584,7 @@ type reactTool struct {
 
 func (t *reactTool) Name() string { return ToolNameReact }
 func (t *reactTool) Description() string {
-	return "Add an emoji reaction to the user's message. Use it now and then, when a message is really funny, great or sad, or when a reaction says enough without a reply. Most messages get none."
+	return "Add an emoji reaction to the user's message. Use it rarely, when a message really stands out or when a reaction says enough without a reply. Most messages get none, and a reply does not need a reaction as well."
 }
 func (t *reactTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
