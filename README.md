@@ -5,218 +5,190 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/language-Go-00ADD8" />
+  <a href="https://github.com/tomasmach/vespra/releases/latest"><img src="https://img.shields.io/github/v/release/tomasmach/vespra" alt="Latest release" /></a>
+  <a href="https://github.com/tomasmach/vespra/actions/workflows/ci.yml"><img src="https://github.com/tomasmach/vespra/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/tomasmach/vespra" alt="MIT license" /></a>
 </p>
 
 <p align="center">
-  <a href="#how-it-works">How It Works</a> •
+  <a href="#features">Features</a> •
   <a href="#quick-start">Quick Start</a> •
-  <a href="#architecture">Architecture</a> •
-  <a href="#tech-stack">Tech Stack</a>
+  <a href="#slash-commands">Slash Commands</a> •
+  <a href="#configuration">Configuration</a> •
+  <a href="#web-ui">Web UI</a> •
+  <a href="#architecture">Architecture</a>
 </p>
+
+Vespra joins your Discord server as a member with its own personality. It remembers what people tell it, joins conversations when it has something to say, and can search the web, make images and set reminders. It is one Go program with SQLite storage, so you can run it on your own machine.
+
+![Agent settings in the web UI](docs/web-ui.png)
 
 ---
 
-## How It Works
+## Features
 
-Vespra runs one goroutine per active Discord channel. When a message arrives, the bot checks the configured response mode, recalls relevant memories via hybrid search, builds a system prompt from the agent's soul file and recalled memories, then calls an LLM through the [Experiential Labs](https://platform.experientiallabs.ai) gateway. The LLM can invoke tools — saving or recalling memories, reacting to messages, searching the web — in a loop until it produces a plain text reply.
-
-Conversation history lives in memory per channel goroutine and is not persisted across restarts. In a `mention` channel the bot answers only when it is addressed, but before each answer it reads what people wrote since its last one, so a short follow-up like "how much?" is answered with the conversation before it in view. When people react to the bot's messages in an active channel, the reactions are added to that history so the next reply knows how earlier ones landed; a reaction alone never makes the bot reply. Memories are different: they survive restarts, are scoped per server, and are stored in SQLite with vector embeddings for semantic recall. Each server gets its own database file and can have its own personality via a `soul.md` file.
-
-DMs are handled automatically by the default bot using a synthetic server ID (`DM:<user_id>`), giving each user an isolated memory space without any extra config.
+- **Memory that lasts.** Facts about people and the server are saved during conversations and found again by meaning and by keywords. Each server has its own memory.
+- **Knows when to talk.** In `smart` mode the model decides whether a message needs an answer. Every server, channel and thread can have its own [response mode](#response-modes).
+- **Follows the channel.** Before it answers, it reads what people wrote since its last turn, the images from the last 30 messages and the reactions to its own messages.
+- **Images.** It sees attached images and GIFs, generates and edits pictures through fal.ai, and remembers what a person or thing looks like for later pictures. Videos, and images when the main model cannot see them, need a [`vision_model`](#configuration).
+- **Web.** It searches the web and reads public pages.
+- **Reminders and recurring tasks.** "Remind me tomorrow at nine" or "post the weather every morning". Tasks survive a restart.
+- **Discord native.** Polls, custom emoji, search in the channel's history, threads and forum posts, slash commands.
+- **Several servers, several personalities.** Each server can have its own soul file, model, language and even its own bot account.
+- **Web UI.** Settings, personalities, memories, conversations and live logs in the browser.
 
 ---
 
 ## Quick Start
 
-### Prerequisites
+### 1. Create a Discord bot
 
-- **Go** 1.24+ with CGO enabled (a C compiler is required for `go-sqlite3`)
-- A Discord bot token
-- An [Experiential Labs](https://platform.experientiallabs.ai/api-keys) API key
+In the [Discord Developer Portal](https://discord.com/developers/applications):
 
-### Build
+1. Create an application, open **Bot** and copy its token.
+2. On the same page turn on **Message Content Intent**. Discord refuses the connection without it.
+3. Invite the bot to your server with the scopes `bot` and `applications.commands` and these permissions: View Channels, Send Messages, Send Messages in Threads, Read Message History, Attach Files, Add Reactions, Create Polls.
+
+### 2. Get the code and write a config
 
 ```bash
 git clone https://github.com/tomasmach/vespra
 cd vespra
-go build -tags sqlite_fts5 -o vespra .
 ```
 
-### Minimal Config
-
-Create `config.toml`:
+You also need an [Experiential Labs](https://platform.experientiallabs.ai/api-keys) API key for the chat model and the embeddings. In the cloned folder create `config/config.toml`:
 
 ```toml
 [bot]
 token = "your-discord-bot-token"
 
 [llm]
-explabs_key = "your-explabs-key"                 # or set EXPLABS_API_KEY
+explabs_key = "your-explabs-key"
 model = "deepseek-v4.1-flash-uncensored"
 embedding_model = "text-embedding-3-small"
-
-[memory]
-db_path = "~/.local/share/vespra/vespra.db"
-
-[response]
-default_mode = "mention"
 ```
 
-### Run
+### 3. Run it
+
+**From source.** You need Go 1.24+ and a C compiler, because `go-sqlite3` uses CGO.
 
 ```bash
-# Config path resolution: --config flag → VESPRA_CONFIG env → ~/.config/vespra/config.toml
-./vespra --config ./config.toml
-
-# With debug logging
-./vespra --config ./config.toml --log-level debug --log-format json
+make build
+./vespra --config ./config/config.toml
 ```
 
----
+Without `--config` the bot reads the path in `VESPRA_CONFIG`, then `~/.config/vespra/config.toml`. Add `--log-level debug` or `--log-format json` to change the logs.
 
-## Architecture
+**With Docker.** The bot reads `./config/config.toml` and keeps its data in `./data`. Before the first start, change `TZ` in `docker-compose.yml` to your time zone, which reminders use, and set `dns` to your own DNS server or remove it.
 
-| Package | Responsibility |
-|---------|---------------|
-| `agent` | Per-channel goroutines; conversation loop; tool dispatch |
-| `bot` | Discord gateway; ignores self/bot messages; routes to agent router; slash commands and the `/init` wizard |
-| `config` | TOML loading; thread-safe hot-reload; response mode resolution |
-| `llm` | Experiential Labs gateway HTTP client; retry logic (3 attempts, exponential backoff, for chat up to 10 seconds when the provider asks with `Retry-After`; one more request when a successful chat response carries an error or is cut off) |
-| `logstore` | SQLite store for the logs shown in the web UI |
-| `memory` | SQLite store; hybrid search; RRF merging; WAL mode |
-| `schedule` | SQLite store and timer for scheduled tasks |
-| `soul` | Soul file resolution: per-agent → global → built-in default |
-| `tools` | Tool registry and implementations, see [Tools](#tools) |
-| `web` | Embedded management UI; REST API for config, memories, agents, soul, status |
-
----
-
-## Memory
-
-Memories are stored in SQLite with vector embeddings for semantic recall. Each agent gets its own database file.
-
-**Schema:**
-
-```sql
-CREATE TABLE memories (
-    id          TEXT PRIMARY KEY,
-    content     TEXT NOT NULL,
-    importance  REAL DEFAULT 0.5,
-    server_id   TEXT NOT NULL,
-    user_id     TEXT,
-    channel_id  TEXT,
-    created_at  DATETIME NOT NULL,
-    updated_at  DATETIME NOT NULL,
-    forgotten   INTEGER DEFAULT 0
-);
-
-CREATE TABLE embeddings (
-    memory_id   TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
-    vector      BLOB NOT NULL   -- float32 array, little-endian
-);
+```bash
+docker compose up -d --build
 ```
 
-**Scoping:** Memories are scoped to `server_id`. DMs use `"DM:<user_id>"` as a synthetic server ID. Servers never share memories.
+### 4. Set up your server
 
-**Recall:** Hybrid search combining cosine similarity on embeddings and SQLite FTS5 keyword search on content (`LIKE` when FTS5 is unavailable), merged via Reciprocal Rank Fusion (`k=60`). When the embedding takes longer than 5 seconds, only the keyword search runs. Forgotten memories are excluded.
-
-**Soft-delete:** `memory_forget` sets `forgotten=1`. Memories remain in the database indefinitely.
+Run `/init` in your Discord server. It asks for the response mode, channels and language. Until a server is set up, the bot ignores its messages. Direct messages work without any setup.
 
 ---
 
-## Tools
+## Slash Commands
 
-| Tool | Description |
-|------|-------------|
-| `memory_save` | Save a fact or observation, tagged with user and importance score |
-| `memory_recall` | Search memories by query string, returns top-N matches |
-| `memory_forget` | Soft-delete a memory (excluded from future searches) |
-| `reply` | Send a text message to the channel |
-| `react` | Add an emoji reaction to a message (Unicode or the server's custom emoji) |
-| `web_search` | Search the web via Brave or GLM (disabled without `llm.glm_key`, or `provider = "brave"` with a key) |
-| `web_fetch` | Read one public web page (available together with `web_search`) |
-| `generate_image` | Generate images from prompts or edit attached/replied-to images via fal.ai |
-| `visual_memory_save`, `visual_memory_recall` | Save and find reference images for `generate_image` |
-| `search_messages` | Search the current channel's whole history by author, mentioned person, time range, content or attachment type (server channels only) |
-| `create_poll` | Post a native Discord poll with 2-10 answers, optional duration (default 24 hours) and multiselect (server channels only) |
-| `schedule_task`, `list_tasks`, `cancel_task` | Create, list and cancel one-off or recurring tasks |
+They need the Manage Server permission by default, and only the person who runs one sees the reply.
+
+| Command | What it does |
+|---------|--------------|
+| `/init` | Set up the bot for this server |
+| `/mode` | Change the server's response mode |
+| `/channel set`, `/channel remove` | Give a channel or thread its own response mode, or remove it |
+| `/language` | Set the language the bot answers in; leave it empty to clear it |
+| `/status` | Show the server's current settings |
+| `/memory search`, `/memory forget` | Find a memory, or forget one by its ID |
+| `/restart` | Restart the bot's conversations on this server |
 
 ---
 
-## Configuration
-
-Common `config.toml` settings (all keys are in `config/config.go`):
-
-```toml
-[bot]
-token = "..."                                    # default bot token (required)
-soul_file = "~/.config/vespra/soul.md"       # global personality fallback
-
-[llm]
-explabs_key = "..."                              # or set EXPLABS_API_KEY
-model = "deepseek-v4.1-flash-uncensored"
-embedding_model = "text-embedding-3-small"
-embedding_base_url = "https://api.openai.com/v1"  # optional: embeddings straight from OpenAI
-embedding_key = "..."                            # key for embedding_base_url, or set EMBEDDING_API_KEY
-request_timeout_seconds = 60
-
-[memory]
-db_path = "~/.local/share/vespra/vespra.db"  # default DB; agents can override
-
-[agent]
-history_limit = 20          # messages kept in-memory per channel
-idle_timeout_minutes = 10   # goroutine shuts down after this idle period
-max_tool_iterations = 15    # max tool-call cycles per turn; a turn that has not answered by then gets one more step with only the reply tool
-
-[response]
-default_mode = "smart"      # smart | mention | all | none
-
-[tools.search]
-provider = "brave"          # brave | glm (default; uses llm.glm_key)
-api_key = "..."             # Brave key, or set BRAVE_API_KEY
-
-[tools.image]
-api_key = "..."             # optional; enables fal.ai image generation/editing
-model = "fal-ai/flux/schnell"
-edit_model = "fal-ai/nano-banana-2/edit"
-timeout_seconds = 120       # image generation/editing timeout
-
-[web]
-addr = "127.0.0.1:8080"     # management UI address (default 127.0.0.1:8080, this machine only), or set VESPRA_WEB_ADDR
-allowed_hosts = []          # names to open the web UI under besides localhost, IP addresses and the name in addr
-
-# Per-server agents (optional; multiple allowed)
-[[agents]]
-id = "my-server"            # must be unique; the web UI addresses agents by it
-server_id = "123456789"
-soul_file = "~/.config/vespra/souls/my-server.md"
-response_mode = "mention"
-db_path = "~/.local/share/vespra/my-server.db"   # optional
-
-[[agents.channels]]
-id = "111222333"
-response_mode = "none"      # silence bot in this channel
-
-[[agents]]
-id = "other-server"
-server_id = "987654321"
-response_mode = "all"
-token = "..."               # custom bot token (requires restart to apply)
-```
-
-**Response mode resolution:** channel override → parent channel override (threads and forum posts) → agent override → global default.
+## Response Modes
 
 | Mode | Behavior |
 |------|----------|
 | `smart` | AI decides whether the message warrants a response; messages for another person are skipped |
 | `mention` | Only responds when @mentioned, called by name, replied to, or in a DM |
 | `all` | Responds to every message |
-| `none` | Bot does not answer messages; scheduled tasks and slash commands still work |
+| `none` | Does not answer messages; scheduled tasks and slash commands still work |
 
-### soul.md
+The first mode that is set wins: channel → parent channel (for threads and forum posts) → agent → global default. The global default is `smart`.
 
-A markdown file defining the bot's name, personality, and tone. It becomes the system prompt prefix for all conversations on that server.
+---
+
+## Configuration
+
+You can change settings in the [web UI](#web-ui), with slash commands, or in `config.toml`. An edit made by hand in the file applies after a restart. These are the common settings; all keys are in [`config/config.go`](config/config.go).
+
+```toml
+[bot]
+token = "..."                                    # default bot token (required)
+soul_file = "~/.config/vespra/soul.md"           # personality for servers without their own
+
+[llm]
+explabs_key = "..."                              # or set EXPLABS_API_KEY (docker-compose.yml does not pass it on)
+model = "deepseek-v4.1-flash-uncensored"
+embedding_model = "text-embedding-3-small"
+embedding_base_url = "https://api.openai.com/v1" # optional: embeddings straight from OpenAI
+embedding_key = "..."                            # key for embedding_base_url, or set EMBEDDING_API_KEY
+# vision_model = "..."                           # describes videos, and images when the main model cannot see them
+# glm_key = "..."                                # for agents with provider = "glm" and for GLM web search
+# glm_base_url = "..."                           # default https://open.bigmodel.cn/api/paas/v4; set it for a Z.AI key
+# fireworks_key = "..."                          # for agents with provider = "fireworks"
+request_timeout_seconds = 60
+
+[memory]
+db_path = "~/.local/share/vespra/vespra.db"      # memories from DMs; other data goes to the same folder
+
+[agent]
+history_limit = 20                               # messages kept in memory per channel
+idle_timeout_minutes = 10                        # a quiet channel's conversation is dropped after this time
+max_tool_iterations = 15                         # rounds of tool calls per answer
+
+[response]
+default_mode = "smart"                           # smart | mention | all | none
+
+[tools.search]
+provider = "brave"                               # brave | glm (default; uses llm.glm_key)
+api_key = "..."                                  # Brave key, or set BRAVE_API_KEY
+
+[tools.image]
+api_key = "..."                                  # fal.ai key, or set FAL_API_KEY; turns on image generation
+model = "fal-ai/flux/schnell"
+edit_model = "fal-ai/nano-banana-2/edit"
+timeout_seconds = 120
+
+[web]
+addr = "127.0.0.1:8080"                          # or set VESPRA_WEB_ADDR
+allowed_hosts = []                               # extra names the web UI may be opened under
+
+# One block per server. /init and the web UI write these for you.
+[[agents]]
+id = "my-server"                                 # must be unique
+server_id = "123456789"
+soul_file = "~/.config/vespra/souls/my-server.md"
+response_mode = "mention"
+language = "Czech"
+
+[[agents.channels]]
+id = "111222333"
+response_mode = "none"                           # keep the bot silent in this channel
+
+[[agents]]
+id = "other-server"
+server_id = "987654321"
+response_mode = "all"
+token = "..."                                    # its own bot account; needs a restart
+model = "..."                                    # its own model
+```
+
+### Personality
+
+A soul file is a markdown file with the bot's name, personality and tone. It starts the system prompt of every conversation on that server.
 
 ```markdown
 You are Vespra, a thoughtful and curious AI companion on this Discord server.
@@ -224,42 +196,99 @@ You remember everything people tell you and bring it up naturally in conversatio
 You are warm but not sycophantic. You never pretend to know things you don't.
 ```
 
-Resolution order: per-agent `soul_file` → global `soul_file` → built-in default.
+The agent's `soul_file` is used first, then the global one, then the built-in default. With Docker, put the files in `./config` and write their path as `/config/soul.md`, or create them in the web UI.
 
 ---
 
 ## Web UI
 
-Vespra ships an embedded HTTP management UI accessible at `http://localhost:8080`, by default only from the machine the bot runs on. To open it from another computer:
+Open `http://localhost:8080` on the machine the bot runs on.
 
-- **SSH tunnel, no change of settings** — run `ssh -L 8080:127.0.0.1:8080 <machine>` and open `http://localhost:8080`
-- **Direct access** — set `[web] addr` to an address of the machine, for example `"192.168.1.10:8080"`, or to `":8080"` for all of them, and restart the bot. With `docker-compose.yml` set `VESPRA_WEB_BIND` in `.env` instead, for example `VESPRA_WEB_BIND=192.168.1.10`, and run `docker compose up -d`. Do this only on a network where you trust everyone with the bot's settings
-- **Under a name** — a machine name, domain or reverse proxy works after you add the name to `allowed_hosts` under `[web]`, for example `allowed_hosts = ["vespra.example.com"]`, and restart the bot. `localhost` and IP addresses work on any port without it
+- **Agents**: add, change and remove servers, their model, response mode and channel overrides
+- **Souls**: write several personalities per server and switch between them; a running channel uses the new text after its idle timeout or `/restart`
+- **Memories**: browse, search, edit and delete memories; browse and delete remembered images
+- **Conversations and logs**: read what the bot was asked and what it did
+- **Live Monitor**: see which channels are active right now
+- **Settings**: the global soul, image generation and the raw `config.toml`, which is checked before it is saved
 
-It provides:
+Most changes apply right away. A new or changed bot token, the default `memory.db_path` and the web address need a restart.
 
-- **Config editor** — read and write the raw TOML config; changes are validated before applying and hot-reloaded. A new or changed bot token, the default `memory.db_path` and the web address need a restart
-- **Memory browser** — browse, search, edit, and delete memories by server
-- **Agent manager** — CRUD for `[[agents]]` config entries; view live agent status
-- **Soul editor** — read and write soul files per agent or globally; a running channel uses the new text after its idle timeout or `/restart`
-- **Live status** — SSE stream of agent activity
+The web UI has no login, so by default only the bot's own machine can open it. To reach it from another computer:
 
----
-
-## Tech Stack
-
-| Layer | Technology |
-|-------|-----------|
-| Language | **Go** |
-| Discord | `github.com/bwmarrin/discordgo` |
-| LLM | Experiential Labs gateway (chat completions + embeddings) via HTTP |
-| Database | SQLite via `github.com/mattn/go-sqlite3` (CGO) |
-| Vector search | Cosine similarity in Go; embeddings as float32 blobs in SQLite |
-| Config | TOML via `github.com/BurntSushi/toml` |
-| Web | Embedded static UI; stdlib `net/http` |
+- **SSH tunnel, no change of settings**: run `ssh -L 8080:127.0.0.1:8080 <machine>` and open `http://localhost:8080`.
+- **Direct access**: set `[web] addr` to an address of the machine, for example `"192.168.1.10:8080"`, or to `":8080"` for all of them, and restart the bot. With `docker-compose.yml` set `VESPRA_WEB_BIND` in `.env` instead, for example `VESPRA_WEB_BIND=192.168.1.10`, and run `docker compose up -d`. Do this only on a network where you trust everyone with the bot's settings.
+- **Under a name**: a machine name, domain or reverse proxy works after you add the name to `allowed_hosts` under `[web]`, for example `allowed_hosts = ["vespra.example.com"]`, and restart the bot. `localhost` and IP addresses work on any port without it.
 
 ---
 
-## Contributing
+## Architecture
 
-Read [CONTRIBUTING.md](./CONTRIBUTING.md) before sending a PR, and [GO_CODE_STYLE.md](./GO_CODE_STYLE.md) before writing any code.
+Each active Discord channel has its own goroutine. When a message arrives, the bot checks the response mode, finds relevant memories, builds the system prompt from the soul file and those memories, and calls the model. The model can use [tools](#tools) in a loop until it answers.
+
+| Package | Responsibility |
+|---------|---------------|
+| `agent` | Channel goroutines, conversation loop, routing of messages to agents |
+| `bot` | Discord gateway, slash commands and the `/init` wizard |
+| `config` | TOML loading, reloading, response mode resolution |
+| `llm` | HTTP client for chat, vision and embeddings, with retries |
+| `logstore` | SQLite store for the logs shown in the web UI |
+| `memory` | SQLite store for memories, remembered images and conversations; hybrid search |
+| `schedule` | SQLite store and timer for scheduled tasks |
+| `soul` | Soul file resolution and the writing rules added to every prompt |
+| `tools` | Tool registry and implementations |
+| `web` | Embedded web UI and its REST API |
+
+Chat, vision and embeddings go through the [Experiential Labs](https://platform.experientiallabs.ai) gateway by default. An agent can use GLM or Fireworks for chat with `provider` and `model`.
+
+[`docs/behavior.md`](docs/behavior.md) describes behavior that is hard to see from the code.
+
+### Memory
+
+Memories are scoped to a server, and servers never share them. Each person's direct messages have their own scope, `DM:<user_id>`.
+
+Search combines cosine similarity of embeddings with SQLite FTS5 keyword search and merges both lists with Reciprocal Rank Fusion. When the embedding takes longer than 5 seconds, only the keyword search runs.
+
+A forgotten memory is hidden from search but stays in the database.
+
+Conversation history is kept only in memory. After a restart the bot reads the recent messages from Discord again.
+
+All data is in the folder of `memory.db_path`:
+
+| File | Contents |
+|------|----------|
+| `vespra.db` | Memories from direct messages |
+| `agents/<server_id>/memory.db` | Memories and conversations of one server, unless its agent sets `db_path` |
+| `agents/<server_id>/media/visual/` | Remembered images of that server |
+| `schedule.db` | Scheduled tasks |
+| `logs.db` | Logs for the web UI |
+
+### Tools
+
+| Tool | Description |
+|------|-------------|
+| `memory_save`, `memory_recall`, `memory_forget` | Save, find and forget memories |
+| `reply` | Send a message to the channel |
+| `react` | Add an emoji reaction, Unicode or the server's custom emoji |
+| `web_search` | Search the web with Brave or GLM; needs `llm.glm_key`, or `provider = "brave"` with a key |
+| `web_fetch` | Read one public web page; available together with `web_search` |
+| `generate_image` | Generate an image, or edit attached and replied-to images; needs a fal.ai key |
+| `visual_memory_save`, `visual_memory_recall` | Save and find reference images for `generate_image`; needs a fal.ai key |
+| `search_messages` | Search the channel's whole history by author, mentioned person, time, content or attachment type (servers only) |
+| `create_poll` | Post a Discord poll with 2-10 answers (servers only) |
+| `schedule_task`, `list_tasks`, `cancel_task` | Create, list and cancel one-off or recurring tasks |
+
+---
+
+## Development
+
+```bash
+make build
+make test
+make dev      # web UI on a free local port, without Discord or API keys
+```
+
+Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you send a PR and [GO_CODE_STYLE.md](./GO_CODE_STYLE.md) before you write code. Changes in each version are in the [releases](https://github.com/tomasmach/vespra/releases).
+
+## License
+
+[MIT](./LICENSE)
