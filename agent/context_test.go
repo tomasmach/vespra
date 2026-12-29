@@ -34,6 +34,7 @@ type contextTestServer struct {
 	sent            []string // text of each message the bot sent to Discord
 	quoted          []string // IDs of the messages those reply to
 	reacted         []string // IDs of the messages the bot reacted to
+	postStatus      int      // HTTP status that refuses each message of the bot; 0 accepts them
 }
 
 func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages []string, replies ...string) (*ChannelAgent, *contextTestServer) {
@@ -87,6 +88,8 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 				}
 			}
 			fmt.Fprint(w, "["+strings.Join(older, ",")+"]")
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages") && rec.postStatus != 0:
+			w.WriteHeader(rec.postStatus)
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages"):
 			var message struct {
 				Content   string `json:"content"`
@@ -567,6 +570,10 @@ func TestTurnPostsWhatTheModelWrote(t *testing.T) {
 			[]string{textStep("Stojí 50.")},
 			[]string{"Stojí 50."}},
 		"silence in smart mode": {config.ModeSmart, []string{textStep("")}, nil},
+		"one line next to a call before silence in smart mode": {config.ModeSmart,
+			[]string{toolStep("Baví se spolu, jen si to uložím.", "memory_save", save), textStep("")}, nil},
+		"several lines next to a call before silence in smart mode": {config.ModeSmart,
+			[]string{toolStep("Baví se spolu.\nJen si to uložím.", "memory_save", save), textStep("")}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, rec := newContextTestAgent(t, tc.mode, `{"data":[]}`, nil, tc.replies...)
@@ -590,6 +597,50 @@ func TestTurnPostsWhatTheModelWrote(t *testing.T) {
 			}
 			if lastSaid != answer {
 				t.Errorf("history does not end with the posted answer: %+v", a.history)
+			}
+		})
+	}
+}
+
+func TestHistorySaysWhenDiscordRefusedTheAnswer(t *testing.T) {
+	const save = `{"content":"roytak má rád pivo"}`
+	for name, text := range map[string]string{"posted at once": "Jasně.\nPamatuju si.", "posted at the end": "Pamatuju si."} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, toolStep(text, "memory_save", save))
+			rec.postStatus = http.StatusInternalServerError
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})
+			if last := a.history[len(a.history)-1]; last.Role != "tool" || strings.Count(last.Content, notPostedNote) != 1 {
+				t.Errorf("history ends with %+v, want the tool result with one note that the text was not posted", last)
+			}
+		})
+	}
+}
+
+func TestReminderDiscordRefusesIsRetriedOnlyWhenItCanSucceed(t *testing.T) {
+	reply := toolStep("", "reply", `{"content":"Jede tramvaj."}`)
+	for name, tc := range map[string]struct {
+		step   string
+		status int
+		kept   bool
+	}{
+		"reply tool, server error":    {reply, http.StatusInternalServerError, true},
+		"reply tool, may not write":   {reply, http.StatusForbidden, false},
+		"reply tool, channel deleted": {reply, http.StatusNotFound, false},
+		"plain text, server error":    {textStep("Jede tramvaj."), http.StatusInternalServerError, true},
+		"plain text, may not write":   {textStep("Jede tramvaj."), http.StatusForbidden, false},
+		"plain text, channel deleted": {textStep("Jede tramvaj."), http.StatusNotFound, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, tc.step)
+			rec.postStatus = tc.status
+			a.scheduleStore = openTestScheduleStore(t)
+			task, err := a.scheduleStore.Create(context.Background(), "server", "channel", "u1", "tram", time.Now().Add(time.Hour).Format("2006-01-02 15:04"), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.handleScheduledTask(context.Background(), task)
+			if kept, err := a.scheduleStore.Exists(context.Background(), task.ID); err != nil || kept != tc.kept {
+				t.Errorf("reminder kept = %v, %v, want %v", kept, err, tc.kept)
 			}
 		})
 	}

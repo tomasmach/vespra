@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1440,7 +1441,8 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 // list_tasks and cancel_task stay so a recurring task can stop itself.
 // A one-shot task is deleted here, once its message is sent or its attempt ends,
 // and not when it fires. It stays for the scheduler's retry when a failed model
-// call or a restart ended the attempt before anything was sent.
+// call, a failed post or a restart ended the attempt before anything was sent,
+// unless Discord refused the post for good.
 func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Task) {
 	deleteOneShot := func() {}
 	if a.scheduleStore != nil {
@@ -1485,14 +1487,15 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	}
 	// No send rate limit: tasks are capped per server, and a dropped reminder is lost.
 	send := a.channelSendFn(a.channelID, nil, false)
+	var postErr error // of the last post
 	sendFn := func(content string) error {
-		err := send(content)
-		if err == nil {
+		postErr = send(content)
+		if postErr == nil {
 			deleteOneShot() // the process can be killed before the turn ends, and a sent reminder must not repeat
 		}
-		return err
+		return postErr
 	}
-	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, nil, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(a.channelID), sendFn, nil, a.channelID, ""), cfg.Agent.MaxReplyParts)
+	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, nil, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(a.channelID), send, nil, a.channelID, ""), cfg.Agent.MaxReplyParts)
 	if a.scheduleStore != nil {
 		tools.RegisterTaskManagementTools(reg, a.scheduleStore, a.serverID)
 	}
@@ -1510,9 +1513,16 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 		addressed:    true,
 		maxIter:      max(cfg.Agent.MaxToolIterations, scheduledTaskMinIter),
 	})
-	if err == nil {
+	if err == nil && postErr == nil || refusedForGood(postErr) {
 		deleteOneShot()
 	}
+}
+
+// refusedForGood reports whether Discord would refuse the same post again: the
+// channel is gone or the bot may not write there.
+func refusedForGood(err error) bool {
+	var refused *discordgo.RESTError
+	return errors.As(err, &refused) && (refused.Response.StatusCode == http.StatusForbidden || refused.Response.StatusCode == http.StatusNotFound)
 }
 
 // recallMemories runs the two-pass recall: user-specific memories first,
@@ -1875,6 +1885,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	}
 	addMediaNotes(tp.llmMsgs, visibleImageSources(tp))
 	turnStart := len(tp.llmMsgs)
+	// Nobody waits for an answer here, so text next to a tool call can be a
+	// remark about staying silent. The next step decides.
+	maySayNothing := tp.mode == config.ModeSmart && !tp.addressed
 
 	var toolCalls []toolCallRecord
 	var assistantContent string
@@ -1882,7 +1895,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	var lastChoice llm.Choice // most recent LLM response, kept for diagnostics
 	var turnErr error
 	var unpostedText string // written next to tool calls and not posted yet
-	var unpostedNoteAt int  // index in llmMsgs of the message that tells the model so
+	var besideCallsAt int   // index in llmMsgs of the last result of the calls that unpostedText or assistantContent stood next to
 	roundsAfterReply := 0   // since the last reply, without new results
 	for iter := 0; ; iter++ {
 		answerRound := iter == maxIter
@@ -1966,13 +1979,13 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		// a structured final answer. A single line is a transitional status comment (e.g.
 		// "Ukládám si tvoji strategii..."). Without this stop the LLM goes on to call more
 		// tools, because it sees no sent reply in the context.
-		finalContent := !needsNextStep && mayAnswer && !replied && strings.Contains(text, "\n")
+		finalContent := !maySayNothing && !needsNextStep && mayAnswer && !replied && strings.Contains(text, "\n")
 		// A generated image arrives later from its own goroutine. Content next to that call
 		// is the status message.
 		imageOnTheWay := !needsNextStep && tp.reg.ImageGenCalled
 		if answerRound || finalContent || imageOnTheWay {
-			if mayAnswer && !replied {
-				assistantContent, besideCalls = text, true
+			if text != "" && mayAnswer && !replied {
+				assistantContent, besideCalls, besideCallsAt = text, true, len(tp.llmMsgs)-1
 			}
 			break
 		}
@@ -1984,7 +1997,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			last := len(tp.llmMsgs) - 1
 			tp.llmMsgs[last].Content += notPostedNote
 			if mayAnswer && !replied {
-				unpostedText, unpostedNoteAt = text, last
+				unpostedText, besideCallsAt = text, last
 			}
 		}
 
@@ -2000,10 +2013,8 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		}
 	}
 
-	if assistantContent == "" && unpostedText != "" && turnErr == nil && !tp.reg.ImageGenCalled {
+	if !maySayNothing && assistantContent == "" && unpostedText != "" && turnErr == nil && !tp.reg.ImageGenCalled {
 		assistantContent, besideCalls = unpostedText, true
-		noted := &tp.llmMsgs[unpostedNoteAt]
-		noted.Content = strings.TrimSuffix(noted.Content, notPostedNote)
 	}
 
 	if tp.mode == "smart" && !tp.reg.Replied && !tp.reg.Reacted && !tp.reg.Polled && assistantContent == "" {
@@ -2030,6 +2041,13 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			assistantContent = ""
 		} else if tp.reg.Replied {
 			assistantContent = tp.reg.ReplyText // may be the rest of an earlier reply that failed halfway
+		}
+	}
+	if besideCalls {
+		result := &tp.llmMsgs[besideCallsAt]
+		result.Content = strings.TrimSuffix(result.Content, notPostedNote)
+		if assistantContent == "" {
+			result.Content += notPostedNote
 		}
 	}
 
