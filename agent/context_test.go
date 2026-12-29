@@ -27,12 +27,17 @@ import (
 // contextTestServer is the gateway and Discord in one. It serves those of
 // channelMessages (Discord messages as JSON, newest first) whose ID is below a
 // history request's "before", if it has one, and answers each chat request with the next of
-// replies, then with empty content.
+// replies, then with empty content. "{repeat}" in a reply stands for the arguments
+// of the last tool call the request shows, as a JSON string.
 type contextTestServer struct {
 	mu              sync.Mutex
 	requests        [][]string // per chat request: the content of each message after the system prompt; content parts stay JSON
 	historyRequests int
 	sent            []string // text of each message the bot sent to Discord
+	quoted          []string // IDs of the messages those reply to
+	reacted         []string // IDs of the messages the bot reacted to
+	postStatus      int      // HTTP status that refuses each message of the bot; 0 accepts them
+	reactions       []string // emoji of each reaction the bot added, as Discord got it
 }
 
 func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages []string, replies ...string) (*ChannelAgent, *contextTestServer) {
@@ -51,14 +56,19 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 		case strings.HasSuffix(req.URL.Path, "/chat/completions"):
 			var chat struct {
 				Messages []struct {
-					Content json.RawMessage `json:"content"`
+					Content   json.RawMessage `json:"content"`
+					ToolCalls []llm.ToolCall  `json:"tool_calls"`
 				} `json:"messages"`
 			}
 			if err := json.NewDecoder(req.Body).Decode(&chat); err != nil {
 				t.Error(err)
 			}
 			var contents []string
+			var lastArguments string
 			for _, m := range chat.Messages[1:] {
+				if len(m.ToolCalls) > 0 {
+					lastArguments = m.ToolCalls[0].Function.Arguments
+				}
 				var text string
 				if err := json.Unmarshal(m.Content, &text); err != nil {
 					text = string(m.Content)
@@ -68,7 +78,8 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 			rec.requests = append(rec.requests, contents)
 			reply := `{"role":"assistant","content":""}`
 			if n := len(rec.requests); n <= len(replies) {
-				reply = replies[n-1]
+				quoted, _ := json.Marshal(lastArguments)
+				reply = strings.ReplaceAll(replies[n-1], `"{repeat}"`, string(quoted))
 			}
 			fmt.Fprintf(w, `{"choices":[{"message":%s}]}`, reply)
 		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/messages"):
@@ -86,15 +97,30 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 				}
 			}
 			fmt.Fprint(w, "["+strings.Join(older, ",")+"]")
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages") && rec.postStatus != 0:
+			w.WriteHeader(rec.postStatus)
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages"):
 			var message struct {
-				Content string `json:"content"`
+				Content   string `json:"content"`
+				Reference *struct {
+					MessageID string `json:"message_id"`
+				} `json:"message_reference"`
 			}
 			if err := json.NewDecoder(req.Body).Decode(&message); err != nil {
 				t.Error(err)
 			}
 			rec.sent = append(rec.sent, message.Content)
+			if message.Reference != nil {
+				rec.quoted = append(rec.quoted, message.Reference.MessageID)
+			}
 			fmt.Fprint(w, `{"id":"reply"}`)
+		case req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/reactions/"):
+			_, message, _ := strings.Cut(req.URL.Path, "/messages/")
+			messageID, _, _ := strings.Cut(message, "/")
+			rec.reacted = append(rec.reacted, messageID)
+			_, emoji, _ := strings.Cut(req.URL.Path, "/reactions/")
+			rec.reactions = append(rec.reactions, strings.TrimSuffix(emoji, "/@me"))
+			w.WriteHeader(http.StatusNoContent)
 		case strings.HasSuffix(req.URL.Path, "/guilds/server/messages/search"):
 			fmt.Fprint(w, `{"total_results":1,"messages":[[{"id":"m1","channel_id":"channel","timestamp":"2026-10-20T14:03:00Z","content":"na pivo jdu v osm","author":{"id":"1","username":"roytak"}}]]}`)
 		case strings.HasSuffix(req.URL.Path, ".png"):
@@ -367,7 +393,8 @@ func TestEarlierImagesNobodyCanSeeAreNotDownloaded(t *testing.T) {
 }
 
 func TestReminderSurvivesAFailedTurn(t *testing.T) {
-	a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, `{"role":"assistant","content":""}`)
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
+		toolStep("Mrknu.", "search_messages", `{"content":"tram"}`), `"not a message, so the step after the search fails"`)
 	a.scheduleStore = openTestScheduleStore(t)
 	task, err := a.scheduleStore.Create(context.Background(), "server", "channel", "u1", "remind me about the tram", time.Now().Add(time.Hour).Format("2006-01-02 15:04"), "")
 	if err != nil {
@@ -379,6 +406,10 @@ func TestReminderSurvivesAFailedTurn(t *testing.T) {
 	a.handleScheduledTask(aborted, task)
 	if kept, err := a.scheduleStore.Exists(context.Background(), task.ID); err != nil || !kept {
 		t.Fatalf("reminder kept after a turn that failed before sending = %v, %v, want true", kept, err)
+	}
+	a.handleScheduledTask(context.Background(), task)
+	if kept, err := a.scheduleStore.Exists(context.Background(), task.ID); err != nil || !kept || len(rec.requests) != 2 || len(rec.sent) != 0 {
+		t.Fatalf("reminder kept after its search but not the answer = %v, %v, want true; %d requests, sent %q", kept, err, len(rec.requests), rec.sent)
 	}
 	a.handleScheduledTask(context.Background(), task)
 	if kept, err := a.scheduleStore.Exists(context.Background(), task.ID); err != nil || kept {
@@ -491,33 +522,199 @@ func TestMessageAfterTheIdleTimeoutIsAnswered(t *testing.T) {
 	}
 }
 
-// The answer to a web search stays in history so a follow-up question finds
-// it; the raw search results do not.
-func TestWebSearchAnswerStaysInHistory(t *testing.T) {
-	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
-		`{"role":"assistant","tool_calls":[{"id":"r1","type":"function","function":{"name":"reply","arguments":"{\"content\":\"Midnight stojí 50 eur.\"}"}}]}`)
-	a.history = []llm.Message{
-		{Role: "user", Content: "jacky32 (<@u2>): @Vespra kolik stojí midnight"},
-		{Role: "assistant", Content: "Mrknu na to."},
+// toolStep is a chat answer with text next to tool calls, given as names and
+// their arguments in turn.
+func toolStep(content string, namesAndArgs ...string) string {
+	var calls []string
+	for call := range slices.Chunk(namesAndArgs, 2) {
+		calls = append(calls, fmt.Sprintf(`{"id":%q,"type":"function","function":{"name":%q,"arguments":%q}}`, call[0], call[0], call[1]))
 	}
+	return fmt.Sprintf(`{"role":"assistant","content":%q,"tool_calls":[%s]}`, content, strings.Join(calls, ","))
+}
 
-	a.handleInternalMessage(context.Background(), "[Web search results]\nMidnight: 49.99 EUR")
+func textStep(content string) string {
+	return fmt.Sprintf(`{"role":"assistant","content":%q}`, content)
+}
 
-	if len(rec.requests) != 1 {
-		t.Errorf("%d chat requests, want 1: nothing is left to do once the answer is sent", len(rec.requests))
+// Text the model writes next to a tool call or after a status reply reaches the
+// channel once, after the model has seen the results.
+func TestTurnPostsWhatTheModelWrote(t *testing.T) {
+	const (
+		recall = `{"query":"narozeniny"}`
+		save   = `{"content":"roytak má rád pivo"}`
+		status = `{"content":"Mrknu."}`
+	)
+	statusAndRecall := toolStep("", "reply", status, "memory_recall", recall)
+	for name, tc := range map[string]struct {
+		mode    string
+		replies []string
+		want    []string
+	}{
+		"answer after a status reply and a recall": {config.ModeAll,
+			[]string{statusAndRecall, textStep("Máš je 5. 3.")},
+			[]string{"Mrknu.", "Máš je 5. 3."}},
+		"correction after a status reply and a failed call": {config.ModeAll,
+			[]string{toolStep("", "reply", `{"content":"Nastaveno."}`, "schedule_task", `{"prompt":"pivo","at":"2000-01-01 10:00"}`), textStep("To už bylo.")},
+			[]string{"Nastaveno.", "To už bylo."}},
+		"answer after a memory saved without a word": {config.ModeAll,
+			[]string{statusAndRecall, toolStep("", "memory_recall", recall), toolStep("", "memory_save", save), textStep("Máš je 5. 3.")},
+			[]string{"Mrknu.", "Máš je 5. 3."}},
+		"answer next to a call after a status reply": {config.ModeAll,
+			[]string{statusAndRecall, toolStep("Máš je 5. 3.", "memory_save", save)},
+			[]string{"Mrknu.", "Máš je 5. 3."}},
+		"answer after three status replies": {config.ModeAll,
+			[]string{statusAndRecall, toolStep("", "reply", `{"content":"Ještě."}`, "memory_recall", recall), toolStep("", "reply", `{"content":"Moment."}`, "memory_recall", recall), textStep("Máš je 5. 3.")},
+			[]string{"Mrknu.", "Ještě.", "Moment.", "Máš je 5. 3."}},
+		"one line next to a call and nothing after it": {config.ModeAll,
+			[]string{toolStep("Zapamatuju si to.", "memory_save", save)},
+			[]string{"Zapamatuju si to."}},
+		"one line next to a call and again after it": {config.ModeAll,
+			[]string{toolStep("Haha.", "react", `{"emoji":"👍"}`), textStep("Haha.")},
+			[]string{"Haha."}},
+		"several lines next to a call that fails": {config.ModeAll,
+			[]string{toolStep("Jasně.\nZrušeno.", "cancel_task", `{"task_id":99}`), textStep("Ten úkol tu není.")},
+			[]string{"Ten úkol tu není."}},
+		"several lines next to a call that worked": {config.ModeAll,
+			[]string{toolStep("Jasně.\nPamatuju si.", "memory_save", save), textStep("Tohle už nikdo nechtěl.")},
+			[]string{"Jasně.\nPamatuju si."}},
+		"plain text in smart mode": {config.ModeSmart,
+			[]string{textStep("Stojí 50.")},
+			[]string{"Stojí 50."}},
+		"silence in smart mode": {config.ModeSmart, []string{textStep("")}, nil},
+		"one line next to a call before silence in smart mode": {config.ModeSmart,
+			[]string{toolStep("Baví se spolu, jen si to uložím.", "memory_save", save), textStep("")}, nil},
+		"several lines next to a call before silence in smart mode": {config.ModeSmart,
+			[]string{toolStep("Baví se spolu.\nJen si to uložím.", "memory_save", save), textStep("")}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, tc.mode, `{"data":[]}`, nil, tc.replies...)
+			a.scheduleStore = openTestScheduleStore(t)
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})
+			if !slices.Equal(rec.sent, tc.want) {
+				t.Errorf("sent %q, want %q", rec.sent, tc.want)
+			}
+			if len(tc.want) == 0 {
+				return
+			}
+			answer := tc.want[len(tc.want)-1]
+			var lastSaid string
+			for i, m := range a.history {
+				if m.Role == "assistant" && m.Content != "" {
+					lastSaid = m.Content
+					if m.Content == answer && len(m.ToolCalls) > 0 && strings.Contains(a.history[i+len(m.ToolCalls)].Content, notPostedNote) {
+						lastSaid = "" // history says nobody saw it
+					}
+				}
+			}
+			if lastSaid != answer {
+				t.Errorf("history does not end with the posted answer: %+v", a.history)
+			}
+		})
 	}
+}
 
-	want := []llm.Message{
-		{Role: "user", Content: "jacky32 (<@u2>): @Vespra kolik stojí midnight"},
-		{Role: "assistant", Content: "Mrknu na to.\n\nMidnight stojí 50 eur."},
+func TestHistorySaysWhenDiscordRefusedTheAnswer(t *testing.T) {
+	const save = `{"content":"roytak má rád pivo"}`
+	for name, text := range map[string]string{"posted at once": "Jasně.\nPamatuju si.", "posted at the end": "Pamatuju si."} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, toolStep(text, "memory_save", save))
+			rec.postStatus = http.StatusInternalServerError
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})
+			if last := a.history[len(a.history)-1]; last.Role != "tool" || strings.Count(last.Content, notPostedNote) != 1 {
+				t.Errorf("history ends with %+v, want the tool result with one note that the text was not posted", last)
+			}
+		})
 	}
-	if len(a.history) != len(want) {
-		t.Fatalf("history = %+v, want %+v", a.history, want)
+}
+
+func TestReminderDiscordRefusesIsRetriedOnlyWhenItCanSucceed(t *testing.T) {
+	reply := toolStep("", "reply", `{"content":"Jede tramvaj."}`)
+	for name, tc := range map[string]struct {
+		step   string
+		status int
+		kept   bool
+	}{
+		"reply tool, server error":    {reply, http.StatusInternalServerError, true},
+		"reply tool, may not write":   {reply, http.StatusForbidden, false},
+		"reply tool, channel deleted": {reply, http.StatusNotFound, false},
+		"plain text, server error":    {textStep("Jede tramvaj."), http.StatusInternalServerError, true},
+		"plain text, may not write":   {textStep("Jede tramvaj."), http.StatusForbidden, false},
+		"plain text, channel deleted": {textStep("Jede tramvaj."), http.StatusNotFound, false},
+		"reply tool, thread locked":   {reply, http.StatusBadRequest, false},
+		"plain text, thread locked":   {textStep("Jede tramvaj."), http.StatusBadRequest, false},
+		"plain text, token revoked":   {textStep("Jede tramvaj."), http.StatusUnauthorized, true},
+		"plain text, rate limit":      {textStep("Jede tramvaj."), http.StatusTooManyRequests, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, tc.step)
+			rec.postStatus = tc.status
+			a.scheduleStore = openTestScheduleStore(t)
+			task, err := a.scheduleStore.Create(context.Background(), "server", "channel", "u1", "tram", time.Now().Add(time.Hour).Format("2006-01-02 15:04"), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.handleScheduledTask(context.Background(), task)
+			if kept, err := a.scheduleStore.Exists(context.Background(), task.ID); err != nil || kept != tc.kept {
+				t.Errorf("reminder kept = %v, %v, want %v", kept, err, tc.kept)
+			}
+		})
 	}
-	for i := range want {
-		if a.history[i].Role != want[i].Role || a.history[i].Content != want[i].Content {
-			t.Errorf("history[%d] = %+v, want %+v", i, a.history[i], want[i])
-		}
+}
+
+func TestReactionAndQuoteGoToThePersonWhoAskedTheBot(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, toolStep("", "react", `{"emoji":"👍"}`), textStep("V osm."))
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{
+		guildMsg("100", "u1", "roytak", "<@bot> v kolik?", time.Time{}),
+		guildMsg("101", "u2", "jacky32", "jdu spát", time.Time{}),
+	})
+	if !slices.Equal(rec.reacted, []string{"100"}) || !slices.Equal(rec.quoted, []string{"100"}) {
+		t.Errorf("reacted to %q and quoted %q, want message 100 for both", rec.reacted, rec.quoted)
+	}
+}
+
+func TestAnswersOverTheSendLimitWaitInOrder(t *testing.T) {
+	for name, stopped := range map[string]bool{"running": false, "stopped while waiting": true} {
+		t.Run(name, func(t *testing.T) {
+			want := []string{"první", "druhá", "třetí"}
+			a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, textStep(want[0]), textStep(want[1]), textStep(want[2]))
+			turnCfg := &a.cfgStore.Get().Agent
+			turnCfg.CoalesceDisabled, turnCfg.IdleTimeoutMinutes = true, 10
+			turnCfg.SendRateLimit, turnCfg.SendRateWindowSeconds = 1, 1
+			if stopped {
+				turnCfg.SendRateWindowSeconds = 3600
+			}
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			for i := range want {
+				a.msgCh <- queuedMessage{MessageCreate: guildMsg(fmt.Sprint(100+i), "u1", "roytak", "ahoj", time.Time{}), arrivedAt: time.Now()}
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				a.run(ctx, context.Background())
+			}()
+			posted := func() int {
+				rec.mu.Lock()
+				defer rec.mu.Unlock()
+				return len(rec.sent)
+			}
+			waitFor := len(want)
+			if stopped {
+				waitFor = 1
+			}
+			for deadline := time.Now().Add(5 * time.Second); posted() < waitFor && time.Now().Before(deadline); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			stop()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the agent did not stop")
+			}
+			if !slices.Equal(rec.sent, want) {
+				t.Errorf("sent %q, want %q", rec.sent, want)
+			}
+		})
 	}
 }
 
@@ -695,6 +892,110 @@ func TestSmartModeReadsTheMessageAfterTheBotSpoke(t *testing.T) {
 	}
 }
 
+// The reported case: a member's tag of a subscriber-only :cat: has the ID of an
+// emoji the bot may not use, and the server has a normal :cat: too.
+func TestBotUsesTheServersOwnEmoji(t *testing.T) {
+	const cat = "<:cat:111>"
+	long := strings.Repeat("a", 1000) + " " + strings.Repeat("b", 990) + " :cat:"
+	call := func(tool, key, value string) string {
+		args, _ := json.Marshal(map[string]string{key: value})
+		return fmt.Sprintf(`{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":%q,"arguments":%q}}]}`, tool, args)
+	}
+	newAgent := func(t *testing.T, reply string) (*ChannelAgent, *contextTestServer) {
+		a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, reply)
+		if err := a.resources.Session.State.GuildAdd(&discordgo.Guild{ID: "server", Emojis: []*discordgo.Emoji{
+			{ID: "111", Name: "cat", Available: true},
+			{ID: "222", Name: "wave", Animated: true, Available: true},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		return a, rec
+	}
+
+	for content, want := range map[string][]string{
+		"hi <:cat:999> :cat: <:wave:222> <:other:999>": {"hi " + cat + " " + cat + " <a:wave:222> <:other:999>"},
+		"at 10:30:45 :smile: :cat:":                    {"at 10:30:45 :smile: " + cat},
+		"write `:cat:` or ``<:cat:9>`` for :cat:":      {"write `:cat:` or ``<:cat:9>`` for " + cat},
+		"```yaml\na:cat:b\n```\n:cat:":                 {"```yaml\na:cat:b\n```\n" + cat},
+		":cat: ```\ncut off :cat:":                     {cat + " ```\ncut off :cat:"},
+		long:                                           {strings.Repeat("a", 1000) + " " + strings.Repeat("b", 990) + " ", cat},
+	} {
+		for name, reply := range map[string]string{
+			"plain text": fmt.Sprintf(`{"role":"assistant","content":%q}`, content),
+			"reply tool": call("reply", "content", content),
+		} {
+			a, rec := newAgent(t, reply)
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj <:cat:999>", time.Time{})})
+			if !slices.Equal(rec.sent, want) {
+				t.Errorf("%s: %q sent as %q, want %q", name, content, rec.sent, want)
+			}
+		}
+	}
+
+	a, rec := newAgent(t, `{"role":"assistant","content":"Good morning <:cat:999>"}`)
+	a.handleScheduledTask(context.Background(), schedule.Task{UserID: "u1", Prompt: "say good morning with <:cat:999>"})
+	if want := []string{"Good morning " + cat}; !slices.Equal(rec.sent, want) {
+		t.Errorf("scheduled task sent %q, want %q", rec.sent, want)
+	}
+
+	for emoji, want := range map[string]string{
+		":cat:": "cat:111", "cat": "cat:111", "<:cat:999>": "cat:111", "<a:wave:222>": "wave:222", "<:other:999>": "other:999", "👍": "👍",
+	} {
+		a, rec := newAgent(t, call("react", "emoji", emoji))
+		a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})
+		if want := []string{want}; !slices.Equal(rec.reactions, want) {
+			t.Errorf("reaction %q sent as %q, want %q", emoji, rec.reactions, want)
+		}
+	}
+}
+
+// A subscriber-only emoji is in the server's list too, limited to a role.
+func TestBotUsesARestrictedEmojiOnlyWithItsRole(t *testing.T) {
+	restricted := &discordgo.Emoji{ID: "999", Name: "cat", Roles: []string{"sub"}, Managed: true, Available: true}
+	normal := &discordgo.Emoji{ID: "111", Name: "cat", Available: true}
+	for name, tc := range map[string]struct {
+		members []*discordgo.Member
+		sent    string
+		listed  int
+	}{
+		"unknown member":   {nil, "hi <:cat:111> and <:cat:111>", 1},
+		"without the role": {[]*discordgo.Member{{User: &discordgo.User{ID: "bot"}, Roles: []string{"mod"}}}, "hi <:cat:111> and <:cat:111>", 1},
+		"with the role":    {[]*discordgo.Member{{User: &discordgo.User{ID: "bot"}, Roles: []string{"sub"}}}, "hi <:cat:999> and <:cat:999>", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, `{"role":"assistant","content":"hi <:cat:999> and :cat:"}`)
+			if err := a.resources.Session.State.GuildAdd(&discordgo.Guild{ID: "server", Emojis: []*discordgo.Emoji{restricted, normal}, Members: tc.members}); err != nil {
+				t.Fatal(err)
+			}
+			prompt, _ := a.buildSystemPrompt(a.cfgStore.Get(), config.ModeAll, "channel", nil, "Vespra", true)
+			if got := strings.Count(prompt, ":cat:"); got != tc.listed {
+				t.Errorf("prompt lists :cat: %d times, want %d", got, tc.listed)
+			}
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})
+			if want := []string{tc.sent}; !slices.Equal(rec.sent, want) {
+				t.Errorf("sent %q, want %q", rec.sent, want)
+			}
+		})
+	}
+}
+
+// The model repeats the status reply it sees. The reply tool recognizes only an
+// exact repeat, so the model must see its replies of this turn as it wrote them.
+func TestRepeatedStatusReplyDoesNotReplaceTheAnswer(t *testing.T) {
+	const search = `{"id":"s1","type":"function","function":{"name":"search_messages","arguments":"{\"content\":\"pivo\"}"}}`
+	reply := func(arguments string) string {
+		return `{"id":"r1","type":"function","function":{"name":"reply","arguments":"` + arguments + `"}}`
+	}
+	a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil,
+		`{"role":"assistant","tool_calls":[`+reply(`{\"content\":\"<@7> Looking <:cat:111>\"}`)+`,`+search+`]}`,
+		`{"role":"assistant","tool_calls":[`+reply(`{repeat}`)+`,`+search+`]}`,
+		`{"role":"assistant","tool_calls":[`+reply(`{\"content\":\"The answer is 42\"}`)+`]}`)
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "7", "roytak", "kdy je pivo?", time.Time{})})
+	if want := []string{"<@7> Looking <:cat:111>", "The answer is 42"}; !slices.Equal(rec.sent, want) {
+		t.Errorf("sent %q, want %q", rec.sent, want)
+	}
+}
+
 // The model names a recent image by the number in its label. A number from an
 // older turn must not lead to the image that took its place.
 func TestRecentImageIsUsedByItsNumber(t *testing.T) {
@@ -756,7 +1057,7 @@ func TestFailedImageTextReachesTheNextTurn(t *testing.T) {
 	defer fal.Close()
 	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "jacky32", "<@bot> nakresli psa", time.Time{})})
 
-	deps := a.imageGenDeps(a.makeSendImageFn("channel"), a.channelSendFn("channel", nil), nil, nil, "channel", "101")
+	deps := a.imageGenDeps(a.makeSendImageFn("channel"), a.channelSendFn("channel", nil, false), nil, nil, "channel", "101")
 	deps.BaseURL = fal.URL
 	noop := func(string) error { return nil }
 	reg := tools.NewDefaultRegistry(a.resources.Memory, "server", 0, 5, noop, noop, nil, deps, 2)

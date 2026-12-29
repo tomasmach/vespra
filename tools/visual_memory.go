@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -59,7 +60,7 @@ func (t *visualMemorySaveTool) Call(ctx context.Context, args json.RawMessage) (
 		}
 	}
 	if len(sourceImageURLs) == 0 {
-		return "Visual memory requires an attached or replied-to image, or image_numbers.", nil
+		return "", errors.New("visual memory requires an attached or replied-to image, or image_numbers")
 	}
 
 	var saved int

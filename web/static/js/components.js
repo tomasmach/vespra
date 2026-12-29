@@ -162,7 +162,7 @@ export function emptyState(icon, title, subtitle) {
 }
 
 export function providerPicker(current, onChange) {
-  return optionPicker([['', 'inherit'], ['explabs', 'explabs'], ['glm', 'glm'], ['fireworks', 'fireworks']], current, onChange);
+  return optionPicker([['', 'inherit'], ['explabs', 'explabs'], ['openrouter', 'openrouter'], ['glm', 'glm'], ['fireworks', 'fireworks']], current, onChange);
 }
 
 export function timeAgo(dateStr) {

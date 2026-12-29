@@ -46,7 +46,7 @@ func (t *scheduleTaskTool) Call(ctx context.Context, args json.RawMessage) (stri
 	}
 	task, err := t.store.Create(ctx, t.serverID, t.channelID, t.userID, p.Prompt, p.At, p.Cron)
 	if err != nil {
-		return err.Error(), nil
+		return "", err
 	}
 	return fmt.Sprintf("Task %d scheduled. Next run: %s.", task.ID, task.NextRun.Format("2006-01-02 15:04 MST (UTC-07:00)")), nil
 }
@@ -56,7 +56,7 @@ type listTasksTool struct {
 	serverID string
 }
 
-func (t *listTasksTool) Name() string        { return "list_tasks" }
+func (t *listTasksTool) Name() string        { return ToolNameListTasks }
 func (t *listTasksTool) Description() string { return "List pending scheduled tasks on this server." }
 func (t *listTasksTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{}}`)
@@ -98,7 +98,7 @@ func (t *cancelTaskTool) Call(ctx context.Context, args json.RawMessage) (string
 		return "", err
 	}
 	if err := t.store.Cancel(ctx, t.serverID, p.TaskID); err != nil {
-		return err.Error(), nil
+		return "", err
 	}
 	return "Task cancelled.", nil
 }
