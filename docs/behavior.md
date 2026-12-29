@@ -5,13 +5,13 @@ Change one of these only when the task asks for it, and update the line here in 
 ## Response mode
 
 - Response mode is resolved in the order channel, parent channel (threads and forum posts), agent, global (`ResolveResponseMode`).
-- In `smart` mode a message for another person gets no turn, so it costs no LLM or embedding request: it mentions somebody else (a Discord reply that pings its author counts) or starts with `@Name` of someone else. It still gets a turn when it mentions the bot, its role, name or nickname, replies to the bot, or is the first message after the bot posted something or its channel agent started. The next turn reads skipped messages with the other channel messages
+- In `smart` mode a message for another person gets no turn, so it costs no LLM or embedding request: it mentions somebody else (a Discord reply that pings its author counts) or starts with `@Name` of someone else. It is not skipped when it mentions the bot, its role, name or nickname, replies to the bot, or is the first message after the bot posted something or its channel agent started. The next turn reads skipped messages with the other channel messages
 - Other messages that do not address the bot in `smart` mode first get a short request with the last messages and without the personality, memories and tools: it says whether somebody goes on talking with the bot, asks the whole channel something the bot can help with, or neither. Only the first two start a normal turn. It asks for `medium` reasoning, because with `low` Claude Haiku 5.5 took questions between people for questions to the bot. When the request fails, the bot stays silent
 - These limits hold whatever the model says, because without them the bot answered nearly every message of a lively talk:
   - The bot joins in on its own only when it has posted nothing in the channel and has not tried to join in for 10 minutes. It then posts one message, without the tools that post something else (`reply`, `react`, polls, images, scheduled tasks), and nothing when more than 2 newer messages wait by then
   - It answers people who go on talking with it without addressing it up to 5 times in a row, only to messages within 2 minutes after its post or to the first one after it. Addressing the bot or 10 minutes without its post start the count again. A message with its server nickname or role is always checked, and a ping of the role Discord made for the bot is answered without the check
   - When neither is allowed, the message costs no model request at all
-- In `smart` mode a talk between people waits for a pause of 8 seconds, at most 30, so people can answer each other first. A message to the bot, or one within 2 minutes after its post, waits as in the other modes
+- In `smart` mode a talk between people waits for a pause of 8 seconds, at most 30, so people can answer each other first. A message to the bot, or one within 2 minutes after its post, waits as in the other modes. With `coalesce_disabled` nothing waits
 
 ## Conversation and history
 

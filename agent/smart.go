@@ -161,9 +161,23 @@ func (a *ChannelAgent) askWhetherToWrite(ctx context.Context, recent []*discordg
 		earlier = append(earlier, line(m))
 	}
 	slices.Reverse(earlier)
-	latest := make([]string, 0, len(msgs))
+	newest := make([]*discordgo.Message, 0, len(msgs))
 	for _, m := range msgs {
-		latest = append(latest, line(m.Message))
+		newest = append(newest, m.Message)
+	}
+	// The bot can post while the first of the new messages already waits, and
+	// the ones after it may answer that post.
+	for _, m := range recent {
+		if m.Author != nil && m.Author.ID == user.ID && newerID(m.ID, msgs[0].ID) {
+			newest = append(newest, m)
+		}
+	}
+	slices.SortStableFunc(newest, func(x, y *discordgo.Message) int {
+		return cmp.Or(cmp.Compare(len(x.ID), len(y.ID)), cmp.Compare(x.ID, y.ID))
+	})
+	latest := make([]string, 0, len(newest))
+	for _, m := range newest {
+		latest = append(latest, line(m))
 	}
 	content := fmt.Sprintf("Earlier messages:\n%s\n\nNew messages:\n%s", cmp.Or(strings.Join(earlier, "\n"), "(none)"), strings.Join(latest, "\n"))
 

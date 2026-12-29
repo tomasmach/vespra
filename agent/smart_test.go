@@ -143,3 +143,20 @@ func TestSmartModeAnswersAPingOfTheBotsOwnRole(t *testing.T) {
 		})
 	}
 }
+
+func TestSmartDecisionShowsAPostOfTheBotBetweenNewMessages(t *testing.T) {
+	post := fmt.Sprintf(`{"id":"101","content":"Padesát, chceš i víno?","author":{"id":"bot","username":"Vespra","bot":true},"timestamp":%q}`, time.Now().Format(time.RFC3339))
+	a, rec := newContextTestAgent(t, config.ModeSmart, `{"data":[]}`, []string{post})
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{
+		guildMsg("100", "u2", "jacky32", "hm", time.Now()),
+		guildMsg("102", "u1", "roytak", "jo, prosím", time.Now()),
+	})
+	if len(rec.requests) != 1 {
+		t.Fatalf("%d requests, want one decision", len(rec.requests))
+	}
+	request := rec.requests[0][0]
+	first, bot, answer := strings.Index(request, "hm"), strings.Index(request, "Padesát"), strings.Index(request, "jo, prosím")
+	if first < 0 || bot < first || answer < bot {
+		t.Errorf("decision request %q, want the post of the bot between the two messages", request)
+	}
+}
