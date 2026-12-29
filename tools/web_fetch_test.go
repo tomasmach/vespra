@@ -285,3 +285,33 @@ func TestWebFetchToolKeepsUTF8OfLongPageDeclaredAsAnotherCharset(t *testing.T) {
 		t.Errorf("result starts with %q, want %q", result[:50], want)
 	}
 }
+
+// Shops redirect the address of a product they no longer sell to a list of
+// other products, which are all in stock.
+func TestWebFetchToolSaysWhenAnotherPageAnswered(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/milk-3":
+			http.Redirect(w, r, "/all-milk", http.StatusMovedPermanently)
+		case "/milk-4":
+			http.Redirect(w, r, "/milk-4/", http.StatusMovedPermanently)
+		default:
+			w.Write([]byte("<p>Skladem</p>"))
+		}
+	}))
+	defer srv.Close()
+
+	for path, wantNote := range map[string]bool{"/milk-3": true, "/milk-4": false, "/all-milk": false} {
+		args, _ := json.Marshal(map[string]string{"url": srv.URL + path})
+		result, err := (&webFetchTool{timeoutSeconds: 5, allowLocal: true}).Call(context.Background(), args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.HasPrefix(result, "[Redirected to "+srv.URL+"/all-milk."); got != wantNote {
+			t.Errorf("%s: redirect note = %v, want %v: %s", path, got, wantNote, result)
+		}
+		if !strings.HasSuffix(result, "Skladem") {
+			t.Errorf("%s: page text is missing: %s", path, result)
+		}
+	}
+}

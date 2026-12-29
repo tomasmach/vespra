@@ -34,6 +34,26 @@ func TestBraveSearchAsksWorldwideInTheChosenLanguage(t *testing.T) {
 	}
 }
 
+func TestSearchResultsWarnThatSummariesAreOld(t *testing.T) {
+	for found, want := range map[string]string{
+		"1. Milk\nhttps://example.com\nIn stock\n\n": "1. Milk\nhttps://example.com\nIn stock" + oldSummariesNote,
+		"": noSearchResults,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q}}]}`, found)
+		}))
+		client := llm.New(config.NewStoreFromConfig(&config.Config{LLM: config.LLMConfig{GLMKey: "key", GLMBaseURL: srv.URL, RequestTimeoutSeconds: 10}}))
+		got, err := (&webSearchTool{deps: &WebSearchDeps{LLM: client, TimeoutSeconds: 5}}).Call(context.Background(), []byte(`{"query":"milk"}`))
+		srv.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("result = %q, want %q", got, want)
+		}
+	}
+}
+
 // The channel answers nobody while a search runs, so a search that hangs holds
 // the turn for one timeout, however many searches the model asks for.
 func TestHangingSearchesHoldTheTurnForOneTimeout(t *testing.T) {

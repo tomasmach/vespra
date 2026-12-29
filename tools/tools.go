@@ -625,7 +625,9 @@ type webSearchTool struct {
 
 func (t *webSearchTool) Name() string { return ToolNameWebSearch }
 func (t *webSearchTool) Description() string {
-	return "Search the web for current information or facts you are not sure of. You MUST call this tool to search. Returns titles, addresses and summaries."
+	return "Search the web for current information or facts you are not sure of. You MUST call this tool to search. " +
+		"Returns titles, addresses and summaries that can be weeks old. Whether something is in stock, what it costs or when it is open you learn only from the page itself, with web_fetch. " +
+		"When someone says that what you found is wrong, search and open pages again before you name another place."
 }
 func (t *webSearchTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
@@ -662,8 +664,19 @@ func (t *webSearchTool) Call(ctx context.Context, args json.RawMessage) (string,
 		}
 		return "", fmt.Errorf("web search failed: %w", err)
 	}
-	return result, nil
+	if result == noSearchResults {
+		return result, nil
+	}
+	return strings.TrimRight(result, "\n") + oldSummariesNote, nil
 }
+
+const noSearchResults = "No results found."
+
+// oldSummariesNote stands after the results, because with the warning only in
+// the tool description the model can still answer from the summaries.
+const oldSummariesNote = "\n\n[These summaries can be weeks old, also when they say \"in stock\". " +
+	"Before you tell anyone that something is in stock, what it costs or when it is open, open the pages of the best few results with web_fetch, all in one step. " +
+	"Name only places whose page confirms it for that exact product. When no page does, say that you found none.]"
 
 var errSearchTimedOut = errors.New("web search does not respond, answer without it")
 
@@ -687,7 +700,7 @@ func (t *webSearchTool) search(ctx context.Context, query, language string) (str
 	if err != nil {
 		return "", err
 	}
-	return cmp.Or(choice.Message.Content, "No results found."), nil
+	return cmp.Or(choice.Message.Content, noSearchResults), nil
 }
 
 // NewDefaultRegistry creates a registry with standard tools.
