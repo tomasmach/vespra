@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -30,6 +29,8 @@ const (
 	ToolNameVisualMemorySave   = "visual_memory_save"
 	ToolNameVisualMemoryRecall = "visual_memory_recall"
 	ToolNameCreatePoll         = "create_poll"
+	ToolNameMemoryRecall       = "memory_recall"
+	ToolNameListTasks          = "list_tasks"
 )
 
 // Tool is the interface every tool must implement.
@@ -42,16 +43,19 @@ type Tool interface {
 
 // Registry holds registered tools and provides dispatch.
 type Registry struct {
-	tools           map[string]Tool
-	names           []string
-	Replied         bool   // set to true when the reply tool is called
-	ReplyText       string // the content argument passed to the reply tool
-	ReplyCount      int    // number of reply tool calls in this turn
-	WebFetchCalled  bool   // set by web_fetch, cleared by a sent reply; unlocks the next reply
-	WebSearchCalled bool   // set to true when web_search is invoked
-	ImageGenCalled  bool   // set to true when generate_image is invoked
-	Reacted         bool   // set to true when the react tool is called
-	Polled          bool   // set to true when create_poll posts a poll
+	tools          map[string]Tool
+	names          []string
+	webTimeout     time.Duration // limit for all web requests of one round together; 0 means none
+	Replied        bool          // set to true when the reply tool is called
+	ReplyText      string        // the content argument passed to the reply tool
+	ReplyCount     int           // number of replies posted in this turn
+	NewResults     bool          // set when a tool returned something to read or failed, cleared by a sent reply; unlocks the next reply
+	ImageGenCalled bool          // set to true when generate_image is invoked
+	Reacted        bool          // set to true when the react tool is called
+	Polled         bool          // set to true when create_poll posts a poll
+
+	// RewriteReply, when set, changes the text of a reply before it is split into messages.
+	RewriteReply func(string) string
 }
 
 // NewRegistry creates an empty registry.
@@ -91,29 +95,41 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 	t, ok := r.tools[name]
 	if !ok {
 		slog.Warn("dispatch: unknown tool", "tool", name)
-		return fmt.Sprintf("Tool %q is not available. Respond to the user without it.", name), nil
+		return "", fmt.Errorf("tool %q is not available, respond to the user without it", name)
 	}
-	if name == ToolNameWebFetch {
-		r.WebFetchCalled = true
+	if ReturnsContent(name) {
+		r.NewResults = true
 	}
 	return t.Call(ctx, args)
 }
 
-// maxParallelFetches limits how many pages of one round download at a time.
-const maxParallelFetches = 4
-
-// StartWebFetches starts the web_fetch calls of one round together and returns,
-// by index in calls, a function that waits for the result. Use it in place of
-// Dispatch when the turn reaches that call, so WebFetchCalled changes in call order.
-func (r *Registry) StartWebFetches(ctx context.Context, calls []llm.ToolCall) map[int]func() (string, error) {
-	webFetch, ok := r.tools[ToolNameWebFetch]
-	if !ok {
-		return nil
+// ReturnsContent reports whether the named tool returns something the model has
+// to read before it can answer.
+func ReturnsContent(name string) bool {
+	switch name {
+	case ToolNameWebSearch, ToolNameWebFetch, ToolNameSearchMessages, ToolNameMemoryRecall, ToolNameVisualMemoryRecall, ToolNameListTasks:
+		return true
 	}
+	return false
+}
+
+// maxParallelRequests limits how many searches and page downloads of one round
+// run at a time.
+const maxParallelRequests = 4
+
+// StartWebRequests starts the web_search and web_fetch calls of one round
+// together and returns, by index in calls, a function that waits for the
+// result. Use it in place of Dispatch when the turn reaches that call, so
+// NewResults changes in call order. The channel answers nobody meanwhile, so
+// webTimeout covers the whole round, with the calls that wait for a free slot.
+func (r *Registry) StartWebRequests(ctx context.Context, calls []llm.ToolCall) map[int]func() (string, error) {
 	waits := make(map[int]func() (string, error))
-	slots := make(chan struct{}, maxParallelFetches)
+	slots := make(chan struct{}, maxParallelRequests)
+	deadline := time.Now().Add(r.webTimeout)
 	for i, call := range calls {
-		if call.Function.Name != ToolNameWebFetch {
+		name := call.Function.Name
+		tool, ok := r.tools[name]
+		if !ok || (name != ToolNameWebFetch && name != ToolNameWebSearch) {
 			continue
 		}
 		var result string
@@ -121,13 +137,24 @@ func (r *Registry) StartWebFetches(ctx context.Context, calls []llm.ToolCall) ma
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			slots <- struct{}{}
+			ctx := ctx
+			if r.webTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, deadline)
+				defer cancel()
+			}
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				err = fmt.Errorf("not started in time: %w", ctx.Err())
+				return
+			}
 			defer func() { <-slots }()
-			result, err = webFetch.Call(ctx, []byte(call.Function.Arguments))
+			result, err = tool.Call(ctx, []byte(call.Function.Arguments))
 		}()
 		waits[i] = func() (string, error) {
 			<-done
-			r.WebFetchCalled = true
+			r.NewResults = true
 			return result, err
 		}
 	}
@@ -137,7 +164,8 @@ func (r *Registry) StartWebFetches(ctx context.Context, calls []llm.ToolCall) ma
 // SendFunc sends a text message to the channel.
 type SendFunc func(content string) error
 
-// ReactFunc adds an emoji reaction to the triggering message.
+// ReactFunc adds a reaction to the triggering message: a Unicode emoji, or a
+// server emoji by its name or tag.
 type ReactFunc func(emoji string) error
 
 // userTagRe finds the ID in a user tag like <@123>, also inside the
@@ -207,7 +235,7 @@ type memoryRecallTool struct {
 	defaultTopN int
 }
 
-func (t *memoryRecallTool) Name() string { return "memory_recall" }
+func (t *memoryRecallTool) Name() string { return ToolNameMemoryRecall }
 func (t *memoryRecallTool) Description() string {
 	return "Search long-term memory for relevant facts. " +
 		"Call this proactively when the topic might connect to something already saved, " +
@@ -275,9 +303,6 @@ func (t *memoryForgetTool) Call(ctx context.Context, args json.RawMessage) (stri
 		return "", err
 	}
 	if err := t.store.Forget(ctx, t.serverID, p.MemoryID); err != nil {
-		if errors.Is(err, memory.ErrMemoryNotFound) {
-			return "Memory not found.", nil
-		}
 		return "", err
 	}
 	return "Memory forgotten.", nil
@@ -293,13 +318,13 @@ type replyTool struct {
 
 func (t *replyTool) Name() string { return ToolNameReply }
 func (t *replyTool) Description() string {
-	return "Send a text reply to the Discord channel."
+	return "Post a message now, for example before a slow tool. Plain text is posted too."
 }
 func (t *replyTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "content": {"type": "string", "description": "The message content to send."}
+            "content": {"type": "string"}
         },
         "required": ["content"]
     }`)
@@ -315,41 +340,71 @@ func (t *replyTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	if IsStageDirection(p.Content) {
 		return "Replied.", nil
 	}
-	// Guardrail: cap replies per turn to prevent runaway loops while still
-	// allowing a status message followed by the real answer (max 2).
-	if t.reg.ReplyCount >= 2 {
-		return "Reply limit reached for this turn.", nil
-	}
-	// Suppress exact duplicate of the previous reply — the LLM sometimes
-	// re-emits the same content in the post-reply iteration.
-	if t.reg.ReplyCount > 0 && p.Content == t.reg.ReplyText {
-		return "Replied.", nil
-	}
-	// A second reply is only legitimate after web_fetch (status message, then
-	// the answer). Otherwise the model is re-sending a reworded copy of its
-	// first reply, which shows up as a near-duplicate Discord message.
-	if t.reg.ReplyCount > 0 && !t.reg.WebFetchCalled {
+	if !t.mayFollow(p.Content) {
+		if p.Content == t.reg.ReplyText {
+			return "Replied.", nil
+		}
 		return "Reply already sent in this turn. Do not send another reply.", nil
 	}
-	content, parts := t.unsentReply, t.unsentParts
+	// Guardrail against runaway loops that still allows two status messages
+	// followed by the real answer.
+	if t.reg.ReplyCount >= 3 {
+		return "Not posted, reply limit reached. Write your answer as plain text without a tool call.", nil
+	}
+	if err := t.post(p.Content); err != nil {
+		return "", err
+	}
+	return "Replied.", nil
+}
+
+// mayFollow reports whether content may be posted after the replies of this
+// turn. A further message is only legitimate after new results (status message,
+// then the answer). Otherwise the model is re-sending a copy of its last reply,
+// which shows up as a duplicate Discord message.
+func (t *replyTool) mayFollow(content string) bool {
+	return t.reg.ReplyCount == 0 || t.reg.NewResults && content != t.reg.ReplyText
+}
+
+// post sends content, or what is left of a reply that failed halfway.
+func (t *replyTool) post(content string) error {
+	parts := t.unsentParts
 	if len(parts) == 0 {
-		content, parts = p.Content, FormatForDiscord(p.Content, 2000, t.maxReplyParts)
+		text := content
+		if t.reg.RewriteReply != nil {
+			text = t.reg.RewriteReply(text)
+		}
+		parts = FormatForDiscord(text, 2000, t.maxReplyParts)
+	} else {
+		content = t.unsentReply
 	}
 	for i, part := range parts {
 		if err := t.send(part); err != nil {
 			if i == 0 && len(t.unsentParts) == 0 {
-				return "", err
+				return err
 			}
 			t.unsentReply, t.unsentParts = content, parts[i:]
-			return "", fmt.Errorf("only the start of the reply was posted, call reply again to post the rest: %w", err)
+			return fmt.Errorf("only the start of the reply was posted, call reply again to post the rest: %w", err)
 		}
 	}
 	t.unsentParts = nil
 	t.reg.Replied = true
 	t.reg.ReplyCount++
 	t.reg.ReplyText = content
-	t.reg.WebFetchCalled = false // a further reply needs a new web_fetch
-	return "Replied.", nil
+	t.reg.NewResults = false // a further reply needs new results
+	return nil
+}
+
+// PostAnswer posts the text that ends a turn in which the reply tool was used,
+// and reports whether it did: text that follows no new results or repeats the
+// last reply is dropped. The reply limit does not apply, because after two or
+// three status messages the answer would be what gets lost.
+func (r *Registry) PostAnswer(content string) (bool, error) {
+	t, ok := r.tools[ToolNameReply].(*replyTool)
+	if !ok || !t.mayFollow(content) {
+		return false, nil
+	}
+	err := t.post(content)
+	return err == nil, err
 }
 
 // IsStageDirection reports whether s is a stage direction like "(staying silent)",
@@ -509,10 +564,6 @@ func FormatForDiscord(s string, limit int, maxParts int) []string {
 	return parts
 }
 
-// customEmojiRe matches Discord custom emoji markup like <:name:id> or <a:name:id>
-// and captures the "name:id" portion.
-var customEmojiRe = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)
-
 type reactTool struct {
 	react   ReactFunc
 	reacted *bool
@@ -520,13 +571,13 @@ type reactTool struct {
 
 func (t *reactTool) Name() string { return "react" }
 func (t *reactTool) Description() string {
-	return "Add an emoji reaction to the user's message."
+	return "Add an emoji reaction to the message you are answering."
 }
 func (t *reactTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "emoji": {"type": "string", "description": "The emoji to react with: a Unicode emoji or a server emoji tag like <:name:id>."}
+            "emoji": {"type": "string", "description": "Unicode emoji or a server emoji :name:."}
         },
         "required": ["emoji"]
     }`)
@@ -538,54 +589,46 @@ func (t *reactTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", err
 	}
-	emoji := p.Emoji
-	if m := customEmojiRe.FindStringSubmatch(emoji); m != nil {
-		emoji = m[1]
-	}
-	if err := t.react(emoji); err != nil {
+	if err := t.react(p.Emoji); err != nil {
 		return "", err
 	}
 	*t.reacted = true
 	return "Reacted.", nil
 }
 
-// WebSearchDeps groups dependencies for the async web search tool.
+// WebSearchDeps groups dependencies for the web search tool.
 // Pass nil to NewDefaultRegistry to omit web search from the registry.
 type WebSearchDeps struct {
-	DeliverResult  func(result string) // injects results back into agent
 	LLM            *llm.Client
 	Model          string
-	Ctx            context.Context
-	SearchWg       *sync.WaitGroup
-	SearchRunning  *atomic.Bool
 	TimeoutSeconds int
 	SearchProvider string // "brave" | "glm"
 	SearchAPIKey   string // Brave API key
 }
 
 type webSearchTool struct {
-	deps         *WebSearchDeps
-	searchCalled *bool
+	deps     *WebSearchDeps
+	timedOut atomic.Bool // the channel waits for a search, so a turn does not wait for a second one that hangs
 }
 
 func (t *webSearchTool) Name() string { return ToolNameWebSearch }
 func (t *webSearchTool) Description() string {
-	return "Search the web for current information. You MUST call this tool to trigger a search — " +
-		"results will not appear unless you explicitly invoke it. " +
-		"After calling this tool, use the reply tool to tell the user you are searching (in their language)."
+	return "Search the web for current information or facts you are not sure of. Returns titles, addresses and summaries."
 }
 func (t *webSearchTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "The search query."}
+            "query": {"type": "string"},
+            "language": {"type": "string", "enum": ["cs", "sk", "en", "de", "pl"], "description": "Of the sources, default en."}
         },
         "required": ["query"]
     }`)
 }
 func (t *webSearchTool) Call(ctx context.Context, args json.RawMessage) (string, error) {
 	var p struct {
-		Query string `json:"query"`
+		Query    string `json:"query"`
+		Language string `json:"language"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", err
@@ -593,37 +636,28 @@ func (t *webSearchTool) Call(ctx context.Context, args json.RawMessage) (string,
 	if p.Query == "" {
 		return "Error: query is required", nil
 	}
-	if !t.deps.SearchRunning.CompareAndSwap(false, true) {
-		return "A web search is already running, please wait for results.", nil
+	if t.timedOut.Load() {
+		return "", errSearchTimedOut
 	}
-	// Set only on the successful CAS path so processTurn's loop-break guard
-	// fires exclusively when a new search was actually launched, not on a skip.
-	*t.searchCalled = true
-
-	t.deps.SearchWg.Add(1)
-	go t.runSearch(p.Query)
-	return fmt.Sprintf("Web search started for: %q — results will arrive shortly.", p.Query), nil
-}
-
-func (t *webSearchTool) runSearch(query string) {
-	defer t.deps.SearchWg.Done()
-	defer t.deps.SearchRunning.Store(false)
-
-	ctx, cancel := context.WithTimeout(t.deps.Ctx, time.Duration(t.deps.TimeoutSeconds)*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(t.deps.TimeoutSeconds)*time.Second)
 	defer cancel()
-
-	result, err := t.search(ctx, query)
+	result, err := t.search(ctx, p.Query, p.Language)
 	if err != nil {
-		slog.Error("web search failed", "error", err, "query", query)
-		t.deps.DeliverResult(fmt.Sprintf("[SYSTEM:web_search_results]\nWeb search for %q failed: %s", query, err))
-		return
+		slog.Error("web search failed", "error", err, "query", p.Query)
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
+			t.timedOut.Store(true)
+			return "", errSearchTimedOut
+		}
+		return "", fmt.Errorf("web search failed: %w", err)
 	}
-	t.deps.DeliverResult(fmt.Sprintf("[SYSTEM:web_search_results]\nSearch results for %q:\n\n%s", query, result))
+	return result, nil
 }
 
-func (t *webSearchTool) search(ctx context.Context, query string) (string, error) {
+var errSearchTimedOut = errors.New("web search does not respond, answer without it")
+
+func (t *webSearchTool) search(ctx context.Context, query, language string) (string, error) {
 	if t.deps.SearchProvider == "brave" && t.deps.SearchAPIKey != "" {
-		return newBraveClient(t.deps.SearchAPIKey).searchToMarkdown(ctx, query, 10)
+		return newBraveClient(t.deps.SearchAPIKey).searchToMarkdown(ctx, query, language, 10)
 	}
 
 	messages := []llm.Message{
@@ -644,27 +678,21 @@ func (t *webSearchTool) search(ctx context.Context, query string) (string, error
 	return cmp.Or(choice.Message.Content, "No results found."), nil
 }
 
-// NewReplyOnlyRegistry creates a minimal registry with only the reply and react tools.
-// Used for internal turns (e.g. web search result summarization) where the LLM
-// should just summarize and reply without calling memory or search tools.
-func NewReplyOnlyRegistry(send SendFunc, react ReactFunc, maxReplyParts int) *Registry {
-	r := NewRegistry()
-	r.Register(&replyTool{reg: r, send: send, maxReplyParts: maxReplyParts})
-	r.Register(&reactTool{react: react, reacted: &r.Reacted})
-	return r
-}
-
 // NewDefaultRegistry creates a registry with standard tools.
-// If searchDeps is non-nil, the async web_search and web_fetch tools are also registered.
+// If searchDeps is non-nil, the web_search and web_fetch tools are also registered.
+// A nil react leaves out the react tool, for turns that answer no message.
 func NewDefaultRegistry(store *memory.Store, serverID string, dedupThreshold float64, defaultRecallLimit int, send SendFunc, react ReactFunc, searchDeps *WebSearchDeps, imageGenDeps *ImageGenDeps, maxReplyParts int) *Registry {
 	r := NewRegistry()
 	r.Register(&memorySaveTool{store: store, serverID: serverID, dedupThreshold: dedupThreshold})
 	r.Register(&memoryRecallTool{store: store, serverID: serverID, defaultTopN: defaultRecallLimit})
 	r.Register(&memoryForgetTool{store: store, serverID: serverID})
 	r.Register(&replyTool{reg: r, send: send, maxReplyParts: maxReplyParts})
-	r.Register(&reactTool{react: react, reacted: &r.Reacted})
+	if react != nil {
+		r.Register(&reactTool{react: react, reacted: &r.Reacted})
+	}
 	if searchDeps != nil {
-		r.Register(&webSearchTool{deps: searchDeps, searchCalled: &r.WebSearchCalled})
+		r.webTimeout = time.Duration(searchDeps.TimeoutSeconds) * time.Second
+		r.Register(&webSearchTool{deps: searchDeps})
 		r.Register(&webFetchTool{timeoutSeconds: searchDeps.TimeoutSeconds})
 	}
 	if imageGenDeps != nil {

@@ -82,7 +82,7 @@ func (s *Server) updateServerAgent(serverID string, create bool, mutate func(*co
 // configured, or "" to use the gateway.
 func defaultProvider(llm config.LLMConfig) string {
 	switch {
-	case llm.ExplabsKey != "" || llm.BaseURL != "":
+	case llm.ExplabsKey != "" || llm.BaseURL != "" || llm.Provider == "openrouter":
 		return ""
 	case llm.FireworksKey != "" && (llm.GLMKey == "" || strings.Contains(llm.Model, "fireworks")):
 		return "fireworks"
