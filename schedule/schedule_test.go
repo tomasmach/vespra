@@ -293,17 +293,9 @@ func TestCreateLimitsTasksTaggingSomebodyElse(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	// The own reminder counts too, so two of the four have to go.
-	pending, err := store.List(context.Background(), "server")
-	if err != nil {
+	// The own reminder does not count, so one cancelled task makes room.
+	if err := store.Cancel(context.Background(), "server", first.ID); err != nil {
 		t.Fatal(err)
-	}
-	for _, task := range pending {
-		if task.ID == first.ID || task.UserID == "9" {
-			if err := store.Cancel(context.Background(), "server", task.ID); err != nil {
-				t.Fatal(err)
-			}
-		}
 	}
 	if _, err := create("server", "4", "tell <@9> to hurry"); err != nil {
 		t.Errorf("after cancelling: %v", err)

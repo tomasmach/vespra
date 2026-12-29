@@ -40,7 +40,7 @@ Change one of these only when the task asks for it, and update the line here in 
 - Embeddings stored as little-endian float32 blobs in SQLite
 - Soft-delete only for memories (`forgotten=1` flag)
 - Scheduled tasks persist in `schedule.db`, run on the channel agent goroutine, and use local time; recurring tasks skip missed runs after restart. A one-shot task is deleted as soon as its message is sent, otherwise when its turn ends; when a model call failed or a restart aborted the turn before anything was sent, it runs again 10 minutes after it fired. A task runs even in a channel with response mode `none`. Its turn gets `search_messages` (server channels), `list_tasks` and `cancel_task`, but not `schedule_task`.
-- At most 3 waiting tasks of a server may tag the same person, whoever created them, so nobody is pinged over and over by split tasks. People may tag themselves in more, and tasks over the limit keep running
+- At most 3 waiting tasks of a server created by other people may tag the same person, so nobody is pinged over and over by split tasks. People's own reminders do not count, and tasks over the limit keep running
 - `list_tasks` shows who created a task and the first 200 characters of its text. Of a task in another channel it shows only the ID and the channel. Anyone may cancel a task
 
 ## Configuration and network

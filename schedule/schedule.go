@@ -36,7 +36,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
 const oneShotRetry = 10 * time.Minute
 
 // maxTasksTaggingUser limits the waiting tasks of a server that tag the same
-// person, whoever created them. People may still tag themselves in more.
+// person and were created by others. People's own reminders do not count.
 const maxTasksTaggingUser = 3
 
 var userTagRe = regexp.MustCompile(`<@!?(\d+)>`)
@@ -145,7 +145,9 @@ func (s *Store) checkTagLimit(ctx context.Context, task Task) error {
 	tasksTagging := make(map[string]int)
 	for _, other := range pending {
 		for userID := range taggedUserIDs(other.Prompt) {
-			tasksTagging[userID]++
+			if userID != other.UserID {
+				tasksTagging[userID]++
+			}
 		}
 	}
 	for userID := range taggedUserIDs(task.Prompt) {
