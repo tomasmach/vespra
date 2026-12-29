@@ -1672,7 +1672,7 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 		fmt.Fprintf(&sb, "\n\nAlways respond in %s.", lang)
 	}
 	if a.serverID != "" && !strings.HasPrefix(a.serverID, "DM:") && a.resources != nil {
-		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID), a.resources.botRoles(a.serverID)))
+		sb.WriteString(a.resources.emojiPrompt(a.serverID))
 	}
 	if !strings.HasPrefix(a.serverID, "DM:") {
 		sb.WriteString(channelContextPrompt)
@@ -1747,6 +1747,13 @@ func (r *AgentResources) guildEmojis(guildID string) []*discordgo.Emoji {
 		return r.emojis
 	}
 	r.emojiFetchedAt = time.Now()
+	if r.Memory != nil {
+		meanings, err := r.Memory.EmojiMeanings(context.Background(), guildID)
+		if err != nil {
+			slog.Warn("failed to load emoji meanings", "guild_id", guildID, "error", err)
+		}
+		r.emojiMeanings = meanings
+	}
 	if guild, err := r.Session.State.Guild(guildID); err == nil {
 		r.Session.State.RLock()
 		r.emojis = slices.Clone(guild.Emojis)
@@ -1785,20 +1792,47 @@ func usableEmoji(e *discordgo.Emoji, botRoles []string) bool {
 	return e.Available && (len(e.Roles) == 0 || slices.ContainsFunc(e.Roles, func(role string) bool { return slices.Contains(botRoles, role) }))
 }
 
+// emojiPrompt returns the part of the system prompt about the guild's custom emoji.
+func (r *AgentResources) emojiPrompt(guildID string) string {
+	emojis, botRoles := r.guildEmojis(guildID), r.botRoles(guildID)
+	r.emojiMu.Lock()
+	defer r.emojiMu.Unlock()
+	return formatServerEmoji(emojis, botRoles, r.emojiMeanings)
+}
+
 // formatServerEmoji lists the usable custom emoji by name for the system
-// prompt; withServerEmoji turns the names into tags. Other emoji are skipped
-// because Discord does not render them.
-func formatServerEmoji(emojis []*discordgo.Emoji, botRoles []string) string {
-	var names []string
+// prompt, the most used ones with their meaning; withServerEmoji turns the
+// names into tags. Other emoji are skipped because Discord does not render
+// them. The order is the server's own, so that new counts change
+// little of a prompt the provider caches.
+func formatServerEmoji(emojis []*discordgo.Emoji, botRoles []string, meanings map[string]memory.EmojiMeaning) string {
+	var usable, described []*discordgo.Emoji
 	for _, e := range emojis {
-		if e != nil && e.ID != "" && e.Name != "" && usableEmoji(e, botRoles) {
+		if e == nil || e.ID == "" || e.Name == "" || !usableEmoji(e, botRoles) {
+			continue
+		}
+		usable = append(usable, e)
+		if m := meanings[e.ID]; m.Meaning != "" && m.Name == e.Name {
+			described = append(described, e)
+		}
+	}
+	if len(usable) == 0 {
+		return ""
+	}
+	slices.SortStableFunc(described, func(a, b *discordgo.Emoji) int { return meanings[b.ID].Uses - meanings[a.ID].Uses })
+	described = described[:min(maxDescribedEmoji, len(described))]
+	var names []string
+	var sb strings.Builder
+	sb.WriteString("\n\n## Server emoji\nThis server has its own emoji. Write or react with a name exactly as listed. Pick one by its meaning; most messages need none.\n")
+	for _, e := range usable {
+		if slices.Contains(described, e) {
+			fmt.Fprintf(&sb, ":%s: %s\n", e.Name, meanings[e.ID].Meaning)
+		} else {
 			names = append(names, ":"+e.Name+":")
 		}
 	}
-	if len(names) == 0 {
-		return ""
-	}
-	return "\n\n## Server emoji\nThis server has its own emoji. Write or react with a name exactly as listed.\n" + strings.Join(names, " ")
+	sb.WriteString(strings.Join(names, " "))
+	return sb.String()
 }
 
 // emojiRe matches an emoji tag or a bare :name: with the spaces in front of it,

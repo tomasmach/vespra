@@ -453,6 +453,18 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolDefin
 	return choice, err
 }
 
+// ChatWithImages sends one request without tools whose images have to be seen:
+// to the main chat model when it takes images, otherwise to the vision model.
+// Unlike Chat it never asks without the images.
+func (c *Client) ChatWithImages(ctx context.Context, messages []Message, opts *ChatOptions) (Choice, error) {
+	r := c.mainRoute(opts)
+	vision := !c.seesImages(ctx, r)
+	if vision {
+		r = c.visionRoute()
+	}
+	return c.complete(ctx, r, messages, nil, opts, vision)
+}
+
 // refusedError is an answer that sending the same request again would not change.
 type refusedError struct {
 	status int

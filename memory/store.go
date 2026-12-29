@@ -78,6 +78,16 @@ CREATE TABLE IF NOT EXISTS conversations (
     ts         DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conv_channel ON conversations(channel_id);
+
+CREATE TABLE IF NOT EXISTS emoji_meanings (
+    server_id TEXT NOT NULL,
+    emoji_id  TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    meaning   TEXT NOT NULL,
+    uses      INTEGER NOT NULL,
+    due_at    DATETIME NOT NULL,
+    PRIMARY KEY (server_id, emoji_id)
+);
 `
 
 // driverName is SQLite with a unicode_lower function, because SQLite's own

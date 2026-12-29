@@ -33,7 +33,7 @@ Vespra joins your Discord server as a member with its own personality. It rememb
 - **Images.** It sees attached images and GIFs, generates and edits pictures through fal.ai, and remembers what a person or thing looks like for later pictures. Videos, and images when the main model cannot see them, need a [`vision_model`](#configuration).
 - **Web.** It searches the web and reads public pages.
 - **Reminders and recurring tasks.** "Remind me tomorrow at nine" or "post the weather every morning". Tasks survive a restart.
-- **Discord native.** Polls, custom emoji, search in the channel's history, threads and forum posts, slash commands.
+- **Discord native.** Polls, custom emoji whose meaning it learns from their pictures and use, search in the channel's history, threads and forum posts, slash commands.
 - **Several servers, several personalities.** Each server can have its own soul file, model, language and even its own bot account.
 - **Web UI.** Settings, personalities, memories, conversations and live logs in the browser.
 
