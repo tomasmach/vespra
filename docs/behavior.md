@@ -23,6 +23,7 @@ Change one of these only when the task asks for it, and update the line here in 
   - Text without a tool call is the answer, also in `smart` mode. After a reply it is posted only when a tool returned something to read or failed since that reply; other text is dropped and does not enter history or the conversation log. The `reply` tool posts at most three messages per turn, and the answer after them still goes out
   - Text next to a tool call is not posted at once and the model is told so. It is posted when the turn ends without any other answer, and dropped when the model call after it fails. Several lines next to tools that only did something (`memory_save`, `react`) and succeeded are the answer and end the turn. In `smart` mode without anyone addressing the bot neither applies: the model answers in the next step or stays silent. In every mode, text next to a call in the last step after all rounds are used up, or next to a started image, is posted
   - An answer that Discord refused does not enter history; when it stood next to a tool call, history keeps it with a note that it was not posted
+- `search_messages` searches only the current channel. A call with `content` reads one page of 25 matches, a call without it up to 4. The result stays under about 12,000 characters and says how many matches it shows of how many and where to continue. Later pages wait for Discord's rate limit; when Discord refuses one (429) or it fails, the call returns what it has
 
 ## Images and names
 
@@ -49,6 +50,8 @@ Change one of these only when the task asks for it, and update the line here in 
 - Embeddings stored as little-endian float32 blobs in SQLite
 - Soft-delete only for memories (`forgotten=1` flag)
 - Scheduled tasks persist in `schedule.db`, run on the channel agent goroutine, and use local time; recurring tasks skip missed runs after restart. A one-shot task is deleted as soon as its message is sent, otherwise when its turn ends; when a model call or the post failed or a restart aborted the turn before anything was sent, it runs again 10 minutes after it fired. When Discord refuses the post for good (any 4xx except 401 and 429: no right to write, deleted channel, locked thread), the task is deleted. A task runs even in a channel with response mode `none`. Its turn gets `search_messages` (server channels), `list_tasks` and `cancel_task`, but not `schedule_task` or `react`.
+- At most 3 waiting tasks of a server created by other people may tag the same person, to limit repeated pings by split tasks. People's own reminders do not count, and tasks over the limit keep running
+- `list_tasks` shows who created a task and the first 200 characters of its text. Of a task in another channel it shows only the ID and the channel. Anyone may cancel a task
 
 ## Configuration and network
 

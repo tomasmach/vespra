@@ -110,3 +110,35 @@ func TestScheduleToolsValidationAndServerScope(t *testing.T) {
 		t.Fatalf("replacement: %q, %v", result, err)
 	}
 }
+
+func TestListTasksHidesTextOfOtherChannels(t *testing.T) {
+	store, err := schedule.Open(filepath.Join(t.TempDir(), "schedule.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for channelID, prompt := range map[string]string{"10": "water the plants " + strings.Repeat("ž", 500), "20": "plan the surprise party"} {
+		if _, err := store.Create(context.Background(), "server", channelID, "7", prompt, "", "0 9 * * *"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := tools.NewRegistry()
+	tools.RegisterTaskManagementTools(reg, store, "server", "10")
+
+	result, err := reg.Dispatch(context.Background(), "list_tasks", json.RawMessage(`{}`))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"created by <@7>", "water the plants", "runs in <#20>"} {
+		if !strings.Contains(result, want) {
+			t.Errorf("list %q lacks %q", result, want)
+		}
+	}
+	if strings.Contains(result, "surprise") {
+		t.Errorf("list shows the text of another channel's task: %q", result)
+	}
+	if n := strings.Count(result, "ž"); n >= 200 {
+		t.Errorf("list shows %d characters of a long text", n)
+	}
+}
