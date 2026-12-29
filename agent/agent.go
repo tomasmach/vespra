@@ -1404,13 +1404,15 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	defer stopTyping()
 
 	recallParts := make([]string, 0, len(msgs))
+	var mentions []*discordgo.User
 	for _, m := range msgs {
 		recallParts = append(recallParts, m.Content)
+		mentions = append(mentions, m.Mentions...)
 	}
 	recallQuery := strings.Join(recallParts, " ")
 
 	lastAuthorID := lastMsg.Author.ID
-	memories := a.startRecall(ctx, cfg, lastAuthorID, recallQuery)
+	memories := a.startRecall(ctx, cfg, lastAuthorID, recallQuery, mentions)
 
 	// Fetching back from the last message also covers media posted between the
 	// batch messages that never reached the agent, such as other bots'.
@@ -1435,10 +1437,6 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		tools.RegisterScheduleTools(reg, a.scheduleStore, a.serverID, lastMsg.ChannelID, requesterID)
 	}
 	if lastMsg.GuildID != "" {
-		var mentions []*discordgo.User
-		for _, m := range msgs {
-			mentions = append(mentions, m.Mentions...)
-		}
 		tools.RegisterMessageSearch(reg, a.resources.Session, lastMsg.GuildID, lastMsg.ChannelID, mentions)
 		tools.RegisterPoll(reg, a.resources.Session, lastMsg.ChannelID)
 	}
@@ -1509,7 +1507,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 		when = task.At // a retried one-shot task has a later NextRun
 	}
 	content := fmt.Sprintf("[Scheduled task created by <@%s>, scheduled for %s]\n%s", task.UserID, when, task.Prompt)
-	memories := a.recallMemories(ctx, cfg, task.UserID, task.Prompt)
+	memories := a.recallMemories(ctx, cfg, task.UserID, task.Prompt, nil)
 	systemPrompt := a.buildSystemPrompt(cfg, mode, a.channelID, memories, botName, true)
 	systemPrompt += fmt.Sprintf("\n\nCarry out this scheduled task now. You MUST post a text reply in this channel using the reply tool. If the task is for the person who created it, mention them as <@%s> so Discord notifies them.", task.UserID)
 	guild := !strings.HasPrefix(a.serverID, "DM:")
@@ -1602,26 +1600,45 @@ func (a *ChannelAgent) handleInternalMessage(ctx context.Context, content string
 	}
 }
 
-var mentionRe = regexp.MustCompile(`<@[!&]?\d+>`)
+var userTagRe = regexp.MustCompile(`<@!?(\d+)>`)
 
-// recallMemories runs the two-pass recall: a few of the author's most important
-// memories first, whatever the message is about, then those that fit it, merged
-// and capped at the configured limit.
-func (a *ChannelAgent) recallMemories(ctx context.Context, cfg *config.Config, userID, contentQuery string) []memory.MemoryRow {
+// recallMemories returns a few of the most important memories about the author
+// and about the people tagged in the message, whatever it says, then those that
+// fit it, at most the configured limit. The search sees the names of the tagged
+// people that mentions has instead of their tags.
+func (a *ChannelAgent) recallMemories(ctx context.Context, cfg *config.Config, userID, message string, mentions []*discordgo.User) []memory.MemoryRow {
 	limit := cfg.Agent.MemoryRecallLimit
 	var userMems []memory.MemoryRow
-	if userID != "" {
-		var err error
-		userMems, err = a.resources.Memory.RecallByUser(ctx, a.serverID, userID, limit/4)
+	addAbout := func(id string, count int) int {
+		mems, err := a.resources.Memory.RecallByUser(ctx, a.serverID, id, count)
 		if err != nil {
 			a.logger.Warn("user memory recall error", "error", err)
 		}
+		userMems = append(userMems, mems...)
+		return len(mems)
 	}
-	contentQuery = strings.TrimSpace(mentionRe.ReplaceAllString(contentQuery, ""))
-	if contentQuery == "" {
+	if userID != "" {
+		addAbout(userID, limit/4)
+	}
+	botID := a.resources.Session.State.User.ID
+	seen := map[string]bool{userID: true, botID: true}
+	left := limit / 2
+	for _, tag := range userTagRe.FindAllStringSubmatch(message, -1) {
+		if id := tag[1]; !seen[id] {
+			seen[id] = true
+			left -= addAbout(id, min(2, left))
+		}
+	}
+
+	names := []string{"<@" + botID + ">", "", "<@!" + botID + ">", ""}
+	for _, u := range mentions {
+		names = append(names, "<@"+u.ID+">", u.DisplayName(), "<@!"+u.ID+">", u.DisplayName())
+	}
+	query := strings.TrimSpace(strings.NewReplacer(names...).Replace(message))
+	if query == "" {
 		return userMems
 	}
-	contentMems, err := a.resources.Memory.Recall(ctx, contentQuery, a.serverID, limit, cfg.Agent.MemoryRecallThreshold)
+	contentMems, err := a.resources.Memory.Recall(ctx, query, a.serverID, limit, cfg.Agent.MemoryRecallThreshold)
 	if err != nil {
 		a.logger.Warn("content memory recall error", "error", err)
 	}
@@ -1631,9 +1648,9 @@ func (a *ChannelAgent) recallMemories(ctx context.Context, cfg *config.Config, u
 // startRecall runs recallMemories in the background, so a turn does not wait
 // for it and for Discord one after the other. The caller must receive the
 // result before the turn ends.
-func (a *ChannelAgent) startRecall(ctx context.Context, cfg *config.Config, userID, contentQuery string) <-chan []memory.MemoryRow {
+func (a *ChannelAgent) startRecall(ctx context.Context, cfg *config.Config, userID, message string, mentions []*discordgo.User) <-chan []memory.MemoryRow {
 	memories := make(chan []memory.MemoryRow, 1)
-	go func() { memories <- a.recallMemories(ctx, cfg, userID, contentQuery) }()
+	go func() { memories <- a.recallMemories(ctx, cfg, userID, message, mentions) }()
 	return memories
 }
 

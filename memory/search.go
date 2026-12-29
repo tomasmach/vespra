@@ -153,15 +153,17 @@ func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, si
 }
 
 // RecallByUser returns memories associated with a specific user, ordered by
-// importance (descending) then recency. Used for user-specific recall pass.
+// importance (descending) then recency. A memory stored without a user ID counts
+// when its text has the user's tag.
 func (s *Store) RecallByUser(ctx context.Context, serverID, userID string, limit int) ([]MemoryRow, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, content, importance, server_id, COALESCE(user_id, ''), COALESCE(channel_id, ''), created_at
 		 FROM memories
-		 WHERE server_id = ? AND user_id = ? AND forgotten = 0
+		 WHERE server_id = ? AND forgotten = 0
+		 AND (user_id = ? OR COALESCE(user_id, '') NOT GLOB '[0-9]*' AND (instr(content, ?) OR instr(content, ?)))
 		 ORDER BY importance DESC, updated_at DESC
 		 LIMIT ?`,
-		serverID, userID, limit,
+		serverID, userID, "<@"+userID+">", "<@!"+userID+">", limit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("recall by user: %w", err)

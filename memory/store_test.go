@@ -466,6 +466,40 @@ func TestSaveDedupKeepsCorrectionsAndDetails(t *testing.T) {
 	}
 }
 
+func TestSaveDedupReplacesOnlyTheMostSimilarMemory(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("cat")) {
+			w.Write([]byte(`{"data":[{"embedding":[0.9,0.4]}]}`))
+			return
+		}
+		w.Write([]byte(`{"data":[{"embedding":[1,0]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	store := newTestStore(t, srv)
+	ctx := context.Background()
+	facts := []string{"Jana has a dog named Rex, a black labrador from the shelter", "Jana has a cat", "Jana owns a dog"}
+	for _, content := range facts {
+		if _, err := store.Save(ctx, content, "srv1", "100", "", 0.5, 0.85); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, _, err := store.List(ctx, ListOptions{ServerID: "srv1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, row := range rows {
+		got = append(got, row.Content)
+	}
+	slices.Sort(got)
+	slices.Sort(facts)
+	if !slices.Equal(got, facts) {
+		t.Errorf("memories = %q, want %q", got, facts)
+	}
+}
+
 func TestRecallByUser(t *testing.T) {
 	embSrv := fakeEmbeddingServer(t, 4)
 	store := newTestStore(t, embSrv)

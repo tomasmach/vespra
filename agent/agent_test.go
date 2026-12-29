@@ -874,8 +874,8 @@ func TestBuildSystemPromptServerChannelAnswersLatestMessage(t *testing.T) {
 	}
 }
 
-// The prompt takes a few notes about the author and those that fit the message,
-// says whom each is about, and searches without the tags of the people in it.
+// The prompt takes a few notes about the author and the people tagged in the
+// message, and those that fit it, and says whom each is about.
 func TestPromptGetsMemoriesThatFitTheMessage(t *testing.T) {
 	var embedded []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -886,11 +886,14 @@ func TestPromptGetsMemoriesThatFitTheMessage(t *testing.T) {
 			t.Error(err)
 		}
 		embedded = append(embedded, body.Input)
-		if strings.Contains(body.Input, "beer") {
-			fmt.Fprint(w, `{"data":[{"embedding":[1,0]}]}`)
-			return
+		switch {
+		case strings.Contains(body.Input, "beer"):
+			fmt.Fprint(w, `{"data":[{"embedding":[1,0,0]}]}`)
+		case strings.Contains(body.Input, "you know"):
+			fmt.Fprint(w, `{"data":[{"embedding":[0,1,0]}]}`)
+		default:
+			fmt.Fprint(w, `{"data":[{"embedding":[0,0,1]}]}`)
 		}
-		fmt.Fprint(w, `{"data":[{"embedding":[0,1]}]}`)
 	}))
 	t.Cleanup(srv.Close)
 	cfg := &config.Config{
@@ -902,10 +905,16 @@ func TestPromptGetsMemoriesThatFitTheMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &ChannelAgent{serverID: "server", resources: &AgentResources{Memory: mem}, logger: slog.Default()}
+	session, err := discordgo.New("Bot fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.State.User = &discordgo.User{ID: "1", Username: "Vespra"}
+	a := &ChannelAgent{serverID: "DM:100", resources: &AgentResources{Memory: mem, Session: session}, logger: slog.Default()}
 	ctx := context.Background()
-	prompt := func(userID, message string) string {
-		return a.buildSystemPrompt(cfg, config.ModeAll, "channel", a.recallMemories(ctx, cfg, userID, message), "Vespra", true)
+	petr := &discordgo.User{ID: "200", Username: "petr", GlobalName: "Petr"}
+	prompt := func(userID, message string, mentions ...*discordgo.User) string {
+		return a.buildSystemPrompt(cfg, config.ModeAll, "channel", a.recallMemories(ctx, cfg, userID, message, mentions), "Vespra", true)
 	}
 
 	if got := prompt("100", "<@200> what beer?"); strings.Contains(got, "## Memories") {
@@ -917,14 +926,15 @@ func TestPromptGetsMemoriesThatFitTheMessage(t *testing.T) {
 		{"100", "Jana collects stamps"},
 		{"200", "Petr drinks only pale beer"},
 		{"petr", "Petr brews beer at home"},
-		{"300", "Olga knows what Petr said"},
+		{"300", "Olga heard what Petr said"},
+		{"", "<@200> sings in a choir"},
+		{"300", "Olga sails"},
+		{"500", "Ivan paints"},
 	} {
-		if _, err := mem.Save(ctx, m.content, "server", m.userID, "", 0.9-0.1*float64(i), 0); err != nil {
+		if _, err := mem.Save(ctx, m.content, a.serverID, m.userID, "", 0.9-0.1*float64(i), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	embedded = nil
-
 	notes := func(prompt string) []string {
 		var lines []string
 		for line := range strings.Lines(prompt) {
@@ -935,18 +945,29 @@ func TestPromptGetsMemoriesThatFitTheMessage(t *testing.T) {
 		slices.Sort(lines)
 		return lines
 	}
+	aboutJana := []string{"- (<@100>, today) Jana has a cat", "- (<@100>, today) Jana plays chess"}
+	aboutPetr := []string{"- (<@200>, today) Petr drinks only pale beer", "- (today) <@200> sings in a choir"}
 	aboutBeer := []string{"- (<@200>, today) Petr drinks only pale beer", "- (today) Petr brews beer at home"}
-	if got, want := notes(prompt("100", "<@200> what beer does Petr like")), append([]string{"- (<@100>, today) Jana has a cat", "- (<@100>, today) Jana plays chess"}, aboutBeer...); !slices.Equal(got, want) {
-		t.Errorf("notes = %q, want %q", got, want)
-	}
-	if got := notes(prompt("400", "beer")); !slices.Equal(got, aboutBeer) {
-		t.Errorf("notes for an author without memories = %q, want %q", got, aboutBeer)
-	}
-	if got := notes(prompt("400", "<@!200> <@&500>")); got != nil {
-		t.Errorf("notes for a message of nothing but tags = %q, want none", got)
-	}
-	if want := []string{"what beer does Petr like", "beer"}; !slices.Equal(embedded, want) {
-		t.Errorf("searched for %q, want %q", embedded, want)
+	for name, tt := range map[string]struct {
+		userID, message string
+		mentions        []*discordgo.User
+		searched        string
+		want            []string
+	}{
+		"author without memories":    {"400", "<@1> beer", nil, "beer", aboutBeer},
+		"about a tagged person":      {"100", "<@1> what do you know about <@200>?", []*discordgo.User{petr}, "what do you know about Petr?", slices.Concat(aboutJana, aboutPetr)},
+		"name not known":             {"400", "what do you know about <@200>?", nil, "what do you know about <@200>?", aboutPetr},
+		"tag with the nickname mark": {"400", "<@1> <@!200> you know", []*discordgo.User{petr}, "Petr you know", aboutPetr},
+		"more people than fit":       {"400", "<@200> <@300> <@500> you know", nil, "<@200> <@300> <@500> you know", slices.Concat([]string{aboutPetr[0], "- (<@300>, today) Olga heard what Petr said", "- (<@300>, today) Olga sails"}, aboutPetr[1:])},
+		"only the bot":               {"100", "<@1>", nil, "", aboutJana},
+	} {
+		embedded = nil
+		if got := notes(prompt(tt.userID, tt.message, tt.mentions...)); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: notes = %q, want %q", name, got, tt.want)
+		}
+		if got := strings.Join(embedded, "|"); got != tt.searched {
+			t.Errorf("%s: searched for %q, want %q", name, got, tt.searched)
+		}
 	}
 }
 

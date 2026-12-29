@@ -179,9 +179,10 @@ func countMissingWords(text, other string) int {
 
 // Save stores a memory unless a similar one about the same person already has
 // all its words. A text that adds at least as many words as it leaves out is a
-// correction or more detail and replaces the similar one. One that leaves out
-// more can be a correction or just vaguer, so both stay. Both stay also when they
-// name no person, because they can be about different people.
+// correction or more detail and replaces the most similar one, never another
+// that may hold a different fact. One that leaves out more can be a correction or
+// just vaguer, so both stay. Both stay also when they name no person, because
+// they can be about different people.
 func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID string, importance float64, dedupThreshold float64) (SaveResult, error) {
 	vec, embedErr := s.llm.Embed(ctx, content)
 	if embedErr != nil {
@@ -197,6 +198,7 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 		}
 		const tagMarks = "<@!>" // models store a user as 123 or as the tag <@123>
 		bareUserID := strings.Trim(userID, tagMarks)
+		mostSimilar := true
 		for _, match := range matches {
 			var existingContent string
 			err := s.db.QueryRowContext(ctx,
@@ -215,7 +217,9 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 			if added == 0 {
 				return SaveResult{ID: match.id, Status: SaveStatusExists, Content: existingContent}, nil
 			}
-			if bareUserID == "" || added < countMissingWords(existingContent, content) {
+			replaces := mostSimilar && bareUserID != "" && added >= countMissingWords(existingContent, content)
+			mostSimilar = false
+			if !replaces {
 				continue
 			}
 			if err := s.update(ctx, match.id, serverID, content, &importance, vec); err != nil {
