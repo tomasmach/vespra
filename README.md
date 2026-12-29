@@ -273,8 +273,8 @@ All data is in the folder of `memory.db_path`:
 | `react` | Add an emoji reaction, Unicode or the server's custom emoji |
 | `web_search` | Search the web with Brave or GLM; needs `llm.glm_key`, or `provider = "brave"` with a key |
 | `web_fetch` | Read one public web page; available together with `web_search` |
-| `generate_image` | Generate an image, or edit attached and replied-to images; needs a fal.ai key |
-| `visual_memory_save`, `visual_memory_recall` | Save and find reference images for `generate_image`; needs a fal.ai key |
+| `generate_image` | Generate up to 3 images per turn, or edit attached, replied-to and recent images; needs a fal.ai key |
+| `visual_memory_save`, `visual_memory_recall` | Save attached, replied-to or recent images as references and find them for `generate_image`; needs a fal.ai key |
 | `search_messages` | Search the channel's whole history by author, mentioned person, time, content or attachment type (servers only) |
 | `create_poll` | Post a Discord poll with 2-10 answers (servers only) |
 | `schedule_task`, `list_tasks`, `cancel_task` | Create, list and cancel one-off or recurring tasks |

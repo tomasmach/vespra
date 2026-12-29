@@ -72,7 +72,7 @@ func TestImagesModelsDoNotTakeStayOut(t *testing.T) {
 	for _, tc := range []struct{ contentType, filename, data, wantText string }{
 		{"image/svg+xml", "logo.svg", "<svg/>", "alice (<@1>): look [file: logo.svg]"},
 		{"image/heic", "photo.heic", heic, "alice (<@1>): look [file: photo.heic]"},
-		{"image/png", "renamed.png", heic, "alice (<@1>): look [image]"},
+		{"image/png", "renamed.png", heic, "alice (<@1>): look [image]\n" + mediaUnseenNote},
 	} {
 		t.Run(tc.filename, func(t *testing.T) {
 			srv, cleanup := imageServer(t, []byte(tc.data))
@@ -173,7 +173,7 @@ func TestBuildUserMessageImageDownloadFails(t *testing.T) {
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts when download fails, got %d", len(m.ContentParts))
 	}
-	if m.Content != "alice (<@1>): look [image]" {
+	if m.Content != "alice (<@1>): look [image]\n"+mediaUnseenNote {
 		t.Errorf("unexpected content: %q", m.Content)
 	}
 }
@@ -337,7 +337,7 @@ func TestBuildUserMessageVideoSkippedWhenTooLarge(t *testing.T) {
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for oversized video, got %d", len(m.ContentParts))
 	}
-	if m.Content != "alice (<@1>): big video [video]" {
+	if m.Content != "alice (<@1>): big video [video]\n"+mediaUnseenNote {
 		t.Errorf("unexpected content: %q", m.Content)
 	}
 }

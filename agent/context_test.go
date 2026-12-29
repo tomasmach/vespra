@@ -21,6 +21,7 @@ import (
 	"github.com/tomasmach/vespra/llm"
 	"github.com/tomasmach/vespra/memory"
 	"github.com/tomasmach/vespra/schedule"
+	"github.com/tomasmach/vespra/tools"
 )
 
 // contextTestServer is the gateway and Discord in one. It serves those of
@@ -992,5 +993,109 @@ func TestRepeatedStatusReplyDoesNotReplaceTheAnswer(t *testing.T) {
 	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "7", "roytak", "kdy je pivo?", time.Time{})})
 	if want := []string{"<@7> Looking <:cat:111>", "The answer is 42"}; !slices.Equal(rec.sent, want) {
 		t.Errorf("sent %q, want %q", rec.sent, want)
+	}
+}
+
+// The model names a recent image by the number in its label. A number from an
+// older turn must not lead to the image that took its place.
+func TestRecentImageIsUsedByItsNumber(t *testing.T) {
+	recentImage := func(id, name string) string {
+		return fmt.Sprintf(`{"id":"%s","content":"koukej","author":{"id":"u9","username":"roytak"},"attachments":[{"id":"a1","filename":"%[2]s.png","content_type":"image/png","url":"{server}/%[2]s.png?ex=1"}]}`, id, name)
+	}
+	call := func(tool, args string) string {
+		return fmt.Sprintf(`{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":%q,"arguments":%q}}]}`, tool, args)
+	}
+	channelMessages := []string{recentImage("090", "menza")}
+	a, rec := newContextTestAgent(t, config.ModeMention, seesImagesModelList, channelMessages,
+		call("visual_memory_save", `{"label":"Menza","image_numbers":[1]}`), `{"role":"assistant","content":"Pamatuju."}`,
+		call("generate_image", `{"prompt":"darker","image_numbers":[1]}`), `{"role":"assistant","content":"Který?"}`)
+	a.cfgStore.Get().Tools.Image.APIKey = "fake"
+	noRequests, cancel := context.WithCancel(context.Background())
+	cancel()
+	a.ctx = noRequests
+	downloads := &countingTransport{}
+	a.httpClient = &http.Client{Transport: downloads}
+
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "jacky32", "<@bot> tohle je menza", time.Time{})})
+	rec.mu.Lock()
+	channelMessages[0] = recentImage("102", "park")
+	rec.mu.Unlock()
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("103", "u2", "jacky32", "<@bot> ztmav to", time.Time{})})
+
+	if len(rec.requests) != 4 {
+		t.Fatalf("%d chat requests, want 4", len(rec.requests))
+	}
+	if !strings.Contains(rec.requests[0][0], "koukej [image] (image 1)") || !strings.Contains(rec.requests[2][0], "koukej [image] (image 2)") {
+		t.Errorf("labels = %.400s and %.400s, want image 1 and image 2", rec.requests[0][0], rec.requests[2][0])
+	}
+	rows, _, err := a.resources.Memory.ListVisual(context.Background(), memory.VisualListOptions{ServerID: "server"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Label != "Menza" {
+		t.Errorf("saved images = %+v, want Menza", rows)
+	}
+	last := rec.requests[3]
+	if got := last[len(last)-1]; !strings.Contains(got, "no recent image has number 1 now") {
+		t.Errorf("result of the old number = %q, want an error", got)
+	}
+	if a.imageRunning.Load() || len(a.postedCh) > 0 {
+		t.Error("an image was started for an old number")
+	}
+	if n := downloads.requests.Load(); n != 2 {
+		t.Errorf("%d downloads, want one per image", n)
+	}
+}
+
+func TestFailedImageTextReachesTheNextTurn(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
+		`{"role":"assistant","content":"Kreslím."}`, `{"role":"assistant","content":"Nepovedlo se."}`)
+	a.cfgStore.Get().Tools.Image.APIKey = "fake"
+	a.cfgStore.Get().Tools.Image.TimeoutSeconds = 5
+	a.ctx = context.Background()
+	fal := httptest.NewServer(http.NotFoundHandler())
+	defer fal.Close()
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u2", "jacky32", "<@bot> nakresli psa", time.Time{})})
+
+	deps := a.imageGenDeps(a.makeSendImageFn("channel"), a.channelSendFn("channel", nil, false), nil, nil, "channel", "101")
+	deps.BaseURL = fal.URL
+	noop := func(string) error { return nil }
+	reg := tools.NewDefaultRegistry(a.resources.Memory, "server", 0, 5, noop, noop, nil, deps, 2)
+	if _, err := reg.Dispatch(context.Background(), tools.ToolNameImageGen, json.RawMessage(`{"prompt":"a dog"}`)); err != nil {
+		t.Fatal(err)
+	}
+	a.imageWg.Wait()
+	a.recordPendingReactions()
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("102", "u2", "jacky32", "<@bot> kde je", time.Time{})})
+
+	const failure = "Failed to generate image (HTTP 404)."
+	if !slices.Contains(rec.sent, failure) {
+		t.Fatalf("sent = %q, want %q", rec.sent, failure)
+	}
+	if len(rec.requests) != 2 || !strings.Contains(strings.Join(rec.requests[1], "\n"), failure) {
+		t.Errorf("second turn got %q, want %q in it", rec.requests, failure)
+	}
+}
+
+func TestModelIsToldAboutImageItCouldNotSee(t *testing.T) {
+	for name, tt := range map[string]struct {
+		models   string
+		failures int32
+	}{
+		"download failed":    {seesImagesModelList, 2},
+		"description failed": {`{"data":[{"id":"main-model","architecture":{"input_modalities":["text"]}}]}`, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeMention, tt.models, nil, `{"role":"assistant","content":"Nevidím."}`)
+			describeImagesWith(t, a, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadRequest) })
+			a.httpClient = &http.Client{Transport: &failFirstTransport{failures: tt.failures}}
+
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{imageMsg(a)})
+
+			want := "jacky32 (<@u2>): @Vespra koukej [image]\n" + mediaUnseenNote
+			if len(rec.requests) != 1 || rec.requests[0][0] != want {
+				t.Errorf("model got %q, want %q", rec.requests, want)
+			}
+		})
 	}
 }
