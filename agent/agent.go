@@ -1167,6 +1167,7 @@ func containsBotName(content, botName string) bool {
 type turnParams struct {
 	mode         string
 	systemPrompt string
+	fixedLen     int // length of the start of systemPrompt that is the same in every turn
 	sendFn       func(string) error
 	reg          *tools.Registry
 	llmMsgs      []llm.Message
@@ -1417,7 +1418,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	earlierMedia := a.startEarlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
 	a.prepareMedia(ctx, cfg, &combinedUserMsg)
-	systemPrompt := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed)
+	systemPrompt, fixedLen := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed)
 
 	llmMsgs := append(slices.Clone(a.history), combinedUserMsg)
 
@@ -1429,6 +1430,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	a.processTurn(ctx, cfg, turnParams{
 		mode:          mode,
 		systemPrompt:  systemPrompt,
+		fixedLen:      fixedLen,
 		sendFn:        sendFn,
 		reg:           reg,
 		llmMsgs:       llmMsgs,
@@ -1479,7 +1481,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	}
 	content := fmt.Sprintf("[Scheduled task created by <@%s>, scheduled for %s]\n%s", task.UserID, when, task.Prompt)
 	memories := a.recallMemories(ctx, cfg, task.UserID, task.Prompt)
-	systemPrompt := a.buildSystemPrompt(cfg, mode, a.channelID, memories, botName, true)
+	systemPrompt, fixedLen := a.buildSystemPrompt(cfg, mode, a.channelID, memories, botName, true)
 	systemPrompt += fmt.Sprintf("\n\nCarry out this scheduled task now. You MUST post a text reply in this channel using the reply tool. If the task is for the person who created it, mention them as <@%s> so Discord notifies them.", task.UserID)
 	guild := !strings.HasPrefix(a.serverID, "DM:")
 	if guild {
@@ -1509,6 +1511,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	err := a.processTurn(ctx, cfg, turnParams{
 		mode:         mode,
 		systemPrompt: systemPrompt,
+		fixedLen:     fixedLen,
 		sendFn:       sendFn,
 		reg:          reg,
 		llmMsgs:      llmMsgs,
@@ -1578,15 +1581,34 @@ func mergeMemories(userMems, contentMems []memory.MemoryRow, limit int) []memory
 	return out
 }
 
-func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID string, memories []memory.MemoryRow, botName string, addressed bool) string {
+// buildSystemPrompt returns the instructions for one turn and the length of
+// their start that stays the same between turns. Providers cache a prompt only
+// up to the first difference, so the time, the memories and the smart mode
+// instruction come last.
+func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID string, memories []memory.MemoryRow, botName string, addressed bool) (string, int) {
 	var sb strings.Builder
 	if botName != "" {
 		fmt.Fprintf(&sb, "Your Discord username is %s.\n\n", botName)
 	}
-	now := time.Now()
-	fmt.Fprintf(&sb, "Current date and time: %s.\n\n", now.Format("Monday, January 2, 2006 15:04 MST (UTC-07:00)"))
 	sb.WriteString(a.soulText)
 	sb.WriteString("\n\nMessages name each person with their mention tag, like `Name (<@123>)`. Write a tag like `<@123>` only when you want to notify that person; otherwise use their name. A plain @Name notifies nobody.")
+	sb.WriteString("\n\n")
+	sb.WriteString(soul.Humanizer)
+	sb.WriteString("\n")
+	sb.WriteString(soul.DiscordFormatting)
+	if lang := cfg.ResolveLanguage(a.serverID, channelID); lang != "" {
+		fmt.Fprintf(&sb, "\n\nAlways respond in %s.", lang)
+	}
+	if a.serverID != "" && !strings.HasPrefix(a.serverID, "DM:") && a.resources != nil {
+		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID), a.resources.botRoles(a.serverID)))
+	}
+	if !strings.HasPrefix(a.serverID, "DM:") {
+		sb.WriteString(channelContextPrompt)
+	}
+	fixedLen := sb.Len()
+
+	now := time.Now()
+	fmt.Fprintf(&sb, "\n\n## Right now\nCurrent date and time: %s.", now.Format("Monday, January 2, 2006 15:04 MST (UTC-07:00)"))
 	if len(memories) > 0 {
 		sb.WriteString("\n\n## Relevant Memories\n")
 		for _, m := range memories {
@@ -1617,23 +1639,10 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 			fmt.Fprintf(&sb, "- [%s] (importance: %.1f, %s) %s\n", m.ID, m.Importance, ageStr, m.Content)
 		}
 	}
-	sb.WriteString("\n\n")
-	sb.WriteString(soul.Humanizer)
-	sb.WriteString("\n")
-	sb.WriteString(soul.DiscordFormatting)
-	if lang := cfg.ResolveLanguage(a.serverID, channelID); lang != "" {
-		fmt.Fprintf(&sb, "\n\nAlways respond in %s.", lang)
-	}
-	if a.serverID != "" && !strings.HasPrefix(a.serverID, "DM:") && a.resources != nil {
-		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID), a.resources.botRoles(a.serverID)))
-	}
-	if !strings.HasPrefix(a.serverID, "DM:") {
-		sb.WriteString(channelContextPrompt)
-	}
 	if mode == config.ModeSmart && !addressed {
 		sb.WriteString("\n\nYou are in smart mode. Decide whether to respond:\n- RESPOND when: someone asks a question to the channel, continues a conversation with you, mentions your name, shares something interesting or relevant to you\n- STAY SILENT (produce no output at all) when: people are clearly talking to each other, the message is not directed at you, it's a side conversation you're not part of\nUse `react` sparingly — only when the message genuinely resonates, is funny, or deserves acknowledgment. Do not react to most messages; silence is the default.\nDo NOT write meta-commentary about why you are staying silent.")
 	}
-	return sb.String()
+	return sb.String(), fixedLen
 }
 
 // channelContextPrompt tells the model how to read a server channel: the
@@ -1973,6 +1982,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		}
 
 		request := buildMessages(tp.systemPrompt, slices.Concat(a.historyWithoutHabits(tp.llmMsgs[:turnStart]), tp.llmMsgs[turnStart:]))
+		request[0].FixedLen = tp.fixedLen
 		if tp.earlierMedia != nil {
 			request = slices.Insert(request, 1, *tp.earlierMedia) // after the system prompt
 		}

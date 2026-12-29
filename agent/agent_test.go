@@ -756,7 +756,7 @@ func TestBuildSystemPromptSmartMode(t *testing.T) {
 		{config.ModeAll, false, nil},
 	} {
 		a := &ChannelAgent{soulText: "You are a test bot."}
-		got := a.buildSystemPrompt(&config.Config{}, tt.mode, "test-chan", nil, "TestBot", tt.addressed)
+		got, _ := a.buildSystemPrompt(&config.Config{}, tt.mode, "test-chan", nil, "TestBot", tt.addressed)
 		for _, s := range []string{smart, decide} {
 			if want := slices.Contains(tt.want, s); strings.Contains(got, s) != want {
 				t.Errorf("mode %s, addressed %v: prompt contains %q = %v, want %v", tt.mode, tt.addressed, s, !want, want)
@@ -775,9 +775,31 @@ func TestBuildSystemPromptServerChannelAnswersLatestMessage(t *testing.T) {
 		{"DM:user1", false},
 	} {
 		a := &ChannelAgent{serverID: tc.serverID, soulText: "You are a test bot."}
-		got := a.buildSystemPrompt(&config.Config{}, "mention", "test-chan", nil, "TestBot", true)
+		got, _ := a.buildSystemPrompt(&config.Config{}, "mention", "test-chan", nil, "TestBot", true)
 		if strings.Contains(got, rule) != tc.want {
 			t.Errorf("serverID %q: prompt contains %q = %v, want %v", tc.serverID, rule, !tc.want, tc.want)
+		}
+	}
+}
+
+func TestBuildSystemPromptKeepsTheSameStartBetweenTurns(t *testing.T) {
+	a := &ChannelAgent{serverID: "server", soulText: "You are a test bot."}
+	beer := []memory.MemoryRow{{ID: "m1", Content: "likes beer", CreatedAt: time.Now()}}
+	first, fixedLen := a.buildSystemPrompt(&config.Config{}, config.ModeSmart, "c1", beer, "TestBot", false)
+	second, secondLen := a.buildSystemPrompt(&config.Config{}, config.ModeSmart, "c1", nil, "TestBot", true)
+
+	fixed, changing := first[:fixedLen], first[fixedLen:]
+	if fixed != second[:secondLen] {
+		t.Errorf("the fixed part differs between turns:\n%s\n---\n%s", fixed, second[:secondLen])
+	}
+	for _, part := range []string{a.soulText, soul.Humanizer, soul.DiscordFormatting, channelContextPrompt} {
+		if !strings.Contains(fixed, part) {
+			t.Errorf("the fixed part lacks %.60q", part)
+		}
+	}
+	for _, part := range []string{"Current date and time:", "likes beer", "Decide whether to respond"} {
+		if !strings.Contains(changing, part) {
+			t.Errorf("the part after the fixed one lacks %q", part)
 		}
 	}
 }
@@ -966,7 +988,7 @@ func TestProducedNoOutput(t *testing.T) {
 func TestBuildSystemPromptAlwaysIncludesHumanizer(t *testing.T) {
 	a := &ChannelAgent{soulText: "You are a test bot."}
 	for _, mode := range []string{config.ModeAll, config.ModeMention, config.ModeSmart} {
-		got := a.buildSystemPrompt(&config.Config{}, mode, "test-chan", nil, "TestBot", false)
+		got, _ := a.buildSystemPrompt(&config.Config{}, mode, "test-chan", nil, "TestBot", false)
 		if !strings.Contains(got, soul.Humanizer) {
 			t.Errorf("mode %q: system prompt is missing the humanizer block", mode)
 		}
@@ -1268,12 +1290,12 @@ func TestBuildSystemPromptListsGuildEmojiFromState(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &ChannelAgent{serverID: "g1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := a.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); !strings.Contains(got, ":kek:") {
+	if got, _ := a.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); !strings.Contains(got, ":kek:") {
 		t.Errorf("expected guild emoji in system prompt, got:\n%s", got)
 	}
 
 	dm := &ChannelAgent{serverID: "DM:u1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := dm.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); strings.Contains(got, "Server emoji") {
+	if got, _ := dm.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); strings.Contains(got, "Server emoji") {
 		t.Errorf("DM prompt should not list server emoji, got:\n%s", got)
 	}
 }

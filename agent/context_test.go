@@ -966,7 +966,7 @@ func TestBotUsesARestrictedEmojiOnlyWithItsRole(t *testing.T) {
 			if err := a.resources.Session.State.GuildAdd(&discordgo.Guild{ID: "server", Emojis: []*discordgo.Emoji{restricted, normal}, Members: tc.members}); err != nil {
 				t.Fatal(err)
 			}
-			prompt := a.buildSystemPrompt(a.cfgStore.Get(), config.ModeAll, "channel", nil, "Vespra", true)
+			prompt, _ := a.buildSystemPrompt(a.cfgStore.Get(), config.ModeAll, "channel", nil, "Vespra", true)
 			if got := strings.Count(prompt, ":cat:"); got != tc.listed {
 				t.Errorf("prompt lists :cat: %d times, want %d", got, tc.listed)
 			}
