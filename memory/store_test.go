@@ -520,6 +520,16 @@ func TestRecallByUser(t *testing.T) {
 	if results[0].Importance < results[1].Importance {
 		t.Errorf("expected results ordered by importance DESC")
 	}
+
+	store.Save(ctx, "Petr never wants to be pinged", "srv1", "<@200>", "", 0.5, 0)
+	store.Save(ctx, "Olga argued with <@200>", "srv1", "<@300>", "", 0.9, 0)
+	results, err = store.RecallByUser(ctx, "srv1", "200", 10)
+	if err != nil {
+		t.Fatalf("RecallByUser() error: %v", err)
+	}
+	if len(results) != 1 || results[0].Content != "Petr never wants to be pinged" {
+		t.Errorf("memories about 200 = %+v, want only the one stored under <@200>", results)
+	}
 }
 
 func TestRecallRespectsSimThreshold(t *testing.T) {
