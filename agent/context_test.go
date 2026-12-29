@@ -461,16 +461,22 @@ func TestNoRemarkFollowsTheAnswerAndAReaction(t *testing.T) {
 	for name, tc := range map[string]struct {
 		messageDeleted bool
 		steps          []string
+		reminders      int
 	}{
-		"message deleted": {true, []string{reply, react, textStep("I have replied to the message.")}},
-		"another lookup":  {false, []string{reply, react, toolStep("", "memory_recall", `{"query":"pivo"}`), toolStep("", "reply", `{"content":"I'm done."}`)}},
+		"message deleted":                  {true, []string{reply, react, textStep("I have replied to the message.")}, 0},
+		"another lookup":                   {false, []string{reply, react, toolStep("", "memory_recall", `{"query":"pivo"}`), toolStep("", "reply", `{"content":"I'm done."}`)}, 0},
+		"promised reminder is still saved": {false, []string{reply, react, toolStep("", "list_tasks", `{}`), toolStep("", "schedule_task", `{"prompt":"pivo","cron":"0 18 * * 5"}`), textStep("Done.")}, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, tc.steps...)
+			a.scheduleStore = openTestScheduleStore(t)
 			rec.messageDeleted = tc.messageDeleted
 			sayInChannel(a, 100, "<@bot> kolik stojí pivo?")
 			if want := []string{"Padesát."}; !slices.Equal(rec.sent, want) {
 				t.Errorf("sent %q, want %q", rec.sent, want)
+			}
+			if tasks, err := a.scheduleStore.List(context.Background(), "server"); err != nil || len(tasks) != tc.reminders {
+				t.Errorf("%d reminders saved, want %d (error %v)", len(tasks), tc.reminders, err)
 			}
 		})
 	}
