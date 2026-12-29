@@ -267,7 +267,7 @@ func (u emojiUsage) read(ctx context.Context, session *discordgo.Session, channe
 }
 
 // add counts the emoji in msgs, newest first, and keeps examples of their use.
-// A use without any words tells nothing about the meaning and does not count.
+// Only a use with an example counts, because the others tell nothing about the meaning.
 func (u emojiUsage) add(msgs []*discordgo.Message) {
 	for i, m := range msgs {
 		if !u.fromPerson(m) {
@@ -281,24 +281,17 @@ func (u emojiUsage) add(msgs []*discordgo.Message) {
 			}
 		}
 		var ids []string
-		words := replaceEmoji(m.Content, func(_, _, _, id string) string {
+		replaceEmoji(m.Content, func(match, _, _, id string) string {
 			if id != "" && !slices.Contains(ids, id) {
 				ids = append(ids, id)
 			}
-			return ""
+			return match
 		})
-		example := exampleText(m.Content)
-		if strings.TrimSpace(words) == "" {
-			before := m.ReferencedMessage
-			if before == nil && i+1 < len(msgs) {
-				before = msgs[i+1]
-			}
-			if u.fromPerson(before) && before.Content != "" {
-				example = exampleText(before.Content) + " / " + example
-			} else {
-				example = ""
-			}
+		before := m.ReferencedMessage
+		if before == nil && i+1 < len(msgs) {
+			before = msgs[i+1]
 		}
+		example := u.example(m, before)
 		if example == "" {
 			continue
 		}
@@ -315,12 +308,35 @@ func (u emojiUsage) fromPerson(m *discordgo.Message) bool {
 	return m != nil && m.Author != nil && !m.Author.Bot && m.WebhookID == "" && !slices.Contains(u.ignored, m.Author.ID)
 }
 
-var tagOrLinkRe = regexp.MustCompile(`<[@#][!&]?\d+>|https?://\S+`)
+// example shows how m uses its emoji: the text of m, with the message before it
+// when m itself has no words. It is "" when neither has any.
+func (u emojiUsage) example(m, before *discordgo.Message) string {
+	text, hasWords := exampleText(m.Content)
+	if hasWords {
+		return text
+	}
+	if !u.fromPerson(before) {
+		return ""
+	}
+	earlier, hasWords := exampleText(before.Content)
+	if !hasWords {
+		return ""
+	}
+	return earlier + " / " + text
+}
 
-// exampleText is a message as the model sees it: one line without user tags and links.
-func exampleText(content string) string {
+var (
+	tagOrLinkRe = regexp.MustCompile(`<(?:[@#/]|t:|id:)[^<>]+>|@(?:everyone|here)\b|https?://\S+`)
+	// emojiNameRe also matches a name that truncateRunes cut.
+	emojiNameRe = regexp.MustCompile(`:\w+(?::|\.\.\.$)`)
+)
+
+// exampleText is a message as the model sees it: one line without tags and
+// links. hasWords reports whether anything but emoji and punctuation is left.
+func exampleText(content string) (text string, hasWords bool) {
 	content = replaceEmoji(content, func(_, space, name, _ string) string { return space + ":" + name + ":" })
-	return truncateRunes(strings.Join(strings.Fields(tagOrLinkRe.ReplaceAllString(content, "...")), " "), maxExampleRunes)
+	text = truncateRunes(strings.Join(strings.Fields(tagOrLinkRe.ReplaceAllString(content, "...")), " "), maxExampleRunes)
+	return text, strings.TrimSpace(plainWords(emojiNameRe.ReplaceAllString(text, ""))) != ""
 }
 
 const emojiMeaningPrompt = `You get custom emoji of a Discord server: number, name, messages in which people used it, picture. For each one say what the picture shows and when people here use it, in at most 8 words together, for example: sad grey cat, for bad news. When you do not know the use, write only what the picture shows.
