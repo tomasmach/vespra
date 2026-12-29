@@ -52,6 +52,9 @@ type Registry struct {
 	ImageGenCalled  bool   // set to true when generate_image is invoked
 	Reacted         bool   // set to true when the react tool is called
 	Polled          bool   // set to true when create_poll posts a poll
+
+	// RewriteReply, when set, changes the text of a reply before it is split into messages.
+	RewriteReply func(string) string
 }
 
 // NewRegistry creates an empty registry.
@@ -137,7 +140,8 @@ func (r *Registry) StartWebFetches(ctx context.Context, calls []llm.ToolCall) ma
 // SendFunc sends a text message to the channel.
 type SendFunc func(content string) error
 
-// ReactFunc adds an emoji reaction to the triggering message.
+// ReactFunc adds a reaction to the triggering message: a Unicode emoji, or a
+// server emoji by its name or tag.
 type ReactFunc func(emoji string) error
 
 // userTagRe finds the ID in a user tag like <@123>, also inside the
@@ -333,7 +337,11 @@ func (t *replyTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	}
 	content, parts := t.unsentReply, t.unsentParts
 	if len(parts) == 0 {
-		content, parts = p.Content, FormatForDiscord(p.Content, 2000, t.maxReplyParts)
+		text := p.Content
+		if t.reg.RewriteReply != nil {
+			text = t.reg.RewriteReply(text)
+		}
+		content, parts = p.Content, FormatForDiscord(text, 2000, t.maxReplyParts)
 	}
 	for i, part := range parts {
 		if err := t.send(part); err != nil {
@@ -509,10 +517,6 @@ func FormatForDiscord(s string, limit int, maxParts int) []string {
 	return parts
 }
 
-// customEmojiRe matches Discord custom emoji markup like <:name:id> or <a:name:id>
-// and captures the "name:id" portion.
-var customEmojiRe = regexp.MustCompile(`^<a?:(\w+:\d+)>$`)
-
 type reactTool struct {
 	react   ReactFunc
 	reacted *bool
@@ -526,7 +530,7 @@ func (t *reactTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "emoji": {"type": "string", "description": "The emoji to react with: a Unicode emoji or a server emoji tag like <:name:id>."}
+            "emoji": {"type": "string", "description": "Unicode emoji or a server emoji :name:."}
         },
         "required": ["emoji"]
     }`)
@@ -538,11 +542,7 @@ func (t *reactTool) Call(ctx context.Context, args json.RawMessage) (string, err
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", err
 	}
-	emoji := p.Emoji
-	if m := customEmojiRe.FindStringSubmatch(emoji); m != nil {
-		emoji = m[1]
-	}
-	if err := t.react(emoji); err != nil {
+	if err := t.react(p.Emoji); err != nil {
 		return "", err
 	}
 	*t.reacted = true

@@ -32,6 +32,7 @@ type contextTestServer struct {
 	requests        [][]string // per chat request: the content of each message after the system prompt; content parts stay JSON
 	historyRequests int
 	sent            []string // text of each message the bot sent to Discord
+	reactions       []string // emoji of each reaction the bot added, as Discord got it
 }
 
 func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages []string, replies ...string) (*ChannelAgent, *contextTestServer) {
@@ -94,6 +95,10 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 			}
 			rec.sent = append(rec.sent, message.Content)
 			fmt.Fprint(w, `{"id":"reply"}`)
+		case req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/reactions/"):
+			_, emoji, _ := strings.Cut(req.URL.Path, "/reactions/")
+			rec.reactions = append(rec.reactions, strings.TrimSuffix(emoji, "/@me"))
+			w.WriteHeader(http.StatusNoContent)
 		case strings.HasSuffix(req.URL.Path, "/guilds/server/messages/search"):
 			fmt.Fprint(w, `{"total_results":1,"messages":[[{"id":"m1","channel_id":"channel","timestamp":"2026-10-20T14:03:00Z","content":"na pivo jdu v osm","author":{"id":"1","username":"roytak"}}]]}`)
 		case strings.HasSuffix(req.URL.Path, ".png"):
@@ -691,5 +696,62 @@ func TestSmartModeReadsTheMessageAfterTheBotSpoke(t *testing.T) {
 				t.Errorf("%d chat requests after the next message to someone else, want still 1", n)
 			}
 		})
+	}
+}
+
+// The reported case: a member's tag of a subscriber-only :cat: has the ID of an
+// emoji the bot may not use, and the server has a normal :cat: too.
+func TestBotUsesTheServersOwnEmoji(t *testing.T) {
+	const cat = "<:cat:111>"
+	long := strings.Repeat("a", 1000) + " " + strings.Repeat("b", 990) + " :cat:"
+	call := func(tool, key, value string) string {
+		args, _ := json.Marshal(map[string]string{key: value})
+		return fmt.Sprintf(`{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":%q,"arguments":%q}}]}`, tool, args)
+	}
+	newAgent := func(t *testing.T, reply string) (*ChannelAgent, *contextTestServer) {
+		a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, reply)
+		if err := a.resources.Session.State.GuildAdd(&discordgo.Guild{ID: "server", Emojis: []*discordgo.Emoji{
+			{ID: "111", Name: "cat", Available: true},
+			{ID: "222", Name: "wave", Animated: true, Available: true},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		return a, rec
+	}
+
+	for content, want := range map[string][]string{
+		"hi <:cat:999> :cat: <:wave:222> <:other:999>": {"hi " + cat + " " + cat + " <a:wave:222> <:other:999>"},
+		"at 10:30:45 :smile: :cat:":                    {"at 10:30:45 :smile: " + cat},
+		"write `:cat:` or ``<:cat:9>`` for :cat:":      {"write `:cat:` or ``<:cat:9>`` for " + cat},
+		"```yaml\na:cat:b\n```\n:cat:":                 {"```yaml\na:cat:b\n```\n" + cat},
+		":cat: ```\ncut off :cat:":                     {cat + " ```\ncut off :cat:"},
+		long:                                           {strings.Repeat("a", 1000) + " " + strings.Repeat("b", 990) + " ", cat},
+	} {
+		for name, reply := range map[string]string{
+			"plain text": fmt.Sprintf(`{"role":"assistant","content":%q}`, content),
+			"reply tool": call("reply", "content", content),
+		} {
+			a, rec := newAgent(t, reply)
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj <:cat:999>", time.Time{})})
+			if !slices.Equal(rec.sent, want) {
+				t.Errorf("%s: %q sent as %q, want %q", name, content, rec.sent, want)
+			}
+		}
+	}
+
+	a, rec := newAgent(t, `{"role":"assistant","content":"Good morning <:cat:999>"}`)
+	a.handleScheduledTask(context.Background(), schedule.Task{UserID: "u1", Prompt: "say good morning with <:cat:999>"})
+	if want := []string{"Good morning " + cat}; !slices.Equal(rec.sent, want) {
+		t.Errorf("scheduled task sent %q, want %q", rec.sent, want)
+	}
+
+	for emoji, want := range map[string]string{
+		":cat:": "cat:111", "cat": "cat:111", "<:cat:999>": "cat:111", "<a:wave:222>": "wave:222", "<:other:999>": "other:999", "👍": "👍",
+	} {
+		a, rec := newAgent(t, call("react", "emoji", emoji))
+		a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})
+		if want := []string{want}; !slices.Equal(rec.reactions, want) {
+			t.Errorf("reaction %q sent as %q, want %q", emoji, rec.reactions, want)
+		}
 	}
 }

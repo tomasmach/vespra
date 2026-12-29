@@ -1302,7 +1302,7 @@ func TestFormatServerEmoji(t *testing.T) {
 		{ID: "333", Name: "gone", Available: false},
 	}
 	got := formatServerEmoji(emojis)
-	for _, want := range []string{"<:kek:111>", "<a:wave:222>", "react tool"} {
+	for _, want := range []string{":kek:", ":wave:"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("expected %q in output, got:\n%s", want, got)
 		}
@@ -1312,18 +1312,60 @@ func TestFormatServerEmoji(t *testing.T) {
 	}
 }
 
-func TestFormatServerEmojiEmptyAndCapped(t *testing.T) {
+func TestFormatServerEmojiListsAllOrNothing(t *testing.T) {
 	if got := formatServerEmoji([]*discordgo.Emoji{{ID: "1", Name: "x", Available: false}}); got != "" {
 		t.Errorf("expected empty output when no emoji are usable, got %q", got)
 	}
 	var many []*discordgo.Emoji
-	for i := range maxPromptEmoji + 10 {
+	for i := range 190 {
 		many = append(many, &discordgo.Emoji{ID: fmt.Sprint(1000 + i), Name: fmt.Sprintf("e%d", i), Available: true})
 	}
-	got := formatServerEmoji(many)
-	lines := strings.Split(got, "\n")
-	if n := strings.Count(lines[len(lines)-1], "<:e"); n != maxPromptEmoji {
-		t.Errorf("expected %d emoji tags, got %d", maxPromptEmoji, n)
+	if got := formatServerEmoji(many); !strings.HasSuffix(got, " :e189:") {
+		t.Errorf("the last of 190 emoji is missing in:\n%s", got)
+	}
+}
+
+func TestHistoryWithoutHabits(t *testing.T) {
+	reply := func(args string) llm.Message {
+		return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{Function: llm.FunctionCall{Name: "reply", Arguments: args}}}}
+	}
+	msgs := []llm.Message{
+		{Role: "user", Content: "[Dec 11 15:36] roy (<@7>): hi <:kek:1> @ann (<@8>)"},
+		{Role: "assistant", Content: "<@7> hello <:kek:1> at 10:30:45 :kek:, `:kek:`"},
+		{Role: "assistant", Content: "<@8> roy says hi"},
+		{Role: "assistant", Content: "<a:wave:2>"},
+		reply(`{"content":"<@7> sure <:kek:1>, ask <@8>"}`),
+		reply(`{"content":":kek:"}`),
+	}
+	before := fmt.Sprintf("%+v", msgs)
+	session := newTestDiscordSession("bot1", "Vespra")
+	if err := session.State.GuildAdd(&discordgo.Guild{ID: "g1", Emojis: []*discordgo.Emoji{{ID: "1", Name: "kek", Available: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	a := &ChannelAgent{serverID: "g1", resources: &AgentResources{Session: session}}
+
+	want := []llm.Message{
+		msgs[0],
+		{Role: "assistant", Content: "hello at 10:30:45, `:kek:`"},
+		msgs[2],
+		msgs[3],
+		reply(`{"content":"sure, ask <@8>"}`),
+		msgs[5],
+	}
+	if got := a.historyWithoutHabits(msgs); fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	if after := fmt.Sprintf("%+v", msgs); after != before {
+		t.Errorf("history itself changed to %s", after)
+	}
+}
+
+func TestQuoteOfTheBotHasNoEmojiOrLeadingTag(t *testing.T) {
+	m := msg("why?")
+	m.ReferencedMessage = &discordgo.Message{Author: &discordgo.User{ID: "bot", Username: "Vespra"}, Content: "<@1> because <:kek:1>"}
+	want := `alice (<@1>) (replying to Vespra (<@bot>): "because"): why?`
+	if got := historyUserContent(m.Message, "bot", "Vespra"); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
@@ -1333,7 +1375,7 @@ func TestBuildSystemPromptListsGuildEmojiFromState(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &ChannelAgent{serverID: "g1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := a.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); !strings.Contains(got, "<:kek:111>") {
+	if got := a.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); !strings.Contains(got, ":kek:") {
 		t.Errorf("expected guild emoji in system prompt, got:\n%s", got)
 	}
 
