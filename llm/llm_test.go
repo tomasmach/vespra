@@ -713,6 +713,7 @@ func TestChatNamesTheHostForClaudeOnExplabs(t *testing.T) {
 		{"explabs", "deepseek-v4.1-flash", false, false},
 		{"openrouter", "anthropic/claude-haiku-5.5", false, true},
 	} {
+		*capturedBody = nil
 		if _, err := client.Chat(context.Background(), messages, nil, &llm.ChatOptions{Provider: tt.provider, Model: tt.model}); err != nil {
 			t.Fatalf("%s %s: %v", tt.provider, tt.model, err)
 		}
