@@ -23,6 +23,7 @@ import (
 // Tool name constants used across packages to avoid stringly-typed checks.
 const (
 	ToolNameReply              = "reply"
+	ToolNameReact              = "react"
 	ToolNameWebSearch          = "web_search"
 	ToolNameWebFetch           = "web_fetch"
 	ToolNameSearchMessages     = "search_messages"
@@ -50,7 +51,7 @@ type Registry struct {
 	Replied        bool          // set to true when the reply tool is called
 	ReplyText      string        // the content argument passed to the reply tool
 	ReplyCount     int           // number of replies posted in this turn
-	NewResults     bool          // set when a tool returned something to read or failed, cleared by a sent reply; unlocks the next reply
+	NewResults     bool          // set when a tool returned something to read or one other than react failed, cleared by a sent reply; unlocks the next reply
 	ImageGenCalled bool          // set to true when generate_image is invoked
 	Reacted        bool          // set to true when the react tool is called
 	Polled         bool          // set to true when create_poll posts a poll
@@ -581,9 +582,9 @@ type reactTool struct {
 	reacted *bool
 }
 
-func (t *reactTool) Name() string { return "react" }
+func (t *reactTool) Name() string { return ToolNameReact }
 func (t *reactTool) Description() string {
-	return "Add an emoji reaction to the user's message."
+	return "Add an emoji reaction to the user's message. Use it now and then, when a message is really funny, great or sad, or when a reaction says enough without a reply. Most messages get none."
 }
 func (t *reactTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
