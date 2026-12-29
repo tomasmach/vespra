@@ -51,7 +51,7 @@ type Registry struct {
 	Replied        bool          // set to true when the reply tool is called
 	ReplyText      string        // the content argument passed to the reply tool
 	ReplyCount     int           // number of replies posted in this turn
-	NewResults     bool          // set when a tool returned something to read or failed, cleared by a sent reply; unlocks the next reply
+	NewResults     bool          // set when a tool returned something to read or one other than react failed, cleared by a sent reply; unlocks the next reply
 	ImageGenCalled bool          // set to true when generate_image is invoked
 	Reacted        bool          // set to true when the react tool is called
 	Polled         bool          // set to true when create_poll posts a poll

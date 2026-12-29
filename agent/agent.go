@@ -2302,6 +2302,13 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			}
 		}
 
+		// A reaction in a step after the reply closes the answer. Further steps
+		// only brought remarks such as "I'm done." to the channel.
+		reacted := slices.ContainsFunc(choice.Message.ToolCalls, func(tc llm.ToolCall) bool { return tc.Function.Name == tools.ToolNameReact })
+		if reacted && !replied && tp.reg.Replied && !tp.reg.NewResults {
+			break
+		}
+
 		// A reply without anything new to read leaves room for a reaction or a
 		// memory, not for an endless turn.
 		if tp.reg.Replied && !tp.reg.NewResults {
@@ -2495,7 +2502,7 @@ func (a *ChannelAgent) runMemoryExtraction(ctx context.Context, history []llm.Me
 	}()
 }
 
-var typingRefresh = 8 * time.Second // variable for testing
+var typingRefresh = 8 * time.Second // for testing
 
 // startTyping sends a typing indicator immediately and refreshes it every
 // typingRefresh, except while a.answered is true, until the returned cancel
