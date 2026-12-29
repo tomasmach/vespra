@@ -11,7 +11,7 @@ type EmojiMeaning struct {
 	ID      string
 	Name    string
 	Meaning string // "" while unknown
-	Uses    int    // recent messages of people that contain the emoji
+	Uses    int    // recent messages of people that contain the emoji, 0 while the meaning does not know them
 	DueAt   time.Time
 }
 
