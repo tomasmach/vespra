@@ -217,6 +217,11 @@ const (
 	openRouterBaseURL = "https://openrouter.ai/api/v1"
 )
 
+// explabsClaudeHosts are the hosts the Experiential Labs gateway should run
+// Claude on, best first. The first one caches no prompts, and a request that
+// asks for caching goes to the second unless it names the first.
+var explabsClaudeHosts = []string{"experiential_cloud", "anthropic"}
+
 type Client struct {
 	cfgStore       *config.Store
 	httpClient     *http.Client
@@ -252,6 +257,7 @@ type route struct {
 	apiBase string
 	apiKey  string
 	model   string
+	explabs bool // the Experiential Labs gateway, not an address set in its place
 }
 
 // defaultRoute is where requests go that name no provider of their own.
@@ -260,7 +266,7 @@ func (c *Client) defaultRoute() route {
 	if cfg.Provider == "openrouter" {
 		return route{apiBase: cmp.Or(c.openRouterURL, openRouterBaseURL), apiKey: cfg.OpenRouterKey}
 	}
-	return route{apiBase: cmp.Or(cfg.BaseURL, explabsBaseURL), apiKey: cfg.ExplabsKey}
+	return route{apiBase: cmp.Or(cfg.BaseURL, explabsBaseURL), apiKey: cfg.ExplabsKey, explabs: cfg.BaseURL == ""}
 }
 
 // mainRoute resolves where a main chat request goes, applying the per-request
@@ -276,10 +282,13 @@ func (c *Client) mainRoute(opts *ChatOptions) route {
 	case "explabs":
 		r.apiBase = cmp.Or(c.explabsBaseURL, explabsBaseURL)
 		r.apiKey = cfg.ExplabsKey
+		r.explabs = true
 	case "openrouter":
+		r.explabs = false
 		r.apiBase = cmp.Or(c.openRouterURL, openRouterBaseURL)
 		r.apiKey = cfg.OpenRouterKey
 	case "glm":
+		r.explabs = false
 		r.apiBase = cfg.GLMBaseURL
 		r.apiKey = cfg.GLMKey
 		// Only reset the model when the global model is not a GLM model,
@@ -288,6 +297,7 @@ func (c *Client) mainRoute(opts *ChatOptions) route {
 			r.model = "glm-4.7"
 		}
 	case "fireworks":
+		r.explabs = false
 		r.apiBase = cfg.FireworksBaseURL
 		r.apiKey = cfg.FireworksKey
 	}
@@ -488,12 +498,16 @@ func (e *refusedError) maybeForContent() bool {
 // and no cache breakpoints, because no later request starts the same way.
 func (c *Client) complete(ctx context.Context, r route, messages []Message, tools []ToolDefinition, opts *ChatOptions, vision bool) (Choice, error) {
 	cfg := c.cfgStore.Get().LLM
-	if strings.Contains(r.model, "claude") && !vision && (opts == nil || !opts.SingleUse) {
+	claude := strings.Contains(r.model, "claude") && !vision
+	if claude && !r.explabs && (opts == nil || !opts.SingleUse) {
 		messages = withCacheBreakpoints(messages)
 	}
 	body := map[string]any{
 		"model":    r.model,
 		"messages": messages,
+	}
+	if claude && r.explabs {
+		body["provider"] = map[string]any{"order": explabsClaudeHosts}
 	}
 	if opts != nil && opts.MaxTokens > 0 {
 		body["max_tokens"] = opts.MaxTokens

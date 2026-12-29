@@ -698,6 +698,38 @@ func TestChatMarksClaudeRequestsForCaching(t *testing.T) {
 	}
 }
 
+func TestChatNamesTheHostForClaudeOnExplabs(t *testing.T) {
+	srv, _, _, capturedBody := captureRequestServer(t)
+	client := newTestClientWithConfig(t, &config.Config{LLM: config.LLMConfig{ExplabsKey: "k", OpenRouterKey: "k", RequestTimeoutSeconds: 5}})
+	t.Cleanup(llm.SetExplabsBaseURL(client, srv.URL))
+	llm.SetOpenRouterURL(client, srv.URL)
+	messages := []llm.Message{{Role: "system", Content: "rules", FixedLen: len("rules")}, {Role: "user", Content: "hi"}}
+
+	for _, tt := range []struct {
+		provider, model     string
+		wantHost, wantMarks bool
+	}{
+		{"explabs", "claude-haiku-5.5", true, false},
+		{"explabs", "deepseek-v4.1-flash", false, false},
+		{"openrouter", "anthropic/claude-haiku-5.5", false, true},
+	} {
+		*capturedBody = nil
+		if _, err := client.Chat(context.Background(), messages, nil, &llm.ChatOptions{Provider: tt.provider, Model: tt.model}); err != nil {
+			t.Fatalf("%s %s: %v", tt.provider, tt.model, err)
+		}
+		var wantProvider any
+		if tt.wantHost {
+			wantProvider = map[string]any{"order": []any{"experiential_cloud", "anthropic"}}
+		}
+		if got := (*capturedBody)["provider"]; !reflect.DeepEqual(got, wantProvider) {
+			t.Errorf("%s %s: provider = %v, want %v", tt.provider, tt.model, got, wantProvider)
+		}
+		if got := strings.Contains(fmt.Sprint((*capturedBody)["messages"]), "cache_control"); got != tt.wantMarks {
+			t.Errorf("%s %s: asks for caching = %v, want %v", tt.provider, tt.model, got, tt.wantMarks)
+		}
+	}
+}
+
 func TestVisionModelWinsOverPerAgentProviderForImageContent(t *testing.T) {
 	visionCalled := false
 	var capturedAuth string
