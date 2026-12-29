@@ -2192,7 +2192,6 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	var unpostedText string // written next to tool calls and not posted yet
 	var besideCallsAt int   // index in llmMsgs of the last result of the calls that unpostedText or assistantContent stood next to
 	roundsAfterReply := 0   // since the last reply, without new results
-	answerClosed := false   // the bot reacted in a step after its reply
 	for iter := 0; ; iter++ {
 		answerRound := iter == maxIter
 		if answerRound && (tp.unasked || tp.reg.Replied && !tp.reg.NewResults) {
@@ -2235,7 +2234,6 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		mayAnswer := !tp.reg.Replied || tp.reg.NewResults
 		repliesBefore := tp.reg.ReplyCount
 		var needsNextStep bool // a result the model has to see before the turn may end
-		var anyFailed bool
 		var webRequests map[int]func() (string, error)
 		if !answerRound {
 			webRequests = tp.reg.StartWebRequests(ctx, choice.Message.ToolCalls)
@@ -2262,7 +2260,6 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			if tools.ReturnsContent(tc.Function.Name) || failed || imageNotStarted {
 				needsNextStep = true
 			}
-			anyFailed = anyFailed || failed || imageNotStarted
 			toolCalls = append(toolCalls, toolCallRecord{Name: tc.Function.Name, Result: result})
 			tp.llmMsgs = append(tp.llmMsgs, llm.Message{
 				Role:       "tool",
@@ -2277,18 +2274,8 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			tp.reg.NewResults = true
 		}
 
-		// After a reaction that follows the reply, a lookup only brought remarks
-		// such as "I'm done." to the channel. A failed action may still be reported.
-		if answerClosed && !anyFailed {
-			tp.reg.NewResults = false
-		}
-
 		text := choice.Message.Content
 		replied := tp.reg.ReplyCount > repliesBefore
-		reacted := slices.ContainsFunc(choice.Message.ToolCalls, func(tc llm.ToolCall) bool { return tc.Function.Name == tools.ToolNameReact })
-		if reacted && !replied && tp.reg.Replied && !tp.reg.NewResults {
-			answerClosed = true
-		}
 		// Multi-line content next to side-effect tools only (memory_save, react, create_poll) is
 		// a structured final answer. A single line is a transitional status comment (e.g.
 		// "Ukládám si tvoji strategii..."). Without this stop the LLM goes on to call more
@@ -2317,7 +2304,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 
 		// A reply without anything new to read leaves room for a reaction or a
 		// memory, not for an endless turn.
-		if tp.reg.Replied && !tp.reg.NewResults && !needsNextStep {
+		if tp.reg.Replied && !tp.reg.NewResults {
 			roundsAfterReply++
 		} else {
 			roundsAfterReply = 0

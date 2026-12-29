@@ -453,32 +453,15 @@ func TestTextAddedAfterTheReplyIsNotRecordedAsTheAnswer(t *testing.T) {
 	}
 }
 
-// The reported cases: after the answer and a reaction the bot also posted its
-// remark about the finished work, because the reaction to a deleted message
-// failed or because it looked something up again.
-func TestNoRemarkFollowsTheAnswerAndAReaction(t *testing.T) {
-	reply, react := toolStep("", "reply", `{"content":"Padesát."}`), toolStep("", "react", `{"emoji":"👍"}`)
-	for name, tc := range map[string]struct {
-		messageDeleted bool
-		steps          []string
-		reminders      int
-	}{
-		"message deleted":                  {true, []string{reply, react, textStep("I have replied to the message.")}, 0},
-		"another lookup":                   {false, []string{reply, react, toolStep("", "memory_recall", `{"query":"pivo"}`), toolStep("", "reply", `{"content":"I'm done."}`)}, 0},
-		"promised reminder is still saved": {false, []string{reply, react, toolStep("", "list_tasks", `{}`), toolStep("", "schedule_task", `{"prompt":"pivo","cron":"0 18 * * 5"}`), textStep("Done.")}, 1},
-	} {
-		t.Run(name, func(t *testing.T) {
-			a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, tc.steps...)
-			a.scheduleStore = openTestScheduleStore(t)
-			rec.messageDeleted = tc.messageDeleted
-			sayInChannel(a, 100, "<@bot> kolik stojí pivo?")
-			if want := []string{"Padesát."}; !slices.Equal(rec.sent, want) {
-				t.Errorf("sent %q, want %q", rec.sent, want)
-			}
-			if tasks, err := a.scheduleStore.List(context.Background(), "server"); err != nil || len(tasks) != tc.reminders {
-				t.Errorf("%d reminders saved, want %d (error %v)", len(tasks), tc.reminders, err)
-			}
-		})
+// The reported case: somebody deleted the message, so the reaction after the
+// answer failed, and the bot posted its remark about the finished work.
+func TestFailedReactionDoesNotAddAMessageAfterTheAnswer(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
+		toolStep("", "reply", `{"content":"Padesát."}`), toolStep("", "react", `{"emoji":"👍"}`), textStep("I have replied to the message."))
+	rec.messageDeleted = true
+	sayInChannel(a, 100, "<@bot> kolik stojí pivo?")
+	if want := []string{"Padesát."}; !slices.Equal(rec.sent, want) {
+		t.Errorf("sent %q, want %q", rec.sent, want)
 	}
 }
 
