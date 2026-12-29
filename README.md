@@ -131,6 +131,8 @@ soul_file = "~/.config/vespra/soul.md"           # personality for servers witho
 
 [llm]
 explabs_key = "..."                              # or set EXPLABS_API_KEY (docker-compose.yml does not pass it on)
+# openrouter_key = "..."                         # or set OPENROUTER_API_KEY (docker-compose.yml does not pass it on); for provider = "openrouter"
+# provider = "openrouter"                        # explabs (default) | openrouter; for servers without their own provider
 model = "deepseek-v4.1-flash-uncensored"
 embedding_model = "text-embedding-3-small"
 embedding_base_url = "https://api.openai.com/v1" # optional: embeddings straight from OpenAI
@@ -238,7 +240,7 @@ Each active Discord channel has its own goroutine. When a message arrives, the b
 | `tools` | Tool registry and implementations |
 | `web` | Embedded web UI and its REST API |
 
-Chat, vision and embeddings go through the [Experiential Labs](https://platform.experientiallabs.ai) gateway by default. An agent can use GLM or Fireworks for chat with `provider` and `model`.
+Chat, vision and embeddings go through the [Experiential Labs](https://platform.experientiallabs.ai) gateway by default, or through [OpenRouter](https://openrouter.ai) with `provider = "openrouter"` under `[llm]`. An agent can use another provider for chat with its own `provider` (`explabs`, `openrouter`, `glm`, `fireworks`) and `model`.
 
 [`docs/behavior.md`](docs/behavior.md) describes behavior that is hard to see from the code.
 
@@ -246,7 +248,7 @@ Chat, vision and embeddings go through the [Experiential Labs](https://platform.
 
 Memories are scoped to a server, and servers never share them. Each person's direct messages have their own scope, `DM:<user_id>`.
 
-Search combines cosine similarity of embeddings with SQLite FTS5 keyword search and merges both lists with Reciprocal Rank Fusion. When the embedding takes longer than 5 seconds, only the keyword search runs.
+Search combines cosine similarity of embeddings with SQLite FTS5 keyword search and merges both lists with Reciprocal Rank Fusion. When the embedding takes longer than 5 seconds, only the keyword search runs. An answer gets the memories that fit the message plus a few about its author and the people tagged in it, at most `memory_recall_limit` under `[agent]` (default 8).
 
 A forgotten memory is hidden from search but stays in the database.
 
@@ -271,8 +273,8 @@ All data is in the folder of `memory.db_path`:
 | `react` | Add an emoji reaction, Unicode or the server's custom emoji |
 | `web_search` | Search the web with Brave or GLM; needs `llm.glm_key`, or `provider = "brave"` with a key |
 | `web_fetch` | Read one public web page; available together with `web_search` |
-| `generate_image` | Generate an image, or edit attached and replied-to images; needs a fal.ai key |
-| `visual_memory_save`, `visual_memory_recall` | Save and find reference images for `generate_image`; needs a fal.ai key |
+| `generate_image` | Generate up to 3 images per turn, or edit attached, replied-to and recent images; needs a fal.ai key |
+| `visual_memory_save`, `visual_memory_recall` | Save attached, replied-to or recent images as references and find them for `generate_image`; needs a fal.ai key |
 | `search_messages` | Search the channel's whole history by author, mentioned person, time, content or attachment type (servers only) |
 | `create_poll` | Post a Discord poll with 2-10 answers (servers only) |
 | `schedule_task`, `list_tasks`, `cancel_task` | Create, list and cancel one-off or recurring tasks |

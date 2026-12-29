@@ -234,7 +234,7 @@ func (s *Store) ListVisual(ctx context.Context, opts VisualListOptions) ([]Visua
 
 // RecallVisual returns the visual memories that match query, best match first,
 // at most topN of them. A memory matches when it contains the whole query, when
-// the query names its label, or when it contains any keyword of the query.
+// the query names its label or its user, or when it contains any keyword of the query.
 func (s *Store) RecallVisual(ctx context.Context, query, serverID string, topN int) ([]VisualMemoryRow, error) {
 	if topN == 0 {
 		topN = maxVisualMemoriesPerLabel
@@ -256,8 +256,9 @@ func (s *Store) RecallVisual(ctx context.Context, query, serverID string, topN i
 				scores[row.ID]++
 			}
 		}
-		label := wordList(row.NormalizedLabel)
-		named := label != "" && strings.Contains(queryWords, label)
+		named := slices.ContainsFunc([]string{row.NormalizedLabel, row.UserID}, func(name string) bool {
+			return wordList(name) != "" && strings.Contains(queryWords, wordList(name))
+		})
 		if named || strings.Contains(row.NormalizedLabel, phrase) || strings.Contains(description, phrase) {
 			scores[row.ID] += len(keywords) + 1
 		}

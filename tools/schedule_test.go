@@ -51,8 +51,8 @@ func TestScheduleToolsValidationAndServerScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			result, err := reg.Dispatch(ctx, "schedule_task", args)
-			if err != nil || !strings.Contains(result, tc.want) {
-				t.Fatalf("result %q, %v; want %q", result, err, tc.want)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("result %q, %v; want error %q", result, err, tc.want)
 			}
 		})
 	}
@@ -73,7 +73,7 @@ func TestScheduleToolsValidationAndServerScope(t *testing.T) {
 		}
 	}
 	result, err := reg.Dispatch(ctx, "schedule_task", []byte(fmt.Sprintf(`{"prompt":"21st","at":%q}`, future)))
-	if err != nil || !strings.Contains(result, "maximum 20") {
+	if err == nil || !strings.Contains(err.Error(), "maximum 20") {
 		t.Fatalf("limit: %q, %v", result, err)
 	}
 	listed, err := store.List(ctx, "server1")
@@ -90,7 +90,7 @@ func TestScheduleToolsValidationAndServerScope(t *testing.T) {
 	other := tools.NewRegistry()
 	tools.RegisterScheduleTools(other, store, "server2", "channel2", "user2")
 	result, err = other.Dispatch(ctx, "cancel_task", []byte(fmt.Sprintf(`{"task_id":%d}`, listed[0].ID)))
-	if err != nil || !strings.Contains(result, "not found") {
+	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("cross-server cancel: %q, %v", result, err)
 	}
 	result, err = other.Dispatch(ctx, "list_tasks", []byte(`{}`))
@@ -108,5 +108,37 @@ func TestScheduleToolsValidationAndServerScope(t *testing.T) {
 	result, err = reg.Dispatch(ctx, "schedule_task", []byte(fmt.Sprintf(`{"prompt":"replacement","at":%q}`, future)))
 	if err != nil || !strings.Contains(result, "Next run:") {
 		t.Fatalf("replacement: %q, %v", result, err)
+	}
+}
+
+func TestListTasksHidesTextOfOtherChannels(t *testing.T) {
+	store, err := schedule.Open(filepath.Join(t.TempDir(), "schedule.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for channelID, prompt := range map[string]string{"10": "water the plants " + strings.Repeat("ž", 500), "20": "plan the surprise party"} {
+		if _, err := store.Create(context.Background(), "server", channelID, "7", prompt, "", "0 9 * * *"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := tools.NewRegistry()
+	tools.RegisterTaskManagementTools(reg, store, "server", "10")
+
+	result, err := reg.Dispatch(context.Background(), "list_tasks", json.RawMessage(`{}`))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"created by <@7>", "water the plants", "runs in <#20>"} {
+		if !strings.Contains(result, want) {
+			t.Errorf("list %q lacks %q", result, want)
+		}
+	}
+	if strings.Contains(result, "surprise") {
+		t.Errorf("list shows the text of another channel's task: %q", result)
+	}
+	if n := strings.Count(result, "ž"); n >= 200 {
+		t.Errorf("list shows %d characters of a long text", n)
 	}
 }

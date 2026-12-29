@@ -5,22 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"unicode/utf16"
 
+	"github.com/tomasmach/vespra/memory"
 	"github.com/tomasmach/vespra/tools"
 )
 
 func TestDispatchUnknownToolReturnsGuidance(t *testing.T) {
 	r := tools.NewRegistry()
-	result, err := r.Dispatch(context.Background(), "nonexistent_tool", json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatalf("Dispatch() on unknown tool should not return an error, got: %v", err)
-	}
-	if !strings.Contains(result, "not available") {
-		t.Errorf("result should contain %q, got: %q", "not available", result)
+	_, err := r.Dispatch(context.Background(), "nonexistent_tool", json.RawMessage(`{}`))
+	if err == nil || !strings.Contains(err.Error(), "not available") {
+		t.Errorf("error = %v, want one with %q", err, "not available")
 	}
 }
 
@@ -69,6 +65,39 @@ func TestMemorySaveStoresWhatRecallFinds(t *testing.T) {
 		if row.Importance < 0 || row.Importance > 1 {
 			t.Errorf("%q has importance %v", row.Content, row.Importance)
 		}
+	}
+
+	if _, err := r.Dispatch(ctx, "memory_save", json.RawMessage(`{"content":"Petr has a boat","user_id":"Petr"}`)); err != nil {
+		t.Fatal(err)
+	}
+	named, _, err := store.List(ctx, memory.ListOptions{ServerID: "server", Query: "boat"})
+	if err != nil || len(named) != 1 || named[0].UserID != "" {
+		t.Errorf("memory saved with a name instead of an ID = %+v, %v, want it without a user", named, err)
+	}
+}
+
+func TestMemoryForgetTakesTheIDFromRecall(t *testing.T) {
+	ctx := context.Background()
+	noop := func(string) error { return nil }
+	r := tools.NewDefaultRegistry(newToolTestStore(t), "server", 0, 8, noop, noop, nil, nil, 2)
+	dispatch := func(name, args string) string {
+		t.Helper()
+		result, err := r.Dispatch(ctx, name, json.RawMessage(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	dispatch("memory_save", `{"content":"Petr wants to be called captain","user_id":"555"}`)
+
+	found := dispatch("memory_recall", `{"query":"captain"}`)
+	id, rest, _ := strings.Cut(strings.TrimPrefix(found, "["), "] ")
+	if rest != "(<@555>) Petr wants to be called captain\n" {
+		t.Fatalf("memory_recall = %q", found)
+	}
+	dispatch("memory_forget", fmt.Sprintf(`{"memory_id":%q}`, id))
+	if after := dispatch("memory_recall", `{"query":"captain"}`); after != "No memories found." {
+		t.Errorf("memory_recall after memory_forget = %q", after)
 	}
 }
 
@@ -138,7 +167,7 @@ func TestReplyToolRetrySendsOnlyTheMissingParts(t *testing.T) {
 				sent = append(sent, part)
 				return nil
 			}
-			r := tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, 3)
+			r := tools.NewDefaultRegistry(nil, "", 0, 0, send, nil, nil, nil, 3)
 			for i, text := range []string{content, retry, retry} {
 				args, _ := json.Marshal(map[string]string{"content": text})
 				_, err := r.Dispatch(context.Background(), "reply", args)
@@ -158,7 +187,7 @@ func TestReplyToolRetrySendsOnlyTheMissingParts(t *testing.T) {
 
 func TestReplyToolLimitsRepliesPerTurn(t *testing.T) {
 	type call struct {
-		fetchedBefore bool
+		resultsBefore bool
 		content       string
 		wantResult    string
 		wantSent      int // messages sent so far in the turn
@@ -168,10 +197,11 @@ func TestReplyToolLimitsRepliesPerTurn(t *testing.T) {
 		alreadySent = "Reply already sent in this turn. Do not send another reply."
 	)
 	for name, calls := range map[string][]call{
-		"third reply is over the limit": {
+		"fourth reply is over the limit": {
 			{false, "hello", replied, 1},
-			{true, "the real answer", replied, 2},
-			{false, "too many", "Reply limit reached for this turn.", 2},
+			{true, "still looking", replied, 2},
+			{true, "the real answer", replied, 3},
+			{true, "too many", "Not posted, reply limit reached. Write your answer as plain text without a tool call.", 3},
 		},
 		"exact duplicate is not sent": {
 			{false, "weather is nice", replied, 1},
@@ -182,7 +212,7 @@ func TestReplyToolLimitsRepliesPerTurn(t *testing.T) {
 			{false, "The meniscus was treated in the same operation.", replied, 1},
 			{false, "They treated the meniscus in the same operation.", alreadySent, 1},
 		},
-		"web_fetch before the first reply does not unlock a second": {
+		"results before the first reply does not unlock a second": {
 			{true, "The page says the shop opens at 9.", replied, 1},
 			{false, "According to the page, the shop opens at 9.", alreadySent, 1},
 		},
@@ -192,8 +222,8 @@ func TestReplyToolLimitsRepliesPerTurn(t *testing.T) {
 			send := func(string) error { sent++; return nil }
 			r := tools.NewDefaultRegistry(nil, "", 0, 0, send, func(string) error { return nil }, nil, nil, 2)
 			for _, c := range calls {
-				if c.fetchedBefore {
-					r.WebFetchCalled = true
+				if c.resultsBefore {
+					r.NewResults = true
 				}
 				args, _ := json.Marshal(map[string]string{"content": c.content})
 				result, err := r.Dispatch(context.Background(), "reply", args)
@@ -226,7 +256,7 @@ func TestReplyToolSendsMentionOnlyRepliesButDropsStageDirections(t *testing.T) {
 	} {
 		var sent []string
 		send := func(c string) error { sent = append(sent, c); return nil }
-		r := tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, 2)
+		r := tools.NewDefaultRegistry(nil, "", 0, 0, send, nil, nil, nil, 2)
 		args, _ := json.Marshal(map[string]string{"content": content})
 		if _, err := r.Dispatch(context.Background(), "reply", args); err != nil {
 			t.Fatal(err)
@@ -234,104 +264,6 @@ func TestReplyToolSendsMentionOnlyRepliesButDropsStageDirections(t *testing.T) {
 		if got := len(sent) == 1; got != wantSent {
 			t.Errorf("reply %q sent = %v, want %v", content, got, wantSent)
 		}
-	}
-}
-
-func newSearchDeps(searchRunning *atomic.Bool) *tools.WebSearchDeps {
-	return &tools.WebSearchDeps{
-		DeliverResult:  func(string) {},
-		Ctx:            context.Background(),
-		SearchWg:       &sync.WaitGroup{},
-		SearchRunning:  searchRunning,
-		TimeoutSeconds: 5,
-	}
-}
-
-func TestWebSearchCalledFlagSetOnSuccessfulCAS(t *testing.T) {
-	var searchRunning atomic.Bool
-
-	// A cancelled context stops the Brave request before it reaches the network.
-	cancelledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	deps := newSearchDeps(&searchRunning)
-	deps.Ctx = cancelledCtx
-	deps.SearchProvider = "brave"
-	deps.SearchAPIKey = "test-key"
-
-	send := func(content string) error { return nil }
-	react := func(emoji string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, deps, nil, 2)
-
-	if r.WebSearchCalled {
-		t.Fatal("WebSearchCalled should be false before any tool call")
-	}
-
-	result, err := r.Dispatch(context.Background(), "web_search", json.RawMessage(`{"query":"test query"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() returned unexpected error: %v", err)
-	}
-	if !strings.Contains(result, "Web search started") {
-		t.Errorf("unexpected result from successful web_search: %q", result)
-	}
-
-	if _, err := r.Dispatch(context.Background(), "reply", json.RawMessage(`{"content":"Searching..."}`)); err != nil {
-		t.Fatalf("reply Dispatch() error: %v", err)
-	}
-	if !r.WebSearchCalled {
-		t.Error("WebSearchCalled should stay true after a successful web_search call")
-	}
-
-	deps.SearchWg.Wait()
-}
-
-func TestWebSearchCalledFlagNotSetWhenAlreadyRunning(t *testing.T) {
-	var searchRunning atomic.Bool
-	searchRunning.Store(true)
-
-	deps := newSearchDeps(&searchRunning)
-
-	send := func(content string) error { return nil }
-	react := func(emoji string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, deps, nil, 2)
-
-	result, err := r.Dispatch(context.Background(), "web_search", json.RawMessage(`{"query":"concurrent query"}`))
-	if err != nil {
-		t.Fatalf("Dispatch() returned unexpected error: %v", err)
-	}
-	if !strings.Contains(result, "already running") {
-		t.Errorf("expected 'already running' message, got %q", result)
-	}
-
-	if r.WebSearchCalled {
-		t.Error("WebSearchCalled should be false when CAS fails (search already running)")
-	}
-
-	if !searchRunning.Load() {
-		t.Error("SearchRunning should still be true after CAS failure")
-	}
-}
-
-func TestWebSearchCalledFlagEmptyQueryReturnsEarly(t *testing.T) {
-	var searchRunning atomic.Bool
-	deps := newSearchDeps(&searchRunning)
-
-	send := func(content string) error { return nil }
-	react := func(emoji string) error { return nil }
-	r := tools.NewDefaultRegistry(nil, "", 0, 0, send, react, deps, nil, 2)
-
-	result, err := r.Dispatch(context.Background(), "web_search", json.RawMessage(`{"query":""}`))
-	if err != nil {
-		t.Fatalf("Dispatch() returned unexpected error: %v", err)
-	}
-	if !strings.Contains(result, "query is required") {
-		t.Errorf("expected 'query is required' message, got %q", result)
-	}
-	if r.WebSearchCalled {
-		t.Error("WebSearchCalled should be false when query is empty")
-	}
-	if searchRunning.Load() {
-		t.Error("SearchRunning should not be set when query is empty")
 	}
 }
 

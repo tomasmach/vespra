@@ -1,5 +1,5 @@
-// Package llm provides an HTTP client for the Experiential Labs gateway (OpenAI
-// Chat Completions API) for chat completions and embeddings.
+// Package llm provides an HTTP client for the Experiential Labs gateway and
+// OpenRouter (OpenAI Chat Completions API) for chat completions and embeddings.
 package llm
 
 import (
@@ -30,6 +30,7 @@ type Message struct {
 	ToolCallID   string        `json:"tool_call_id,omitempty"`
 	ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
 	Refusal      string        `json:"-"` // set only on API responses; never sent back
+	FixedLen     int           `json:"-"` // bytes at the start of a system message's Content that stay the same between turns
 	MediaNote    *MediaNote    `json:"-"`
 }
 
@@ -89,6 +90,14 @@ type ContentPart struct {
 	Text     string    `json:"text,omitempty"`
 	ImageURL *ImageURL `json:"image_url,omitempty"`
 	VideoURL *VideoURL `json:"video_url,omitempty"`
+
+	CacheControl *CacheControl `json:"cache_control,omitempty"`
+}
+
+// CacheControl on a text part asks the provider to cache the request up to the
+// end of that part.
+type CacheControl struct {
+	Type string `json:"type"`
 }
 
 // ImageURL holds the URL for an image content part. SourceURL is where the
@@ -137,7 +146,8 @@ type ChatResponse struct {
 type Usage struct {
 	PromptTokens        int `json:"prompt_tokens"`
 	PromptTokensDetails struct {
-		CachedTokens int `json:"cached_tokens"`
+		CachedTokens     int `json:"cached_tokens"`
+		CacheWriteTokens int `json:"cache_write_tokens"`
 	} `json:"prompt_tokens_details"`
 	CompletionTokens        int `json:"completion_tokens"`
 	CompletionTokensDetails struct {
@@ -181,6 +191,7 @@ func (c Choice) LogAttrs() []any {
 		"error", string(c.Error),
 		"prompt_tokens", c.Usage.PromptTokens,
 		"cached_tokens", c.Usage.PromptTokensDetails.CachedTokens,
+		"cache_write_tokens", c.Usage.PromptTokensDetails.CacheWriteTokens,
 		"completion_tokens", c.Usage.CompletionTokens,
 		"reasoning_tokens", c.Usage.CompletionTokensDetails.ReasoningTokens,
 	}
@@ -189,7 +200,7 @@ func (c Choice) LogAttrs() []any {
 // ChatOptions allows per-request provider and model overrides.
 // A nil pointer or zero value means "use global defaults".
 type ChatOptions struct {
-	Provider   string            // "explabs" | "glm" | "fireworks" | "" (use global)
+	Provider   string            // "explabs" | "openrouter" | "glm" | "fireworks" | "" (use global)
 	Model      string            // override model name; "" = use global
 	ExtraTools []json.RawMessage // raw tool objects sent instead of the function tools (e.g. GLM native tools)
 	MaxTokens  int               // max_tokens cap for this request; 0 means no cap
@@ -198,12 +209,16 @@ type ChatOptions struct {
 	ReasoningEffort string
 }
 
-const explabsBaseURL = "https://api.experientiallabs.ai/api/v1"
+const (
+	explabsBaseURL    = "https://api.experientiallabs.ai/api/v1"
+	openRouterBaseURL = "https://openrouter.ai/api/v1"
+)
 
 type Client struct {
 	cfgStore       *config.Store
 	httpClient     *http.Client
 	explabsBaseURL string // for testing: overrides explabsBaseURL
+	openRouterURL  string // for testing: overrides openRouterBaseURL
 
 	mu         sync.Mutex
 	imageInput map[string]*imageInputLookup // keyed by API base and model
@@ -229,10 +244,6 @@ func newHTTPClient() *http.Client {
 	return &http.Client{Transport: transport}
 }
 
-func (c *Client) apiBase() string {
-	return cmp.Or(c.cfgStore.Get().LLM.BaseURL, explabsBaseURL)
-}
-
 // route is the endpoint, key and model a chat request goes to.
 type route struct {
 	apiBase string
@@ -240,17 +251,31 @@ type route struct {
 	model   string
 }
 
+// defaultRoute is where requests go that name no provider of their own.
+func (c *Client) defaultRoute() route {
+	cfg := c.cfgStore.Get().LLM
+	if cfg.Provider == "openrouter" {
+		return route{apiBase: cmp.Or(c.openRouterURL, openRouterBaseURL), apiKey: cfg.OpenRouterKey}
+	}
+	return route{apiBase: cmp.Or(cfg.BaseURL, explabsBaseURL), apiKey: cfg.ExplabsKey}
+}
+
 // mainRoute resolves where a main chat request goes, applying the per-request
 // provider and model overrides in opts.
 func (c *Client) mainRoute(opts *ChatOptions) route {
 	cfg := c.cfgStore.Get().LLM
-	r := route{apiBase: c.apiBase(), apiKey: cfg.ExplabsKey, model: cfg.Model}
+	r := c.defaultRoute()
+	r.model = cfg.Model
 	if opts == nil {
 		return r
 	}
 	switch opts.Provider {
 	case "explabs":
 		r.apiBase = cmp.Or(c.explabsBaseURL, explabsBaseURL)
+		r.apiKey = cfg.ExplabsKey
+	case "openrouter":
+		r.apiBase = cmp.Or(c.openRouterURL, openRouterBaseURL)
+		r.apiKey = cfg.OpenRouterKey
 	case "glm":
 		r.apiBase = cfg.GLMBaseURL
 		r.apiKey = cfg.GLMKey
@@ -270,11 +295,12 @@ func (c *Client) mainRoute(opts *ChatOptions) route {
 }
 
 // visionRoute resolves where requests for the configured vision model go: the
-// gateway endpoint and key by default, or VisionBaseURL, which uses the GLM
+// default provider's endpoint and key, or VisionBaseURL, which uses the GLM
 // key when it matches the GLM base.
 func (c *Client) visionRoute() route {
 	cfg := c.cfgStore.Get().LLM
-	r := route{apiBase: c.apiBase(), apiKey: cfg.ExplabsKey, model: cfg.VisionModel}
+	r := c.defaultRoute()
+	r.model = cfg.VisionModel
 	if cfg.VisionBaseURL != "" {
 		r.apiBase = cfg.VisionBaseURL
 		if cfg.VisionBaseURL == cfg.GLMBaseURL {
@@ -455,9 +481,13 @@ func (e *refusedError) maybeForContent() bool {
 // A provider can report a passing failure inside a successful response or drop
 // the connection in the middle of it. post cannot see either, so such a request
 // is sent once more.
-// vision marks a request to the vision model, which gets no reasoning effort.
+// vision marks a request to the vision model, which gets no reasoning effort
+// and no cache breakpoints, because no later request starts the same way.
 func (c *Client) complete(ctx context.Context, r route, messages []Message, tools []ToolDefinition, opts *ChatOptions, vision bool) (Choice, error) {
 	cfg := c.cfgStore.Get().LLM
+	if strings.Contains(r.model, "claude") && !vision {
+		messages = withCacheBreakpoints(messages)
+	}
 	body := map[string]any{
 		"model":    r.model,
 		"messages": messages,
@@ -496,6 +526,38 @@ func (c *Client) complete(ctx context.Context, r route, messages []Message, tool
 		err = fmt.Errorf("provider error: %.512s", choice.Error)
 	}
 	return choice, err
+}
+
+// withCacheBreakpoints returns a copy of messages that asks for two cached
+// prefixes, because Claude caches only what a request marks: the instructions
+// that stay the same between turns, and everything up to the last text for the
+// next step of this turn. The marks go on text parts, the only kind OpenRouter
+// documents them for.
+func withCacheBreakpoints(messages []Message) []Message {
+	if len(messages) == 0 {
+		return messages
+	}
+	mark := &CacheControl{Type: "ephemeral"}
+	out := slices.Clone(messages)
+	if first := &out[0]; first.FixedLen > 0 && first.FixedLen <= len(first.Content) {
+		parts := []ContentPart{{Type: "text", Text: first.Content[:first.FixedLen], CacheControl: mark}}
+		if rest := first.Content[first.FixedLen:]; rest != "" {
+			parts = append(parts, ContentPart{Type: "text", Text: rest})
+		}
+		first.ContentParts = parts
+	}
+	last := &out[len(out)-1]
+	if len(last.ContentParts) == 0 && last.Content != "" {
+		last.ContentParts = []ContentPart{{Type: "text", Text: last.Content}}
+	}
+	last.ContentParts = slices.Clone(last.ContentParts)
+	for i := len(last.ContentParts) - 1; i >= 0; i-- {
+		if last.ContentParts[i].Text != "" {
+			last.ContentParts[i].CacheControl = mark
+			break
+		}
+	}
+	return out
 }
 
 var (
@@ -569,8 +631,9 @@ func (c *Client) Embed(ctx context.Context, text string) ([]float32, error) {
 		"input": text,
 	}
 
-	base := cmp.Or(cfg.EmbeddingBaseURL, c.apiBase())
-	respBody, err := c.post(ctx, base+"/embeddings", cmp.Or(cfg.EmbeddingKey, cfg.ExplabsKey), body, 0)
+	r := c.defaultRoute()
+	base := cmp.Or(cfg.EmbeddingBaseURL, r.apiBase)
+	respBody, err := c.post(ctx, base+"/embeddings", cmp.Or(cfg.EmbeddingKey, r.apiKey), body, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -752,6 +815,7 @@ func withoutRepeatedPrompt(logged string, body any) string {
 	}
 	short := messages[0]
 	short.Content = fmt.Sprintf("[%d bytes, same as in the first request of this turn]", len(short.Content))
+	short.ContentParts = nil
 	promptJSON, err := json.Marshal(messages[0])
 	if err != nil {
 		return logged

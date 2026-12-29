@@ -51,7 +51,9 @@ type BotConfig struct {
 }
 
 type LLMConfig struct {
+	Provider              string `toml:"provider"` // "explabs" (default) | "openrouter"; for agents without their own, vision and embeddings
 	ExplabsKey            string `toml:"explabs_key" json:"-"`
+	OpenRouterKey         string `toml:"openrouter_key" json:"-"`
 	GLMKey                string `toml:"glm_key" json:"-"`
 	GLMBaseURL            string `toml:"glm_base_url" json:"-"`
 	FireworksKey          string `toml:"fireworks_key" json:"-"`
@@ -123,7 +125,7 @@ type AgentConfig struct {
 	DBPath       string           `toml:"db_path,omitempty" json:"db_path,omitempty"`
 	ResponseMode string           `toml:"response_mode,omitempty" json:"response_mode,omitempty"`
 	Language     string           `toml:"language,omitempty" json:"language,omitempty"`
-	Provider     string           `toml:"provider,omitempty" json:"provider,omitempty"` // "explabs" | "glm" | "fireworks" | "" (inherit global)
+	Provider     string           `toml:"provider,omitempty" json:"provider,omitempty"` // "explabs" | "openrouter" | "glm" | "fireworks" | "" (inherit global)
 	Model        string           `toml:"model,omitempty" json:"model,omitempty"`       // model name override; "" = use global
 	IgnoreUsers  []string         `toml:"ignore_users,omitempty" json:"ignore_users,omitempty"`
 	Channels     []ChannelConfig  `toml:"channels,omitempty" json:"channels,omitempty"`
@@ -195,6 +197,10 @@ func Load(path string) (*Config, error) {
 		cfg.LLM.ExplabsKey = v
 		slog.Info("explabs api key overridden by env var", "EXPLABS_API_KEY", "***")
 	}
+	if v := os.Getenv("OPENROUTER_API_KEY"); v != "" {
+		cfg.LLM.OpenRouterKey = v
+		slog.Info("openrouter api key overridden by env var", "OPENROUTER_API_KEY", "***")
+	}
 	if v := os.Getenv("EMBEDDING_API_KEY"); v != "" {
 		cfg.LLM.EmbeddingKey = v
 		slog.Info("embedding api key overridden by env var", "EMBEDDING_API_KEY", "***")
@@ -248,7 +254,7 @@ func Load(path string) (*Config, error) {
 		cfg.Agent.CoalesceMaxWaitMs = 5000
 	}
 	if cfg.Agent.MemoryRecallLimit <= 0 {
-		cfg.Agent.MemoryRecallLimit = 15
+		cfg.Agent.MemoryRecallLimit = 8
 	}
 	if cfg.Agent.MemoryDedupThreshold <= 0 {
 		cfg.Agent.MemoryDedupThreshold = 0.85
@@ -293,8 +299,17 @@ func Load(path string) (*Config, error) {
 	if cfg.Bot.Token == "" {
 		return nil, fmt.Errorf("bot.token is required")
 	}
-	if cfg.LLM.ExplabsKey == "" && cfg.LLM.GLMKey == "" && cfg.LLM.FireworksKey == "" {
-		return nil, fmt.Errorf("llm.explabs_key (or EXPLABS_API_KEY), llm.glm_key, or llm.fireworks_key is required")
+	switch cfg.LLM.Provider {
+	case "", "explabs":
+		if cfg.LLM.ExplabsKey == "" && cfg.LLM.GLMKey == "" && cfg.LLM.FireworksKey == "" {
+			return nil, fmt.Errorf("llm.explabs_key (or EXPLABS_API_KEY), llm.glm_key, llm.fireworks_key, or llm.provider = \"openrouter\" with llm.openrouter_key is required")
+		}
+	case "openrouter":
+		if cfg.LLM.OpenRouterKey == "" {
+			return nil, fmt.Errorf("llm.provider is openrouter but llm.openrouter_key (or OPENROUTER_API_KEY) is not configured")
+		}
+	default:
+		return nil, fmt.Errorf("llm.provider %q is invalid (must be explabs or openrouter)", cfg.LLM.Provider)
 	}
 
 	if !ValidModes[cfg.Response.DefaultMode] {
@@ -305,13 +320,13 @@ func Load(path string) (*Config, error) {
 	default:
 		return nil, fmt.Errorf("llm.reasoning_effort %q is invalid (must be none, minimal, low, medium, high, or xhigh)", cfg.LLM.ReasoningEffort)
 	}
-	// Agents saved while the bot still used OpenRouter.
+	// Agents saved while OpenRouter was the only gateway, on a bot that no longer has its key.
 	for i := range cfg.Agents {
-		if cfg.Agents[i].Provider == "openrouter" {
+		if cfg.Agents[i].Provider == "openrouter" && cfg.LLM.OpenRouterKey == "" {
 			cfg.Agents[i].Provider = "explabs"
 		}
 	}
-	validProviders := map[string]bool{"explabs": true, "glm": true, "fireworks": true}
+	validProviders := map[string]bool{"explabs": true, "openrouter": true, "glm": true, "fireworks": true}
 	for _, agent := range cfg.Agents {
 		if agent.ServerID == "" {
 			return nil, fmt.Errorf("agent %q: server_id is required", agent.ID)
@@ -320,7 +335,7 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("agent %s response_mode %q is invalid (must be smart, mention, all, or none)", agent.ID, agent.ResponseMode)
 		}
 		if agent.Provider != "" && !validProviders[agent.Provider] {
-			return nil, fmt.Errorf("agent %s provider %q is invalid (must be explabs, glm, or fireworks)", agent.ID, agent.Provider)
+			return nil, fmt.Errorf("agent %s provider %q is invalid (must be explabs, openrouter, glm, or fireworks)", agent.ID, agent.Provider)
 		}
 		if agent.Provider == "glm" && cfg.LLM.GLMKey == "" {
 			return nil, fmt.Errorf("agent %s uses provider %q but llm.glm_key is not configured", agent.ID, agent.Provider)
