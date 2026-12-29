@@ -45,6 +45,7 @@ type AgentResources struct {
 
 	emojiMu        sync.Mutex
 	emojis         []*discordgo.Emoji
+	emojiMeanings  map[string]memory.EmojiMeaning
 	emojiFetchedAt time.Time
 }
 
@@ -74,6 +75,8 @@ type Router struct {
 	stores           map[string]openStore // open memory stores by database path
 	wg               sync.WaitGroup
 	spamMap          map[string]*spamRecord // key: "serverID:userID", protected by mu
+	learningServer   string                 // whose emoji are being learned, ended by cancelLearning
+	cancelLearning   context.CancelFunc
 }
 
 type openStore struct {
@@ -442,6 +445,7 @@ func (res *AgentResources) sameForChannels(other *AgentResources) bool {
 // channel agent. The running ones get no more messages, finish what they have
 // and exit when idle. Must be called with r.mu held.
 func (r *Router) detachChannels(serverID string) {
+	r.stopLearning(serverID)
 	for channelID, a := range r.agents {
 		if a.serverID == serverID {
 			delete(r.agents, channelID)
@@ -462,6 +466,7 @@ func (r *Router) UnloadAgent(serverID string) {
 func (r *Router) RestartAgent(serverID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.stopLearning(serverID)
 	for channelID, a := range r.agents {
 		if a.serverID == serverID {
 			a.cancel()

@@ -173,6 +173,9 @@ func main() {
 		}
 	}()
 
+	if !*noDiscord {
+		router.StartEmojiLearning()
+	}
 	webServer.StartStatusPoller(ctx)
 	go func() {
 		if err := webServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
