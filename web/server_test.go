@@ -351,6 +351,7 @@ func TestUpdateAgentRejectsBadSettings(t *testing.T) {
 
 	callAPI(t, "PUT", ts.URL+"/api/agents/b", `{"server_id":"100"}`, http.StatusConflict)
 
+	callAPI(t, "PUT", ts.URL+"/api/agents/b", `{"server_id":"200","provider":"openrouter"}`, http.StatusBadRequest)
 	body := callAPI(t, "PUT", ts.URL+"/api/agents/b", `{"server_id":"200","provider":"glm"}`, http.StatusBadRequest)
 	if !strings.Contains(string(body), "glm_key is not configured") {
 		t.Errorf("error %q does not say what is wrong", body)
@@ -604,6 +605,7 @@ func TestAutoCreatedAgentUsesConfiguredProvider(t *testing.T) {
 		"fireworks_key=\"k\"":              "fireworks",
 		"glm_key=\"k\"\nfireworks_key=\"k\"\nmodel=\"accounts/fireworks/models/m\"": "fireworks",
 		"glm_key=\"k\"\nbase_url=\"http://127.0.0.1\"":                              "",
+		"glm_key=\"k\"\nopenrouter_key=\"k\"\nprovider=\"openrouter\"":              "",
 	} {
 		cfgPath := filepath.Join(t.TempDir(), "config.toml")
 		if err := os.WriteFile(cfgPath, []byte("[bot]\ntoken=\"x\"\n[llm]\n"+llmTOML+"\n"), 0o644); err != nil {

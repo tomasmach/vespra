@@ -131,6 +131,8 @@ soul_file = "~/.config/vespra/soul.md"           # personality for servers witho
 
 [llm]
 explabs_key = "..."                              # or set EXPLABS_API_KEY (docker-compose.yml does not pass it on)
+# openrouter_key = "..."                         # or set OPENROUTER_API_KEY; for provider = "openrouter"
+# provider = "openrouter"                        # explabs (default) | openrouter; for servers without their own provider
 model = "deepseek-v4.1-flash-uncensored"
 embedding_model = "text-embedding-3-small"
 embedding_base_url = "https://api.openai.com/v1" # optional: embeddings straight from OpenAI
@@ -238,7 +240,7 @@ Each active Discord channel has its own goroutine. When a message arrives, the b
 | `tools` | Tool registry and implementations |
 | `web` | Embedded web UI and its REST API |
 
-Chat, vision and embeddings go through the [Experiential Labs](https://platform.experientiallabs.ai) gateway by default. An agent can use GLM or Fireworks for chat with `provider` and `model`.
+Chat, vision and embeddings go through the [Experiential Labs](https://platform.experientiallabs.ai) gateway by default, or through [OpenRouter](https://openrouter.ai) with `provider = "openrouter"` under `[llm]`. An agent can use another provider for chat with its own `provider` (`explabs`, `openrouter`, `glm`, `fireworks`) and `model`.
 
 [`docs/behavior.md`](docs/behavior.md) describes behavior that is hard to see from the code.
 
