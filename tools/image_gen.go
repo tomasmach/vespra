@@ -30,7 +30,9 @@ type ImageGenDeps struct {
 	SendImage       SendImageFunc
 	SendText        SendFunc
 	ImageWg         *sync.WaitGroup
-	ImageRunning    *atomic.Bool
+	ImagesPending   *atomic.Int32   // images of the channel being made or waiting
+	LastImageDone   *chan struct{}  // closed when the channel's last requested image is finished; only for the goroutine that runs the turns
+	Stopping        <-chan struct{} // once closed, waiting images are not made
 	Ctx             context.Context
 	APIKey          string
 	Model           string
@@ -47,20 +49,17 @@ type ImageGenDeps struct {
 	SourceMessageID string
 }
 
-// imageGenTool generates the images of one turn, one after another.
+// imageGenTool generates the images of one turn after those the channel already waits for.
 type imageGenTool struct {
 	deps        *ImageGenDeps
-	imageCalled *bool
+	imageCalled *bool // set when an image starts at once, not when it has to wait
 
-	started  int
-	lastDone chan struct{} // closed when the last started image is finished
-
-	mu      sync.Mutex // guards pending and the ImageRunning change that goes with it
-	pending int
+	requested int
 }
 
 const (
 	maxImagesPerTurn       = 3
+	maxWaitingImages       = 5 // per channel, besides the one being made
 	maxImageEditSourceURLs = 14
 	maxGeneratedImageBytes = 20 << 20
 )
@@ -130,40 +129,48 @@ func (t *imageGenTool) Call(ctx context.Context, args json.RawMessage) (string, 
 		return "Image editing requires an attached or replied-to image, or image_numbers.", nil
 	}
 
-	if t.started == 0 && t.deps.ImageRunning.Load() {
-		return "An image generation is already running, please wait.", nil
-	}
-	if t.started == maxImagesPerTurn {
+	if t.requested == maxImagesPerTurn {
 		return fmt.Sprintf("Not started: at most %d images per turn.", maxImagesPerTurn), nil
 	}
+	pending := t.deps.ImagesPending.Load()
+	if pending > maxWaitingImages {
+		return fmt.Sprintf("Not started: %d images are already waiting in this channel, the most allowed. It has to be asked for again later.", maxWaitingImages), nil
+	}
+	mustWait := pending > 0
+	t.start(mustWait, func() { t.runGenerate(p.Prompt, aspectRatio, mode, sourceImageURLs) })
+	if mustWait {
+		// imageCalled stays as it is: it ends the turn, and the model has to say that the image waits.
+		return "Queued, not started yet: other images of this channel are made first. This one, or an error message, then appears in the channel by itself. Say that it waits its turn, and do not call this again for it.", nil
+	}
 	*t.imageCalled = true
-	t.start(func() { t.runGenerate(p.Prompt, aspectRatio, mode, sourceImageURLs) })
 	return "Started. The image, or an error message, appears in the channel later.", nil
 }
 
-// start runs generate in the background once the images started before it are finished.
-func (t *imageGenTool) start(generate func()) {
-	previous, done := t.lastDone, make(chan struct{})
-	t.lastDone = done
-	t.started++
-	t.addPending(1)
+// start runs generate in the background, with mustWait once the image requested before it is finished.
+func (t *imageGenTool) start(mustWait bool, generate func()) {
+	previous, done := *t.deps.LastImageDone, make(chan struct{})
+	*t.deps.LastImageDone = done
+	t.requested++
+	t.deps.ImagesPending.Add(1)
 	t.deps.ImageWg.Add(1)
 	go func() {
 		defer t.deps.ImageWg.Done()
-		defer t.addPending(-1)
+		defer t.deps.ImagesPending.Add(-1)
 		defer close(done)
-		if previous != nil {
-			<-previous
+		if mustWait {
+			select {
+			case <-previous:
+			case <-t.deps.Stopping: // the bot may exit before the image being made is finished
+			}
+			select {
+			case <-t.deps.Stopping:
+				t.notify("Failed to generate image: the bot is restarting.")
+				return
+			default:
+			}
 		}
 		generate()
 	}()
-}
-
-func (t *imageGenTool) addPending(n int) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.pending += n
-	t.deps.ImageRunning.Store(t.pending > 0)
 }
 
 // numberedImages returns the images whose labels have the given numbers.

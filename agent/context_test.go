@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -33,7 +34,7 @@ type contextTestServer struct {
 	mu              sync.Mutex
 	requests        [][]string // per chat request: the content of each message after the system prompt; content parts stay JSON
 	historyRequests int
-	sent            []string // text of each message the bot sent to Discord
+	sent            []string // text, or "file: " and the content of the file, of each message the bot sent to Discord
 	quoted          []string // IDs of the messages those reply to
 	reacted         []string // IDs of the messages the bot reacted to
 	postStatus      int      // HTTP status that refuses each message of the bot; 0 accepts them
@@ -101,6 +102,20 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages") && rec.postStatus != 0:
 			w.WriteHeader(rec.postStatus)
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/messages"):
+			if strings.HasPrefix(req.Header.Get("Content-Type"), "multipart/") {
+				file, _, err := req.FormFile("files[0]")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				image, err := io.ReadAll(file)
+				if err != nil {
+					t.Error(err)
+				}
+				rec.sent = append(rec.sent, "file: "+string(image))
+				fmt.Fprint(w, `{"id":"image"}`)
+				return
+			}
 			var message struct {
 				Content   string `json:"content"`
 				Reference *struct {
@@ -522,7 +537,7 @@ func TestScheduledTurnLeavesQueuedMessagesToTheirOwnTurn(t *testing.T) {
 func TestMessageAfterTheIdleTimeoutIsAnswered(t *testing.T) {
 	a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, `{"role":"assistant","content":"Ahoj."}`)
 	a.cfgStore.Get().Agent.CoalesceDisabled = true
-	a.imageRunning.Store(true)
+	a.imagesPending.Store(1)
 	stopped := make(chan struct{})
 	go func() {
 		a.run(context.Background(), context.Background())
@@ -530,7 +545,7 @@ func TestMessageAfterTheIdleTimeoutIsAnswered(t *testing.T) {
 	}()
 	time.Sleep(50 * time.Millisecond) // the test config has no idle timeout, so it expires at once
 	a.msgCh <- queuedMessage{MessageCreate: guildMsg("100", "u1", "roytak", "ahoj", time.Time{}), arrivedAt: time.Now()}
-	a.imageRunning.Store(false)
+	a.imagesPending.Store(0)
 	<-stopped
 
 	if len(rec.requests) != 1 {
@@ -1056,7 +1071,7 @@ func TestRecentImageIsUsedByItsNumber(t *testing.T) {
 	if got := last[len(last)-1]; !strings.Contains(got, "no recent image has number 1 now") {
 		t.Errorf("result of the old number = %q, want an error", got)
 	}
-	if a.imageRunning.Load() || len(a.postedCh) > 0 {
+	if a.imagesPending.Load() > 0 || len(a.postedCh) > 0 {
 		t.Error("an image was started for an old number")
 	}
 	if n := downloads.requests.Load(); n != 2 {
@@ -1117,6 +1132,47 @@ func TestFailedImageTextReachesTheNextTurn(t *testing.T) {
 	}
 	if len(rec.requests) != 2 || !strings.Contains(strings.Join(rec.requests[1], "\n"), failure) {
 		t.Errorf("second turn got %q, want %q in it", rec.requests, failure)
+	}
+}
+
+// The reported case: the second person was told to wait and never got the image.
+func TestImageAskedForDuringAnotherOneIsMadeAfterIt(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
+		toolStep("Kreslím psa.", "generate_image", `{"prompt":"dog"}`),
+		toolStep("Kreslím kočku.", "generate_image", `{"prompt":"cat"}`), textStep("Kočka je na řadě po psovi."))
+	a.cfgStore.Get().Tools.Image.APIKey = "fake"
+	a.cfgStore.Get().Tools.Image.TimeoutSeconds = 5
+	a.ctx = context.Background()
+	secondTurnOver := make(chan struct{})
+	fal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, strings.TrimPrefix(r.URL.Path, "/"))
+			return
+		}
+		<-secondTurnOver
+		var body struct{ Prompt string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprintf(w, `{"images":[{"url":"https://fal.media/%s"}]}`, body.Prompt)
+	}))
+	defer fal.Close()
+	http.DefaultClient.Transport = scheduledTaskTransport{baseURL: fal.URL}
+	defer func() { http.DefaultClient.Transport = nil }()
+
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("101", "u1", "roytak", "<@bot> nakresli psa", time.Time{})})
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("102", "u2", "jacky32", "<@bot> nakresli kočku", time.Time{})})
+	if !a.hasWork() {
+		t.Error("the agent may go idle while an image is waiting")
+	}
+	close(secondTurnOver)
+	a.imageWg.Wait()
+
+	if want := []string{"Kreslím psa.", "Kočka je na řadě po psovi.", "file: dog", "file: cat"}; !slices.Equal(rec.sent, want) {
+		t.Errorf("sent %q, want %q", rec.sent, want)
+	}
+	if len(rec.requests) != 3 || !strings.Contains(strings.Join(rec.requests[2], "\n"), "Queued, not started yet") {
+		t.Errorf("model got %q, want it to hear that the second image waits", rec.requests)
 	}
 }
 
