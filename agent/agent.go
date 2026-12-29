@@ -1507,7 +1507,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	content := fmt.Sprintf("[Scheduled task created by <@%s>, scheduled for %s]\n%s", task.UserID, when, task.Prompt)
 	memories := a.recallMemories(ctx, cfg, task.UserID, task.Prompt)
 	systemPrompt := a.buildSystemPrompt(cfg, mode, a.channelID, memories, botName, true)
-	systemPrompt += fmt.Sprintf("\n\nCarry out this scheduled task now. You MUST post a text reply in this channel using the reply tool. If the task is for the person who created it, mention them as <@%s> so Discord notifies them.", task.UserID)
+	systemPrompt += fmt.Sprintf("\n\nCarry out this scheduled task now and post the result here with the `reply` tool. If it is for the person who created it, notify them with <@%s>.", task.UserID)
 	guild := !strings.HasPrefix(a.serverID, "DM:")
 	if guild {
 		systemPrompt += " For a recap or a look back at earlier messages, search the channel history with search_messages before replying."
@@ -1650,7 +1650,7 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 	now := time.Now()
 	fmt.Fprintf(&sb, "Current date and time: %s.\n\n", now.Format("Monday, January 2, 2006 15:04 MST (UTC-07:00)"))
 	sb.WriteString(a.soulText)
-	sb.WriteString("\n\nMessages name each person with their mention tag, like `Name (<@123>)`. Write a tag like `<@123>` only when you want to notify that person; otherwise use their name. A plain @Name notifies nobody.")
+	sb.WriteString("\n\nMessages show people as `Name (<@123>)`. Use the name. Write the tag `<@123>` only to notify someone, not for the person you answer. A plain @Name notifies nobody.")
 	if len(memories) > 0 {
 		sb.WriteString("\n\n## Relevant Memories\n")
 		for _, m := range memories {
@@ -1698,7 +1698,7 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 		if addressed {
 			sb.WriteString("\n\nYou are in smart mode but the user directly mentioned or replied to you — you MUST respond using the `reply` or `react` tools. Prefer `reply` — only use `react` alone when a reaction is clearly more appropriate than words.")
 		} else {
-			sb.WriteString("\n\nYou are in smart mode. Decide whether to respond:\n- RESPOND (via `reply` or `react` tools) when: someone asks a question to the channel, continues a conversation with you, mentions your name, shares something interesting or relevant to you\n- STAY SILENT (produce no output at all) when: people are clearly talking to each other, the message is not directed at you, it's a side conversation you're not part of\nUse `react` sparingly — only when the message genuinely resonates, is funny, or deserves acknowledgment. Do not react to most messages; silence is the default.\nDo NOT write meta-commentary about why you are staying silent.")
+			sb.WriteString("\n\nYou are in smart mode. Decide whether to respond:\n- RESPOND (via the `reply` or `react` tool) when someone asks the channel a question, continues a conversation with you, mentions your name or shares something relevant to you.\n- STAY SILENT (no output at all, not even a reason) when people are talking to each other. Silence is the default.\nUse `react` sparingly.")
 		}
 	}
 	return sb.String()
@@ -1711,11 +1711,9 @@ const channelContextPrompt = `
 
 ## Reading the channel
 
-The messages before the last one are this channel's recent conversation, oldest first. People's messages start with the time they were sent. People wrote most of them to each other, not to you. The assistant messages are yours.
+The earlier messages are this channel's recent conversation, oldest first. People's messages start with the time they were sent, and people wrote most of them to each other. The assistant messages are yours.
 
-The last message is the one you answer. Read it as the next line of that conversation. A short or vague message ("how much?", "and why?", "explain it to him") continues what people were just talking about, so work out from the messages before it what it refers to, including messages written by other people, and answer that. When someone repeats or passes on another person's question to you, answer that question. Ask what someone means only when the conversation gives no clue.
-
-Answer only the last message. Do not reply to, revisit, or correct older messages on your own. A long gap before the last message usually means the older topic is over.`
+Answer only the last message. Read it as the next line of that conversation. A short or vague one ("and why?", "explain it to him") refers to what people were just talking about, so find it above, also in other people's messages. When someone passes on another person's question, answer that question. Ask what they mean only when the conversation gives no clue. A lone "?" after your message means they did not understand you, so explain it plainly. Do not return to older messages on your own. A long gap usually means the older topic is over.`
 
 const (
 	maxPromptEmoji       = 50
