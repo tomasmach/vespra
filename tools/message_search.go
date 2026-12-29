@@ -45,13 +45,15 @@ type searchMessagesTool struct {
 	channelID string
 	session   *discordgo.Session
 	mentions  []*discordgo.User
+	readRunes int // returned by readChannel in this turn
 }
 
 func (t *searchMessagesTool) Name() string { return ToolNameSearchMessages }
 func (t *searchMessagesTool) Description() string {
 	return "Search the whole history of this channel, including messages far older than this conversation. " +
 		"Use it when someone asks what was said, who said something, or when. Filters combine. " +
-		"Times are local; for a single day set after to that day and before to the next day. Returns up to 25 matches, or 100 without content, newest first."
+		"Times are local; for a single day set after to that day and before to the next day. Returns up to 25 matches, or 100 without content, newest first. " +
+		"With no filter but after (and before) it returns everything written in that time, oldest first: use that for a recap."
 }
 func (t *searchMessagesTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{` +
@@ -79,6 +81,21 @@ func (t *searchMessagesTool) Call(ctx context.Context, args json.RawMessage) (st
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", err
 	}
+	var afterID, beforeID int64
+	var err error
+	if p.After != "" {
+		if afterID, err = snowflakeAt(p.After); err != nil {
+			return "", err
+		}
+	}
+	if p.Before != "" {
+		if beforeID, err = snowflakeAt(p.Before); err != nil {
+			return "", err
+		}
+	}
+	if p.After != "" && cmp.Or(p.Content, p.Author, p.Mentions, p.Has) == "" && p.Offset <= 0 {
+		return t.readChannel(ctx, afterID, beforeID)
+	}
 	// Only this channel is searched, and everyone here can read it, so age-restricted channels are fine.
 	query := url.Values{"channel_id": {t.channelID}, "include_nsfw": {"true"}}
 	if p.Content != "" {
@@ -96,19 +113,11 @@ func (t *searchMessagesTool) Call(ctx context.Context, args json.RawMessage) (st
 		query.Set(param, userID)
 	}
 	if p.After != "" {
-		id, err := snowflakeAt(p.After)
-		if err != nil {
-			return "", err
-		}
 		// min_id is exclusive, so start one below the first ID of that time.
-		query.Set("min_id", strconv.FormatInt(id-1, 10))
+		query.Set("min_id", strconv.FormatInt(afterID-1, 10))
 	}
 	if p.Before != "" {
-		id, err := snowflakeAt(p.Before)
-		if err != nil {
-			return "", err
-		}
-		query.Set("max_id", strconv.FormatInt(id, 10))
+		query.Set("max_id", strconv.FormatInt(beforeID, 10))
 	}
 	if p.Has != "" {
 		query.Set("has", p.Has)

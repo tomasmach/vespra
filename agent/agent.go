@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bwmarrin/discordgo"
 	"golang.org/x/text/unicode/norm"
@@ -1320,6 +1321,28 @@ func stripMediaParts(msg *llm.Message, keepImages bool) {
 	msg.ContentParts = append([]llm.ContentPart{{Type: "text", Text: text}}, images...)
 }
 
+// longResultRunes is above every tool result except a read of a whole time range
+// of the channel.
+const longResultRunes = 15000
+
+const longResultGoneNote = "[You read these messages, and your answer below comes from them. They are left out here only to save space.]"
+
+// forgetOldLongResults keeps only the newest channel read, because a few recaps
+// in a row would not fit into the context of the model. The newest stays: without
+// it the model took its own recap for made up and said so.
+func forgetOldLongResults(msgs []llm.Message) {
+	newest := true
+	for i := range slices.Backward(msgs) {
+		if msgs[i].Role != "tool" || utf8.RuneCountInString(msgs[i].Content) <= longResultRunes {
+			continue
+		}
+		if !newest {
+			msgs[i].Content = longResultGoneNote
+		}
+		newest = false
+	}
+}
+
 func forgetMedia(msgs []llm.Message) {
 	for i := range msgs {
 		if !hasMediaParts(msgs[i].ContentParts) {
@@ -2367,6 +2390,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		}
 	}
 	forgetMedia(tp.llmMsgs)
+	forgetOldLongResults(tp.llmMsgs)
 	a.history = capHistory(tp.llmMsgs, cfg.Agent.HistoryLimit)
 	// Discord can deliver two messages out of order; an older one must not
 	// move lastSeenID back.

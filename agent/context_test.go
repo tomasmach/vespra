@@ -1048,6 +1048,32 @@ func TestRecentImageIsUsedByItsNumber(t *testing.T) {
 	}
 }
 
+func TestHistoryKeepsOnlyTheNewestLongChannelRead(t *testing.T) {
+	var channelMessages []string
+	for i := range 50 {
+		channelMessages = append(channelMessages, fmt.Sprintf(`{"id":"%d","content":%q,"author":{"id":"u9","username":"roytak"}}`, 200-i, "pivo "+strings.Repeat("a", 390)))
+	}
+	read := toolStep("", "search_messages", `{"after":"2015-01-01"}`)
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, channelMessages,
+		read, textStep("Bylo pivo."), read, textStep("Zase pivo."), textStep("Jo."))
+	for i, question := range []string{"shrň to", "shrň to znovu", "fakt?"} {
+		a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg(fmt.Sprint(201+i), "u2", "jacky32", "<@bot> "+question, time.Time{})})
+	}
+
+	if len(rec.requests) != 5 {
+		t.Fatalf("%d chat requests, want 5", len(rec.requests))
+	}
+	for request, reads := range map[int]int{1: 1, 2: 1, 4: 1} {
+		if got := strings.Count(strings.Join(rec.requests[request], "\n"), "All 50 messages of this channel"); got != reads {
+			t.Errorf("request %d has %d channel reads, want %d", request+1, got, reads)
+		}
+	}
+	last := strings.Join(rec.requests[4], "\n")
+	if !strings.Contains(last, "Bylo pivo.") || !strings.Contains(last, longResultGoneNote) {
+		t.Errorf("the last request lacks the first answer or the note for its messages: %.300s", last)
+	}
+}
+
 func TestFailedImageTextReachesTheNextTurn(t *testing.T) {
 	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
 		`{"role":"assistant","content":"Kreslím."}`, `{"role":"assistant","content":"Nepovedlo se."}`)
