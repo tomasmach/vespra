@@ -161,6 +161,28 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+// countMissingWords returns how many different words of text are not in other.
+func countMissingWords(text, other string) int {
+	present := make(map[string]bool)
+	for _, word := range splitWords(strings.ToLower(other)) {
+		present[word] = true
+	}
+	missing := 0
+	for _, word := range splitWords(strings.ToLower(text)) {
+		if !present[word] {
+			present[word] = true
+			missing++
+		}
+	}
+	return missing
+}
+
+// Save stores a memory unless a similar one about the same person already has
+// all its words. A text that adds at least as many words as it leaves out is a
+// correction or more detail and replaces the most similar one, never another
+// that may hold a different fact. One that leaves out more can be a correction or
+// just vaguer, so both stay. Both stay also when they name no person, because
+// they can be about different people.
 func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID string, importance float64, dedupThreshold float64) (SaveResult, error) {
 	vec, embedErr := s.llm.Embed(ctx, content)
 	if embedErr != nil {
@@ -176,6 +198,7 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 		}
 		const tagMarks = "<@!>" // models store a user as 123 or as the tag <@123>
 		bareUserID := strings.Trim(userID, tagMarks)
+		mostSimilar := true
 		for _, match := range matches {
 			var existingContent string
 			err := s.db.QueryRowContext(ctx,
@@ -190,13 +213,19 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 				slog.Warn("dedup fetch failed, saving as new", "error", err)
 				break
 			}
-			if len(content) > len(existingContent) {
-				if err := s.update(ctx, match.id, serverID, content, &importance, vec); err != nil {
-					return SaveResult{}, fmt.Errorf("dedup update: %w", err)
-				}
-				return SaveResult{ID: match.id, Status: SaveStatusUpdated}, nil
+			added := countMissingWords(content, existingContent)
+			if added == 0 {
+				return SaveResult{ID: match.id, Status: SaveStatusExists, Content: existingContent}, nil
 			}
-			return SaveResult{ID: match.id, Status: SaveStatusExists}, nil
+			replaces := mostSimilar && bareUserID != "" && added >= countMissingWords(existingContent, content)
+			mostSimilar = false
+			if !replaces {
+				continue
+			}
+			if err := s.update(ctx, match.id, serverID, content, &importance, vec); err != nil {
+				return SaveResult{}, fmt.Errorf("dedup update: %w", err)
+			}
+			return SaveResult{ID: match.id, Status: SaveStatusUpdated, Content: content}, nil
 		}
 	}
 
@@ -238,7 +267,7 @@ func (s *Store) Save(ctx context.Context, content, serverID, userID, channelID s
 	if err = tx.Commit(); err != nil {
 		return SaveResult{}, fmt.Errorf("commit transaction: %w", err)
 	}
-	return SaveResult{ID: id, Status: SaveStatusSaved}, nil
+	return SaveResult{ID: id, Status: SaveStatusSaved, Content: content}, nil
 }
 
 // update replaces a memory's content, embedding, and FTS entry, and its importance unless nil.

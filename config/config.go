@@ -254,7 +254,7 @@ func Load(path string) (*Config, error) {
 		cfg.Agent.CoalesceMaxWaitMs = 5000
 	}
 	if cfg.Agent.MemoryRecallLimit <= 0 {
-		cfg.Agent.MemoryRecallLimit = 15
+		cfg.Agent.MemoryRecallLimit = 8
 	}
 	if cfg.Agent.MemoryDedupThreshold <= 0 {
 		cfg.Agent.MemoryDedupThreshold = 0.85

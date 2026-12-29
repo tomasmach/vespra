@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -231,6 +232,8 @@ func (t *searchMessagesTool) search(ctx context.Context, query url.Values, optio
 		}
 	}
 }
+
+var userTagRe = regexp.MustCompile(`<@!?(\d+)>`)
 
 // memberID returns the user ID of the server member called name, which may be
 // a tag like <@123>, a user ID, username, nickname or display name.
