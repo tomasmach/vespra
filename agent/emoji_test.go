@@ -296,7 +296,7 @@ func TestSafeMeaning(t *testing.T) {
 	}
 }
 
-func TestPromptDescribesOnlyTheMostUsedEmoji(t *testing.T) {
+func TestPromptListsOnlyTheMostUsedEmoji(t *testing.T) {
 	var emojis []*discordgo.Emoji
 	meanings := map[string]memory.EmojiMeaning{}
 	for i := range 60 {
@@ -306,13 +306,13 @@ func TestPromptDescribesOnlyTheMostUsedEmoji(t *testing.T) {
 	}
 	meanings["1059"] = memory.EmojiMeaning{ID: "1059", Name: "old_name", Meaning: "a dog", Uses: 59}
 	got := formatServerEmoji(emojis, nil, meanings)
-	if n := strings.Count(got, ": a cat\n"); n != maxDescribedEmoji {
-		t.Errorf("%d emoji have a meaning, want %d", n, maxDescribedEmoji)
+	if n := strings.Count(got, ": a cat\n"); n != maxListedEmoji {
+		t.Errorf("%d emoji have a meaning, want %d", n, maxListedEmoji)
 	}
 	if !strings.Contains(got, "\n:e19: a cat\n:e20: a cat\n") {
 		t.Errorf("the described emoji are not the most used ones in the server's order:\n%s", got)
 	}
-	if !strings.HasSuffix(got, ":e0: :e1: :e2: :e3: :e4: :e5: :e6: :e7: :e8: :e9: :e10: :e11: :e12: :e13: :e14: :e15: :e16: :e17: :e18: :e59:") {
-		t.Errorf("the other names are missing or out of order:\n%s", got)
+	if strings.Contains(got, ":e18:") || strings.Contains(got, ":e59:") {
+		t.Errorf("the prompt lists more than the most used emoji:\n%s", got)
 	}
 }

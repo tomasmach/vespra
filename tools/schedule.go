@@ -33,8 +33,9 @@ type scheduleTaskTool struct {
 
 func (t *scheduleTaskTool) Name() string { return "schedule_task" }
 func (t *scheduleTaskTool) Description() string {
-	return "Do something later in this channel, such as a reminder or a recap. Give exactly one of at or cron, in local time. " +
-		"For an event without a reminder time pick a sensible time before it. Confirm the time in your answer. At most 20 tasks per server, repeating at most every 15 minutes."
+	return "Schedule an instruction to carry out later in this channel. Provide prompt and exactly one of at or cron, in local time. " +
+		"If the user gives an event time but no reminder time, pick a sensible time before the event. Confirm the reminder time in your reply. " +
+		"Maximum 20 pending tasks per server; recurring runs must be at least 15 minutes apart."
 }
 func (t *scheduleTaskTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{"prompt":{"type":"string","description":"What to do then, for whom (their tag) and when a repeating task should stop."},"at":{"type":"string","description":"Once: YYYY-MM-DD HH:MM."},"cron":{"type":"string","description":"Repeating: five-field cron."}},"required":["prompt"]}`)
@@ -63,7 +64,7 @@ type listTasksTool struct {
 
 func (t *listTasksTool) Name() string { return ToolNameListTasks }
 func (t *listTasksTool) Description() string {
-	return "List this server's scheduled tasks with their IDs."
+	return "List pending scheduled tasks on this server with their IDs."
 }
 func (t *listTasksTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{}}`)

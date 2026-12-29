@@ -49,7 +49,9 @@ type searchMessagesTool struct {
 
 func (t *searchMessagesTool) Name() string { return ToolNameSearchMessages }
 func (t *searchMessagesTool) Description() string {
-	return "Search this channel's whole history: what was said, by whom, when. Filters combine, times are local, newest first. Returns up to 25 matches, or 100 without content."
+	return "Search the whole history of this channel, including messages far older than this conversation. " +
+		"Use it when someone asks what was said, who said something, or when. Filters combine. " +
+		"Times are local; for a single day set after to that day and before to the next day. Returns up to 25 matches, or 100 without content, newest first."
 }
 func (t *searchMessagesTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{` +

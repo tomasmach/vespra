@@ -67,8 +67,10 @@ const (
 
 func (t *imageGenTool) Name() string { return ToolNameImageGen }
 func (t *imageGenTool) Description() string {
-	return "Generate an image, or edit images attached to the message you answer or to the one it replies to, or recent ones by number. Only when someone asks for a picture. " +
-		"It is posted by itself when done. Next to the call write one short line saying you are working on it. At most 3 images per turn, one call each."
+	return "Generate an image from a text prompt, or edit source images: attached to the message you answer or to the one it replies to, or recent ones by number. " +
+		"Call it whenever someone asks you to draw, create, generate, visualize, show, edit, restyle, or change an image, and only then. " +
+		"Never describe the generation in text instead of calling this. The image is posted by itself when done. " +
+		"Send a short status message as inline text alongside the call, not via the reply tool. At most 3 images per turn, one call each."
 }
 
 func (t *imageGenTool) Parameters() json.RawMessage {

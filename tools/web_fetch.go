@@ -103,7 +103,9 @@ func (t *webFetchTool) client() *http.Client {
 
 func (t *webFetchTool) Name() string { return ToolNameWebFetch }
 func (t *webFetchTool) Description() string {
-	return "Read the text of a web page someone linked or a search found. It cannot read Discord links and uploads, logins or images. Do not guess addresses."
+	return "Fetch a web page and extract its readable text content. " +
+		"Use when you need to read actual page content: to get current data, read an article, or inspect a URL the user shared. " +
+		"Do NOT use just to provide a link to the user. It cannot read Discord links and uploads, logins or images. Do not guess addresses."
 }
 func (t *webFetchTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{

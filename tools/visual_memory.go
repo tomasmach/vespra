@@ -102,7 +102,8 @@ type visualMemoryRecallTool struct {
 
 func (t *visualMemoryRecallTool) Name() string { return ToolNameVisualMemoryRecall }
 func (t *visualMemoryRecallTool) Description() string {
-	return "Find remembered images of a person or thing, before generate_image draws them."
+	return "Search long-term visual references by person/object label or description. " +
+		"Use this before generate_image when a requested image may involve someone or something visually remembered."
 }
 func (t *visualMemoryRecallTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{

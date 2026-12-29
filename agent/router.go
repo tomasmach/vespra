@@ -238,7 +238,7 @@ func (r *Router) RouteReaction(s *discordgo.Session, reaction *discordgo.Message
 	note := reactionNote{
 		userLabel: name + " (<@" + user.ID + ">)",
 		emoji:     reactionEmoji(reaction.Emoji),
-		snippet:   reactionSnippet(withoutHabits(msg.Content, nil, isEmojiTag)),
+		snippet:   reactionSnippet(msg.Content),
 	}
 	select {
 	case agent.reactionCh <- note:

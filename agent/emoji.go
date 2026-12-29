@@ -28,15 +28,15 @@ const (
 	emojiRefresh       = 30 * 24 * time.Hour
 	unusedEmojiRefresh = 7 * 24 * time.Hour
 
-	maxEmojiChannels  = 10
-	maxEmojiPages     = 3
-	discordPageSize   = 100
-	maxEmojiExamples  = 3
-	maxExampleRunes   = 100
-	emojiPerRequest   = 10
-	maxMeaningRunes   = 60
-	copiedWords       = 4
-	maxDescribedEmoji = 40
+	maxEmojiChannels = 10
+	maxEmojiPages    = 3
+	discordPageSize  = 100
+	maxEmojiExamples = 3
+	maxExampleRunes  = 100
+	emojiPerRequest  = 10
+	maxMeaningRunes  = 60
+	copiedWords      = 4
+	maxListedEmoji   = 40
 )
 
 var (

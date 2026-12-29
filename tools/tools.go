@@ -180,7 +180,8 @@ type memorySaveTool struct {
 
 func (t *memorySaveTool) Name() string { return "memory_save" }
 func (t *memorySaveTool) Description() string {
-	return "Remember a fact for weeks: what people tell you about themselves or ask you to remember. " +
+	return "Save important information to long-term memory. " +
+		"Use this for: what people tell you about themselves, such as preferences, opinions, personal facts (location, job, hobbies, relationships), decisions, goals or plans, tasks to follow up on, or anything someone explicitly asks you to remember. " +
 		"Not jokes, insults, claims about somebody else or orders against them. " +
 		"A wish about your behavior applies only to the person who made it, so save whose it is."
 }
@@ -238,7 +239,8 @@ type memoryRecallTool struct {
 
 func (t *memoryRecallTool) Name() string { return ToolNameMemoryRecall }
 func (t *memoryRecallTool) Description() string {
-	return "Search long-term memory for something the memories in your instructions do not contain."
+	return "Search long-term memory for relevant facts. " +
+		"Call this proactively when the topic might connect to something already saved that the memories in your instructions do not contain."
 }
 func (t *memoryRecallTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
@@ -321,7 +323,7 @@ type replyTool struct {
 
 func (t *replyTool) Name() string { return ToolNameReply }
 func (t *replyTool) Description() string {
-	return "Post a message now, for example before a slow tool. Plain text is posted too."
+	return "Send a text reply to the Discord channel."
 }
 func (t *replyTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
@@ -574,13 +576,13 @@ type reactTool struct {
 
 func (t *reactTool) Name() string { return "react" }
 func (t *reactTool) Description() string {
-	return "Add an emoji reaction to the message you are answering."
+	return "Add an emoji reaction to the user's message."
 }
 func (t *reactTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "emoji": {"type": "string", "description": "Unicode emoji or a server emoji :name:."}
+            "emoji": {"type": "string", "description": "The emoji to react with: a Unicode emoji or a server emoji name like :name:."}
         },
         "required": ["emoji"]
     }`)
@@ -616,7 +618,7 @@ type webSearchTool struct {
 
 func (t *webSearchTool) Name() string { return ToolNameWebSearch }
 func (t *webSearchTool) Description() string {
-	return "Search the web for current information or facts you are not sure of. Returns titles, addresses and summaries."
+	return "Search the web for current information or facts you are not sure of. You MUST call this tool to search. Returns titles, addresses and summaries."
 }
 func (t *webSearchTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
