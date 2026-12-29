@@ -147,14 +147,16 @@ func TestResolveLanguage(t *testing.T) {
 }
 
 // Configs saved before the move to the Experiential Labs gateway still carry
-// provider = "openrouter" and openrouter_key; the bot must keep starting.
+// provider = "openrouter"; without its key the bot must keep starting.
 func TestLoadMapsOpenRouterProviderToGateway(t *testing.T) {
-	cfg := loadConfig(t, `
+	t.Setenv("OPENROUTER_API_KEY", "")
+	for openRouterKey, want := range map[string]string{"": "explabs", "sk-or": "openrouter"} {
+		cfg := loadConfig(t, `
 [bot]
 token = "test-token"
 
 [llm]
-openrouter_key = "sk-or-old"
+openrouter_key = "`+openRouterKey+`"
 explabs_key = "test-key"
 
 [[agents]]
@@ -163,8 +165,9 @@ server_id = "server-1"
 provider = "openrouter"
 model = "claude-haiku-5.5"
 `)
-	if cfg.Agents[0].Provider != "explabs" {
-		t.Errorf("Agents[0].Provider = %q, want explabs", cfg.Agents[0].Provider)
+		if got := cfg.Agents[0].Provider; got != want {
+			t.Errorf("openrouter_key %q: Agents[0].Provider = %q, want %q", openRouterKey, got, want)
+		}
 	}
 }
 

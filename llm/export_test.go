@@ -27,6 +27,9 @@ func SetExplabsBaseURL(c *Client, url string) func() {
 	return func() { c.explabsBaseURL = orig }
 }
 
+// SetOpenRouterURL overrides the OpenRouter endpoint on a Client for testing.
+func SetOpenRouterURL(c *Client, url string) { c.openRouterURL = url }
+
 // SetFailedLookupMemory overrides failedLookupMemory for the duration of a test
 // and returns a restore function to be called via t.Cleanup.
 func SetFailedLookupMemory(d time.Duration) func() {

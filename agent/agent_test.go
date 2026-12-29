@@ -72,7 +72,7 @@ func TestImagesModelsDoNotTakeStayOut(t *testing.T) {
 	for _, tc := range []struct{ contentType, filename, data, wantText string }{
 		{"image/svg+xml", "logo.svg", "<svg/>", "alice (<@1>): look [file: logo.svg]"},
 		{"image/heic", "photo.heic", heic, "alice (<@1>): look [file: photo.heic]"},
-		{"image/png", "renamed.png", heic, "alice (<@1>): look [image]"},
+		{"image/png", "renamed.png", heic, "alice (<@1>): look [image]\n" + mediaUnseenNote},
 	} {
 		t.Run(tc.filename, func(t *testing.T) {
 			srv, cleanup := imageServer(t, []byte(tc.data))
@@ -173,7 +173,7 @@ func TestBuildUserMessageImageDownloadFails(t *testing.T) {
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts when download fails, got %d", len(m.ContentParts))
 	}
-	if m.Content != "alice (<@1>): look [image]" {
+	if m.Content != "alice (<@1>): look [image]\n"+mediaUnseenNote {
 		t.Errorf("unexpected content: %q", m.Content)
 	}
 }
@@ -310,10 +310,10 @@ func TestBuildCombinedContent(t *testing.T) {
 		msgAt("bob", "world", quick),
 		msgAt("alice", "again", later),
 	}, "", "")
-	want := "[3 messages arrived rapidly in quick succession]\n\n" +
+	want := "[3 new messages. Answer those meant for you.]\n" +
 		"[" + first.Format(messageTimeLayout) + "] alice (<@alice>): hello\n" +
 		"[" + quick.Format(messageTimeLayout) + "] bob (<@bob>): world\n" +
-		"[" + later.Format(messageTimeLayout) + "] alice (<@alice>): again (+2s)"
+		"[" + later.Format(messageTimeLayout) + "] alice (<@alice>): again"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
@@ -337,7 +337,7 @@ func TestBuildUserMessageVideoSkippedWhenTooLarge(t *testing.T) {
 	if len(m.ContentParts) != 0 {
 		t.Errorf("expected no content parts for oversized video, got %d", len(m.ContentParts))
 	}
-	if m.Content != "alice (<@1>): big video [video]" {
+	if m.Content != "alice (<@1>): big video [video]\n"+mediaUnseenNote {
 		t.Errorf("unexpected content: %q", m.Content)
 	}
 }
@@ -483,7 +483,7 @@ func runMediaTurn(t *testing.T, baseURL string, userMsg llm.Message) (*ChannelAg
 		mode:         config.ModeAll,
 		systemPrompt: "system",
 		sendFn:       send,
-		reg:          tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts),
+		reg:          tools.NewDefaultRegistry(nil, "", 0, 0, send, nil, nil, nil, cfg.Agent.MaxReplyParts),
 		llmMsgs:      []llm.Message{userMsg},
 		userMsgText:  "mach: read the comments in the picture",
 		addressed:    true,
@@ -715,97 +715,6 @@ func TestSanitizeHistory(t *testing.T) {
 	}
 }
 
-func TestShouldSuppressSmartMode(t *testing.T) {
-	tests := []struct {
-		name       string
-		mode       string
-		hasContent bool
-		replied    bool
-		reacted    bool
-		addressed  bool
-		internal   bool
-		webSearch  bool
-		imageGen   bool
-		want       bool
-	}{
-		{
-			name:       "normal suppression: smart, non-addressed, no flags",
-			mode:       "smart",
-			hasContent: true,
-			want:       true,
-		},
-		{
-			name:       "internal messages not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			internal:   true,
-			want:       false,
-		},
-		{
-			name:       "web search not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			webSearch:  true,
-			want:       false,
-		},
-		{
-			name:       "image gen not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			imageGen:   true,
-			want:       false,
-		},
-		{
-			name:       "addressed not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			addressed:  true,
-			want:       false,
-		},
-		{
-			name:       "non-smart mode not suppressed",
-			mode:       config.ModeAll,
-			hasContent: true,
-			want:       false,
-		},
-		{
-			name:       "replied not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			replied:    true,
-			want:       false,
-		},
-		{
-			// Reacted=true means the bot only reacted (emoji) and did not reply.
-			// A react-only turn still suppresses smart mode — there is no text
-			// response to deliver, so suppression is correct behaviour.
-			name:       "reacted does not prevent suppression",
-			mode:       "smart",
-			hasContent: true,
-			reacted:    true,
-			want:       true,
-		},
-		{
-			name: "no content not suppressed",
-			mode: "smart",
-			want: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			reg := tools.NewRegistry()
-			reg.Replied = tt.replied
-			reg.Reacted = tt.reacted
-			reg.WebSearchCalled = tt.webSearch
-			reg.ImageGenCalled = tt.imageGen
-			got := shouldSuppressSmartMode(tt.mode, tt.hasContent, reg, tt.addressed, tt.internal)
-			if got != tt.want {
-				t.Errorf("shouldSuppressSmartMode() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestSendAllowedWindowExpiry(t *testing.T) {
 	for _, limit := range []int{2, 3} {
 		cfgStore := config.NewStoreFromConfig(&config.Config{
@@ -834,22 +743,21 @@ func TestSendAllowedWindowExpiry(t *testing.T) {
 
 func TestBuildSystemPromptSmartMode(t *testing.T) {
 	const (
-		smart   = "smart mode"
-		respond = "MUST respond"
-		decide  = "Decide whether to respond"
+		smart  = "smart mode"
+		decide = "Decide whether to respond"
 	)
 	for _, tt := range []struct {
 		mode      string
 		addressed bool
 		want      []string
 	}{
-		{config.ModeSmart, true, []string{smart, respond}},
+		{config.ModeSmart, true, nil},
 		{config.ModeSmart, false, []string{smart, decide}},
 		{config.ModeAll, false, nil},
 	} {
 		a := &ChannelAgent{soulText: "You are a test bot."}
-		got := a.buildSystemPrompt(&config.Config{}, tt.mode, "test-chan", nil, "TestBot", tt.addressed)
-		for _, s := range []string{smart, respond, decide} {
+		got, _ := a.buildSystemPrompt(&config.Config{}, tt.mode, "test-chan", nil, "TestBot", tt.addressed)
+		for _, s := range []string{smart, decide} {
 			if want := slices.Contains(tt.want, s); strings.Contains(got, s) != want {
 				t.Errorf("mode %s, addressed %v: prompt contains %q = %v, want %v", tt.mode, tt.addressed, s, !want, want)
 			}
@@ -867,9 +775,31 @@ func TestBuildSystemPromptServerChannelAnswersLatestMessage(t *testing.T) {
 		{"DM:user1", false},
 	} {
 		a := &ChannelAgent{serverID: tc.serverID, soulText: "You are a test bot."}
-		got := a.buildSystemPrompt(&config.Config{}, "mention", "test-chan", nil, "TestBot", true)
+		got, _ := a.buildSystemPrompt(&config.Config{}, "mention", "test-chan", nil, "TestBot", true)
 		if strings.Contains(got, rule) != tc.want {
 			t.Errorf("serverID %q: prompt contains %q = %v, want %v", tc.serverID, rule, !tc.want, tc.want)
+		}
+	}
+}
+
+func TestBuildSystemPromptKeepsTheSameStartBetweenTurns(t *testing.T) {
+	a := &ChannelAgent{serverID: "server", soulText: "You are a test bot."}
+	beer := []memory.MemoryRow{{ID: "m1", Content: "likes beer", CreatedAt: time.Now()}}
+	first, fixedLen := a.buildSystemPrompt(&config.Config{}, config.ModeSmart, "c1", beer, "TestBot", false)
+	second, secondLen := a.buildSystemPrompt(&config.Config{}, config.ModeSmart, "c1", nil, "TestBot", true)
+
+	fixed, changing := first[:fixedLen], first[fixedLen:]
+	if fixed != second[:secondLen] {
+		t.Errorf("the fixed part differs between turns:\n%s\n---\n%s", fixed, second[:secondLen])
+	}
+	for _, part := range []string{a.soulText, soul.Humanizer, soul.DiscordFormatting, channelContextPrompt} {
+		if !strings.Contains(fixed, part) {
+			t.Errorf("the fixed part lacks %.60q", part)
+		}
+	}
+	for _, part := range []string{"Current date and time:", "likes beer", "Decide whether to respond"} {
+		if !strings.Contains(changing, part) {
+			t.Errorf("the part after the fixed one lacks %q", part)
 		}
 	}
 }
@@ -914,7 +844,8 @@ func TestPromptGetsMemoriesThatFitTheMessage(t *testing.T) {
 	ctx := context.Background()
 	petr := &discordgo.User{ID: "200", Username: "petr", GlobalName: "Petr"}
 	prompt := func(userID, message string, mentions ...*discordgo.User) string {
-		return a.buildSystemPrompt(cfg, config.ModeAll, "channel", a.recallMemories(ctx, cfg, userID, message, mentions), "Vespra", true)
+		got, _ := a.buildSystemPrompt(cfg, config.ModeAll, "channel", a.recallMemories(ctx, cfg, userID, message, mentions), "Vespra", true)
+		return got
 	}
 
 	if got := prompt("100", "<@200> what beer?"); strings.Contains(got, "## Memories") {
@@ -1097,10 +1028,8 @@ func TestIsAddressedToBotNameMention(t *testing.T) {
 func TestProducedNoOutput(t *testing.T) {
 	tests := []struct {
 		name       string
-		internal   bool
 		replied    bool
 		imageGen   bool
-		webSearch  bool
 		reacted    bool
 		hasContent bool
 		addressed  bool
@@ -1130,22 +1059,10 @@ func TestProducedNoOutput(t *testing.T) {
 			want:      false,
 		},
 		{
-			name:      "web search produced output",
-			addressed: true,
-			webSearch: true,
-			want:      false,
-		},
-		{
 			name:       "has content produced output",
 			addressed:  true,
 			hasContent: true,
 			want:       false,
-		},
-		{
-			name:      "internal produced output",
-			internal:  true,
-			addressed: true,
-			want:      false,
 		},
 		{
 			name: "non-addressed produced output",
@@ -1157,9 +1074,8 @@ func TestProducedNoOutput(t *testing.T) {
 			reg := tools.NewRegistry()
 			reg.Replied = tt.replied
 			reg.ImageGenCalled = tt.imageGen
-			reg.WebSearchCalled = tt.webSearch
 			reg.Reacted = tt.reacted
-			got := producedNoOutput(tt.internal, reg, tt.hasContent, tt.addressed)
+			got := producedNoOutput(reg, tt.hasContent, tt.addressed)
 			if got != tt.want {
 				t.Errorf("producedNoOutput() = %v, want %v", got, tt.want)
 			}
@@ -1170,7 +1086,7 @@ func TestProducedNoOutput(t *testing.T) {
 func TestBuildSystemPromptAlwaysIncludesHumanizer(t *testing.T) {
 	a := &ChannelAgent{soulText: "You are a test bot."}
 	for _, mode := range []string{config.ModeAll, config.ModeMention, config.ModeSmart} {
-		got := a.buildSystemPrompt(&config.Config{}, mode, "test-chan", nil, "TestBot", false)
+		got, _ := a.buildSystemPrompt(&config.Config{}, mode, "test-chan", nil, "TestBot", false)
 		if !strings.Contains(got, soul.Humanizer) {
 			t.Errorf("mode %q: system prompt is missing the humanizer block", mode)
 		}
@@ -1330,7 +1246,7 @@ func TestSearchMessagesTurnAnswersFromResults(t *testing.T) {
 			if !slices.Equal(rec.sent, tc.wantSent) {
 				t.Errorf("sent = %q, want %q", rec.sent, tc.wantSent)
 			}
-			if len(rec.requests) <= len(tc.steps) || !strings.Contains(strings.Join(rec.requests[len(tc.steps)], "\n"), "roytak (<@1>): na pivo jdu v osm") {
+			if len(rec.requests) <= len(tc.steps) || !strings.Contains(strings.Join(rec.requests[len(tc.steps)], "\n"), "roytak (<@1>) [m1]: na pivo jdu v osm") {
 				t.Errorf("the model never saw the search results in its %d steps", len(rec.requests))
 			}
 		})
@@ -1398,8 +1314,8 @@ func TestFormatServerEmoji(t *testing.T) {
 		{ID: "222", Name: "wave", Animated: true, Available: true},
 		{ID: "333", Name: "gone", Available: false},
 	}
-	got := formatServerEmoji(emojis)
-	for _, want := range []string{"<:kek:111>", "<a:wave:222>", "react tool"} {
+	got := formatServerEmoji(emojis, nil)
+	for _, want := range []string{":kek:", ":wave:"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("expected %q in output, got:\n%s", want, got)
 		}
@@ -1409,18 +1325,60 @@ func TestFormatServerEmoji(t *testing.T) {
 	}
 }
 
-func TestFormatServerEmojiEmptyAndCapped(t *testing.T) {
-	if got := formatServerEmoji([]*discordgo.Emoji{{ID: "1", Name: "x", Available: false}}); got != "" {
+func TestFormatServerEmojiListsAllOrNothing(t *testing.T) {
+	if got := formatServerEmoji([]*discordgo.Emoji{{ID: "1", Name: "x", Available: false}}, nil); got != "" {
 		t.Errorf("expected empty output when no emoji are usable, got %q", got)
 	}
 	var many []*discordgo.Emoji
-	for i := range maxPromptEmoji + 10 {
+	for i := range 190 {
 		many = append(many, &discordgo.Emoji{ID: fmt.Sprint(1000 + i), Name: fmt.Sprintf("e%d", i), Available: true})
 	}
-	got := formatServerEmoji(many)
-	lines := strings.Split(got, "\n")
-	if n := strings.Count(lines[len(lines)-1], "<:e"); n != maxPromptEmoji {
-		t.Errorf("expected %d emoji tags, got %d", maxPromptEmoji, n)
+	if got := formatServerEmoji(many, nil); !strings.HasSuffix(got, " :e189:") {
+		t.Errorf("the last of 190 emoji is missing in:\n%s", got)
+	}
+}
+
+func TestHistoryWithoutHabits(t *testing.T) {
+	reply := func(args string) llm.Message {
+		return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{Function: llm.FunctionCall{Name: "reply", Arguments: args}}}}
+	}
+	msgs := []llm.Message{
+		{Role: "user", Content: "[Dec 11 15:36] roy (<@7>): hi <:kek:1> @ann (<@8>)"},
+		{Role: "assistant", Content: "<@7> hello <:kek:1> at 10:30:45 :kek:, `:kek:`"},
+		{Role: "assistant", Content: "<@8> roy says hi"},
+		{Role: "assistant", Content: "<a:wave:2>"},
+		reply(`{"content":"<@7> sure <:kek:1>, ask <@8>"}`),
+		reply(`{"content":":kek:"}`),
+	}
+	before := fmt.Sprintf("%+v", msgs)
+	session := newTestDiscordSession("bot1", "Vespra")
+	if err := session.State.GuildAdd(&discordgo.Guild{ID: "g1", Emojis: []*discordgo.Emoji{{ID: "1", Name: "kek", Available: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	a := &ChannelAgent{serverID: "g1", resources: &AgentResources{Session: session}}
+
+	want := []llm.Message{
+		msgs[0],
+		{Role: "assistant", Content: "hello at 10:30:45, `:kek:`"},
+		msgs[2],
+		msgs[3],
+		reply(`{"content":"sure, ask <@8>"}`),
+		msgs[5],
+	}
+	if got := a.historyWithoutHabits(msgs); fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	if after := fmt.Sprintf("%+v", msgs); after != before {
+		t.Errorf("history itself changed to %s", after)
+	}
+}
+
+func TestQuoteOfTheBotHasNoEmojiOrLeadingTag(t *testing.T) {
+	m := msg("why?")
+	m.ReferencedMessage = &discordgo.Message{Author: &discordgo.User{ID: "bot", Username: "Vespra"}, Content: "<@1> because <:kek:1>"}
+	want := `alice (<@1>) (replying to Vespra (<@bot>): "because"): why?`
+	if got := historyUserContent(m.Message, "bot", "Vespra"); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
@@ -1430,12 +1388,12 @@ func TestBuildSystemPromptListsGuildEmojiFromState(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &ChannelAgent{serverID: "g1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := a.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); !strings.Contains(got, "<:kek:111>") {
+	if got, _ := a.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); !strings.Contains(got, ":kek:") {
 		t.Errorf("expected guild emoji in system prompt, got:\n%s", got)
 	}
 
 	dm := &ChannelAgent{serverID: "DM:u1", soulText: "You are a test bot.", resources: &AgentResources{Session: session}}
-	if got := dm.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); strings.Contains(got, "Server emoji") {
+	if got, _ := dm.buildSystemPrompt(&config.Config{}, config.ModeAll, "c1", nil, "Vespra", false); strings.Contains(got, "Server emoji") {
 		t.Errorf("DM prompt should not list server emoji, got:\n%s", got)
 	}
 }
@@ -1589,7 +1547,7 @@ func TestTurnAnswersWhenToolRoundsRunOut(t *testing.T) {
 				return nil
 			}
 			searches := 0
-			reg := tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts)
+			reg := tools.NewDefaultRegistry(nil, "", 0, 0, send, nil, nil, nil, cfg.Agent.MaxReplyParts)
 			reg.Register(endlessSearchTool{calls: &searches})
 			request := llm.Message{Role: "user", Content: "mach (<@1>): <@bot> sepiš celou story"}
 			a.processTurn(context.Background(), cfg, turnParams{

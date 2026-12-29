@@ -340,7 +340,7 @@ sendFn := func(content string) error {
 reactFn := func(emoji string) error {
     return a.resources.Session.MessageReactionAdd(msg.ChannelID, msg.ID, emoji)
 }
-reg := tools.NewReplyOnlyRegistry(sendFn, reactFn, cfg.Agent.MaxReplyParts)
+reg := tools.NewDefaultRegistry(..., sendFn, reactFn, ...)
 ```
 
 ## String Building

@@ -1,16 +1,20 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -19,6 +23,9 @@ const (
 	// Discord returns this many search results per page.
 	searchPageSize  = 25
 	maxSearchOffset = 9975
+	// maxSearchPages is how many pages one call without a content filter reads.
+	maxSearchPages       = 4
+	maxSearchResultRunes = 11500
 	// searchAttempts and maxIndexWait bound waiting while Discord is still indexing the server.
 	searchAttempts     = 3
 	maxIndexWait       = 5 * time.Second
@@ -42,18 +49,18 @@ type searchMessagesTool struct {
 
 func (t *searchMessagesTool) Name() string { return ToolNameSearchMessages }
 func (t *searchMessagesTool) Description() string {
-	return "Search the whole history of this channel, including messages far older than this conversation. Use it when someone asks what was said, who said something, or when. Filters combine. Times are local; for a single day set after to that day and before to the next day. Returns 25 matches per page, newest first."
+	return "Search this channel's whole history: what was said, by whom, when. Filters combine, times are local, newest first. Returns up to 25 matches, or 100 without content."
 }
 func (t *searchMessagesTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{` +
-		`"content":{"type":"string","description":"Words the messages must contain."},` +
-		`"author":{"type":"string","description":"Only messages written by this person: username as shown in the chat, or user ID."},` +
-		`"mentions":{"type":"string","description":"Only messages that mention this person: username as shown in the chat, or user ID."},` +
-		`"after":{"type":"string","description":"Only messages sent at or after this local time, YYYY-MM-DD or YYYY-MM-DD HH:MM."},` +
-		`"before":{"type":"string","description":"Only messages sent before this local time, YYYY-MM-DD or YYYY-MM-DD HH:MM."},` +
-		`"has":{"type":"string","enum":["image","video","sound","file","link","embed","sticker","poll"],"description":"Only messages with this kind of content."},` +
-		`"oldest_first":{"type":"boolean","description":"Return the oldest matches first."},` +
-		`"offset":{"type":"integer","description":"Number of matches to skip, for the next page."}}}`)
+		`"content":{"type":"string","description":"One or two words the messages must contain."},` +
+		`"author":{"type":"string","description":"Written by: tag <@123> or username."},` +
+		`"mentions":{"type":"string","description":"Mentions: tag <@123> or username."},` +
+		`"after":{"type":"string","description":"From this time on, YYYY-MM-DD or YYYY-MM-DD HH:MM."},` +
+		`"before":{"type":"string","description":"Before this time, same format. For one day use the next day."},` +
+		`"has":{"type":"string","enum":["image","video","sound","file","link","embed","sticker","poll"]},` +
+		`"oldest_first":{"type":"boolean"},` +
+		`"offset":{"type":"integer","description":"Matches to skip."}}}`)
 }
 
 func (t *searchMessagesTool) Call(ctx context.Context, args json.RawMessage) (string, error) {
@@ -74,6 +81,7 @@ func (t *searchMessagesTool) Call(ctx context.Context, args json.RawMessage) (st
 	query := url.Values{"channel_id": {t.channelID}, "include_nsfw": {"true"}}
 	if p.Content != "" {
 		query.Set("content", p.Content)
+		query.Set("slop", "100") // the default 2 requires the words close to each other
 	}
 	for param, name := range map[string]string{"author_id": p.Author, "mentions": p.Mentions} {
 		if name == "" {
@@ -106,51 +114,102 @@ func (t *searchMessagesTool) Call(ctx context.Context, args json.RawMessage) (st
 	if p.OldestFirst {
 		query.Set("sort_order", "asc")
 	}
-	if p.Offset > 0 {
-		query.Set("offset", strconv.Itoa(p.Offset))
+
+	pages := 1
+	if p.Content == "" {
+		pages = maxSearchPages
+	}
+	var results strings.Builder
+	var total, shown, length int
+	next := max(p.Offset, 0)
+	for page := range pages {
+		pageStart := next
+		if pageStart > 0 {
+			query.Set("offset", strconv.Itoa(pageStart))
+		}
+		firstPage := page == 0
+		found, err := t.searchPage(ctx, query, discordgo.WithRetryOnRatelimit(firstPage))
+		if err != nil {
+			if firstPage {
+				return "", err
+			}
+			slog.Warn("message search stopped before its last page", "error", err, "channel_id", t.channelID)
+			break
+		}
+		total = found.TotalResults
+		// Discord may return fewer messages than a page holds, so the offset moves by whole pages.
+		next = pageStart + searchPageSize
+		for i, m := range slices.Concat(found.Messages...) {
+			line := formatMatch(m)
+			length += utf8.RuneCountInString(line)
+			if shown > 0 && length > maxSearchResultRunes {
+				next = pageStart + i
+				break
+			}
+			results.WriteString(line)
+			shown++
+		}
+		if length > maxSearchResultRunes || next >= total || next > maxSearchOffset {
+			break
+		}
+	}
+	if shown == 0 && total == 0 {
+		if p.Content != "" {
+			return "No messages in this channel match. Try one word, another word form or no diacritics, then say you did not find it.", nil
+		}
+		return "No messages in this channel match.", nil
 	}
 
-	body, err := t.search(ctx, query)
-	if err != nil {
-		return "", err
+	var header strings.Builder
+	fmt.Fprintf(&header, "Showing %d of %d matches, only from this channel", shown, total)
+	if p.Offset > 0 {
+		fmt.Fprintf(&header, ", after skipping %d", p.Offset)
 	}
-	var resp struct {
-		TotalResults int                    `json:"total_results"`
-		Messages     [][]*discordgo.Message `json:"messages"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return "", fmt.Errorf("decode search results: %w", err)
-	}
-	msgs := slices.Concat(resp.Messages...)
-	if len(msgs) == 0 {
-		return "No messages match.", nil
-	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "%d messages match. Showing %d-%d", resp.TotalResults, p.Offset+1, p.Offset+len(msgs))
-	if next := p.Offset + searchPageSize; next < resp.TotalResults {
+	if next < total {
 		if next <= maxSearchOffset {
-			fmt.Fprintf(&sb, "; call again with offset %d for more", next)
+			fmt.Fprintf(&header, "; call again with offset %d for more", next)
 		} else {
-			sb.WriteString("; Discord pages no further, so narrow the time range for more")
+			header.WriteString("; Discord pages no further, so narrow the time range for more")
 		}
 	}
-	sb.WriteString(".\n")
-	for _, m := range msgs {
-		fmt.Fprintf(&sb, "[%s] %s (<@%s>): %s", m.Timestamp.In(time.Local).Format("2006-01-02 15:04"), m.Author.DisplayName(), m.Author.ID, ResolveMentions(m.Content, m.Mentions))
-		for _, a := range m.Attachments {
-			fmt.Fprintf(&sb, " [attachment %s]", a.Filename)
-		}
-		fmt.Fprintf(&sb, " https://discord.com/channels/%s/%s/%s\n", t.guildID, m.ChannelID, m.ID)
+	fmt.Fprintf(&header, ".\nA link to a message is https://discord.com/channels/%s/%s/ and the number in brackets.\n", t.guildID, t.channelID)
+	return header.String() + results.String(), nil
+}
+
+func formatMatch(m *discordgo.Message) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s %s (<@%s>) [%s]: %s", m.Timestamp.In(time.Local).Format("2006-01-02 15:04"), m.Author.DisplayName(), m.Author.ID, m.ID, cmp.Or(ResolveMentions(m.Content, m.Mentions), "(no text)"))
+	for _, a := range m.Attachments {
+		fmt.Fprintf(&sb, " [attachment %s]", a.Filename)
 	}
-	return sb.String(), nil
+	sb.WriteString("\n")
+	return sb.String()
+}
+
+type searchPage struct {
+	TotalResults int                    `json:"total_results"`
+	Messages     [][]*discordgo.Message `json:"messages"`
+}
+
+func (t *searchMessagesTool) searchPage(ctx context.Context, query url.Values, options ...discordgo.RequestOption) (searchPage, error) {
+	var page searchPage
+	body, err := t.search(ctx, query, options...)
+	if err != nil {
+		return page, err
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		return page, fmt.Errorf("decode search results: %w", err)
+	}
+	return page, nil
 }
 
 // search calls Discord's message search, waiting and retrying while Discord
 // answers 202 because it has not indexed the server yet.
-func (t *searchMessagesTool) search(ctx context.Context, query url.Values) ([]byte, error) {
+func (t *searchMessagesTool) search(ctx context.Context, query url.Values, options ...discordgo.RequestOption) ([]byte, error) {
 	uri := discordgo.EndpointGuild(t.guildID) + "/messages/search"
+	options = append(options, discordgo.WithContext(ctx))
 	for attempt := 1; ; attempt++ {
-		body, err := t.session.RequestWithBucketID(http.MethodGet, uri+"?"+query.Encode(), nil, uri, discordgo.WithContext(ctx))
+		body, err := t.session.RequestWithBucketID(http.MethodGet, uri+"?"+query.Encode(), nil, uri, options...)
 		var restErr *discordgo.RESTError
 		if attempt == searchAttempts || !errors.As(err, &restErr) || restErr.Response.StatusCode != http.StatusAccepted {
 			return body, err
@@ -174,9 +233,14 @@ func (t *searchMessagesTool) search(ctx context.Context, query url.Values) ([]by
 	}
 }
 
+var userTagRe = regexp.MustCompile(`<@!?(\d+)>`)
+
 // memberID returns the user ID of the server member called name, which may be
-// a user ID, username, nickname or display name.
+// a tag like <@123>, a user ID, username, nickname or display name.
 func (t *searchMessagesTool) memberID(ctx context.Context, name string) (string, error) {
+	if m := userTagRe.FindStringSubmatch(name); m != nil {
+		return m[1], nil
+	}
 	name = strings.TrimPrefix(strings.TrimSpace(name), "@")
 	if _, err := strconv.ParseUint(name, 10, 64); err == nil && len(name) >= minSnowflakeDigits {
 		return name, nil
@@ -196,7 +260,7 @@ func (t *searchMessagesTool) memberID(ctx context.Context, name string) (string,
 	case 1:
 		return mentioned[0], nil
 	default:
-		return "", fmt.Errorf("%q is the display name of several mentioned people; call again with one exact username", name)
+		return "", fmt.Errorf("%q is the display name of several mentioned people; call again with the tag like <@123> from the chat", name)
 	}
 	members, err := t.session.GuildMembersSearch(t.guildID, name, 10, discordgo.WithContext(ctx))
 	if err != nil {
@@ -219,7 +283,7 @@ func (t *searchMessagesTool) memberID(ctx context.Context, name string) (string,
 	case len(named) == 0 && len(members) == 1:
 		return members[0].User.ID, nil
 	case len(members) == 0:
-		return "", fmt.Errorf("no member of this server is called %q; use their username as shown in the chat", name)
+		return "", fmt.Errorf("no member of this server is called %q; use their tag like <@123> from the chat", name)
 	}
 	return "", fmt.Errorf("%q matches several members (%s); call again with one exact username", name, strings.Join(usernames, ", "))
 }

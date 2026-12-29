@@ -37,14 +37,14 @@ type createPollTool struct {
 
 func (t *createPollTool) Name() string { return ToolNameCreatePoll }
 func (t *createPollTool) Description() string {
-	return "Post a native Discord poll in this channel, for example when people disagree about where to go or what to pick. One poll per turn."
+	return "Post a Discord poll when someone asks for one or people cannot agree. One per turn."
 }
 func (t *createPollTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{` +
-		`"question":{"type":"string","description":"The poll question, at most 300 characters."},` +
-		`"answers":{"type":"array","items":{"type":"string"},"description":"2 to 10 answers, each at most 55 characters."},` +
-		`"duration_hours":{"type":"integer","description":"How long the poll stays open, 1 to 768 hours. Default 24."},` +
-		`"multiselect":{"type":"boolean","description":"Allow voting for more than one answer."}},` +
+		`"question":{"type":"string","description":"At most 300 characters."},` +
+		`"answers":{"type":"array","items":{"type":"string"},"description":"2 to 10, each at most 55 characters."},` +
+		`"duration_hours":{"type":"integer","description":"1 to 768, default 24."},` +
+		`"multiselect":{"type":"boolean"}},` +
 		`"required":["question","answers"]}`)
 }
 

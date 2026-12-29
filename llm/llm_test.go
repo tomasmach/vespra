@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -602,6 +603,7 @@ func TestChatRoutesToProvider(t *testing.T) {
 	srv, capturedURL, capturedAuth, _ := captureRequestServer(t)
 	client := newTestClientWithConfig(t, &config.Config{LLM: config.LLMConfig{
 		ExplabsKey:            "explabs-key",
+		OpenRouterKey:         "openrouter-key",
 		GLMKey:                "glm-secret",
 		GLMBaseURL:            srv.URL + "/glm",
 		Model:                 "global-model",
@@ -609,9 +611,11 @@ func TestChatRoutesToProvider(t *testing.T) {
 		BaseURL:               "http://should-not-be-used.invalid",
 	}})
 	t.Cleanup(llm.SetExplabsBaseURL(client, srv.URL))
+	llm.SetOpenRouterURL(client, srv.URL+"/openrouter")
 
 	tests := []struct{ provider, wantPath, wantAuth string }{
 		{"explabs", "/chat/completions", "Bearer explabs-key"},
+		{"openrouter", "/openrouter/chat/completions", "Bearer openrouter-key"},
 		{"glm", "/glm/chat/completions", "Bearer glm-secret"},
 	}
 	for _, tt := range tests {
@@ -625,6 +629,65 @@ func TestChatRoutesToProvider(t *testing.T) {
 		if *capturedAuth != tt.wantAuth {
 			t.Errorf("%s: expected Authorization header %q, got %q", tt.provider, tt.wantAuth, *capturedAuth)
 		}
+	}
+}
+
+func TestOpenRouterAsDefaultProvider(t *testing.T) {
+	srv, capturedURL, capturedAuth, _ := captureRequestServer(t)
+	client := newTestClientWithConfig(t, &config.Config{LLM: config.LLMConfig{
+		Provider:              "openrouter",
+		ExplabsKey:            "explabs-key",
+		OpenRouterKey:         "openrouter-key",
+		Model:                 "anthropic/claude-haiku-5.5",
+		VisionModel:           "vision-model",
+		RequestTimeoutSeconds: 5,
+	}})
+	t.Cleanup(llm.SetExplabsBaseURL(client, srv.URL+"/explabs"))
+	llm.SetOpenRouterURL(client, srv.URL+"/openrouter")
+	ctx := context.Background()
+
+	check := func(request, wantPath, wantAuth string) {
+		t.Helper()
+		if *capturedURL != wantPath || *capturedAuth != wantAuth {
+			t.Errorf("%s went to %q with %q, want %q with %q", request, *capturedURL, *capturedAuth, wantPath, wantAuth)
+		}
+	}
+	hi := []llm.Message{{Role: "user", Content: "hi"}}
+	client.Chat(ctx, hi, nil, &llm.ChatOptions{}) //nolint:errcheck // only the captured request matters
+	check("chat of an agent without a provider", "/openrouter/chat/completions", "Bearer openrouter-key")
+	client.Chat(ctx, hi, nil, &llm.ChatOptions{Provider: "explabs", Model: "deepseek"}) //nolint:errcheck
+	check("chat of an agent on explabs", "/explabs/chat/completions", "Bearer explabs-key")
+	client.DescribeMedia(ctx, []llm.ContentPart{{Type: "text", Text: "x"}}) //nolint:errcheck
+	check("media description", "/openrouter/chat/completions", "Bearer openrouter-key")
+	client.Embed(ctx, "x") //nolint:errcheck
+	check("embedding", "/openrouter/embeddings", "Bearer openrouter-key")
+}
+
+func TestChatMarksClaudeRequestsForCaching(t *testing.T) {
+	srv, _, _, capturedBody := captureRequestServer(t)
+	client := newTestClientWithConfig(t, &config.Config{LLM: config.LLMConfig{ExplabsKey: "k", BaseURL: srv.URL, RequestTimeoutSeconds: 5}})
+	messages := []llm.Message{
+		{Role: "system", Content: "fixed rules, time 10:00", FixedLen: len("fixed rules")},
+		{Role: "user", Content: "hi"},
+	}
+	const mark = `,"cache_control":{"type":"ephemeral"}`
+	for model, want := range map[string]string{
+		"anthropic/claude-haiku-5.5": `[{"role":"system","content":[{"type":"text","text":"fixed rules"` + mark + `},{"type":"text","text":", time 10:00"}]},{"role":"user","content":[{"type":"text","text":"hi"` + mark + `}]}]`,
+		"deepseek-v4.1-flash":        `[{"role":"system","content":"fixed rules, time 10:00"},{"role":"user","content":"hi"}]`,
+	} {
+		if _, err := client.Chat(context.Background(), messages, nil, &llm.ChatOptions{Model: model}); err != nil {
+			t.Fatalf("%s: %v", model, err)
+		}
+		var wantMessages any
+		if err := json.Unmarshal([]byte(want), &wantMessages); err != nil {
+			t.Fatal(err)
+		}
+		if got := (*capturedBody)["messages"]; !reflect.DeepEqual(got, wantMessages) {
+			t.Errorf("%s: messages\n got %v\nwant %v", model, got, wantMessages)
+		}
+	}
+	if len(messages[0].ContentParts) > 0 || len(messages[1].ContentParts) > 0 {
+		t.Error("Chat changed the caller's messages")
 	}
 }
 
