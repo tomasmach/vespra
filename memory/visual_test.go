@@ -119,6 +119,28 @@ func TestForgetVisualHidesAndRemovesFile(t *testing.T) {
 	}
 }
 
+func TestRecallVisualFindsMemoriesByUserTag(t *testing.T) {
+	store := newTestStore(t, nil)
+	ctx := context.Background()
+	for label, userID := range map[string]string{"Alice": "1001", "Bob": "<@1002>", "Rex": ""} {
+		if _, err := store.SaveVisual(ctx, VisualSaveOptions{
+			Label: label, UserID: userID, ServerID: "srv1", ContentType: "image/png", Data: []byte(label),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for query, want := range map[string]string{"<@1001>": "Alice", "photo of <@!1002>": "Bob", "1001": "Alice"} {
+		rows, err := store.RecallVisual(ctx, query, "srv1", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || rows[0].Label != want {
+			t.Errorf("RecallVisual(%q) = %+v, want only %s", query, rows, want)
+		}
+	}
+}
+
 func TestRecallVisualFindsMemoriesFromAPhrase(t *testing.T) {
 	store := newTestStore(t, nil)
 	ctx := context.Background()

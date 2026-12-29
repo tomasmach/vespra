@@ -41,6 +41,8 @@ const mediaDescriptionLabel = "[What you see in the attached media: "
 // mediaGoneNote replaces media in history when no description of it exists.
 const mediaGoneNote = "[Media was attached here. It is no longer visible to you.]"
 
+const mediaUnseenNote = "[You could not see some image or video posted here. Say so when it matters.]"
+
 type toolCallRecord struct {
 	Name   string `json:"name"`
 	Result string `json:"result"`
@@ -124,6 +126,8 @@ type ChannelAgent struct {
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
 	awaitsAnswer      atomic.Bool    // true from a post of the bot, or the start of the agent, to the next message
 
+	imageNumbers map[string]int // number of each recent image by its URL; a number is never used again for another image
+
 	lastSeenID string // newest channel message history already covers; catchUp loads what came after it
 
 	ctx        context.Context    // for background work of a turn; set at the start of run()
@@ -132,6 +136,7 @@ type ChannelAgent struct {
 	taskCh     chan schedule.Task
 	internalCh chan string        // buffered; receives system messages (e.g., web search results)
 	reactionCh chan reactionNote  // buffered; reactions to the bot's messages, recorded without a reply
+	postedCh   chan string        // buffered; texts posted from the background that history does not have yet
 	cancel     context.CancelFunc // stops this agent and aborts its running turn
 }
 
@@ -480,8 +485,9 @@ func earlierMediaParts(ctx context.Context, httpClient *http.Client, cache *imag
 // whose media the user message already has. A main model that sees images gets
 // them as they are; a text-only one gets the vision model's description,
 // written with question, the user message, in view. The result is nil when
-// there is nothing to show.
-func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, question string, recent []*discordgo.Message, botID, botName string, attached ...*discordgo.Message) *llm.Message {
+// there is nothing to show. Unless numbered is nil, each image gets a number in
+// its label and is added to numbered under it.
+func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, numbered map[int]string, question string, recent []*discordgo.Message, botID, botName string, attached ...*discordgo.Message) *llm.Message {
 	msgs := messagesWithEarlierMedia(recent[:min(len(recent), earlierMediaLookback)], attached)
 	if len(msgs) == 0 {
 		return nil
@@ -493,6 +499,10 @@ func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, que
 	if len(parts) == 0 {
 		return nil
 	}
+	if numbered != nil {
+		a.numberImages(parts, numbered)
+		question += "\nGive the number of each image you describe, as (image 7)."
+	}
 	if a.llm.SeesImages(ctx, a.chatOptions()) {
 		return &llm.Message{Role: "user", ContentParts: append([]llm.ContentPart{{Type: "text", Text: earlierMediaHeader}}, parts...)}
 	}
@@ -503,12 +513,32 @@ func (a *ChannelAgent) earlierMedia(ctx context.Context, cfg *config.Config, que
 	return &llm.Message{Role: "user", Content: earlierMediaDescribedHeader + "\n" + desc}
 }
 
+// numberImages adds the number of each image in parts to the text in front of
+// it. An image keeps its number in later turns, so a number from an older turn
+// never points to another image.
+func (a *ChannelAgent) numberImages(parts []llm.ContentPart, numbered map[int]string) {
+	label := 0
+	for i, p := range parts {
+		if p.ImageURL == nil {
+			label = i
+			continue
+		}
+		source := imageSources(parts[i : i+1])[0]
+		if a.imageNumbers[source] == 0 {
+			a.imageNumbers[source] = len(a.imageNumbers) + 1
+		}
+		number := a.imageNumbers[source]
+		numbered[number] = p.ImageURL.URL
+		parts[label].Text += fmt.Sprintf(" (image %d)", number)
+	}
+}
+
 // startEarlierMedia runs earlierMedia in the background, so a text-only main
 // model does not wait for two vision model calls in a row. The caller must
 // receive the result before the turn ends.
-func (a *ChannelAgent) startEarlierMedia(ctx context.Context, cfg *config.Config, question string, recent []*discordgo.Message, botID, botName string, attached ...*discordgo.Message) <-chan *llm.Message {
+func (a *ChannelAgent) startEarlierMedia(ctx context.Context, cfg *config.Config, numbered map[int]string, question string, recent []*discordgo.Message, botID, botName string, attached ...*discordgo.Message) <-chan *llm.Message {
 	media := make(chan *llm.Message, 1)
-	go func() { media <- a.earlierMedia(ctx, cfg, question, recent, botID, botName, attached...) }()
+	go func() { media <- a.earlierMedia(ctx, cfg, numbered, question, recent, botID, botName, attached...) }()
 	return media
 }
 
@@ -709,8 +739,11 @@ func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClie
 		waitingCh:  make(chan queuedMessage, 100),
 		internalCh: make(chan string, 10),
 		reactionCh: make(chan reactionNote, 100),
+		postedCh:   make(chan string, 10),
 		taskCh:     make(chan schedule.Task, 100),
 		logger:     slog.With("server_id", serverID, "channel_id", channelID),
+
+		imageNumbers: make(map[string]int),
 	}
 	a.awaitsAnswer.Store(true)
 	return a
@@ -1001,10 +1034,17 @@ func capHistory(history []llm.Message, limit int) []llm.Message {
 	return sanitizeHistory(history)
 }
 
-// recordPendingReactions records queued reactions before a turn. select picks
+// recordPendingReactions records queued reactions, and texts posted from the
+// background such as a failed image, before a turn. select picks
 // ready channels at random, so a message can be read before a reaction that
 // arrived earlier.
 func (a *ChannelAgent) recordPendingReactions() {
+	for len(a.postedCh) > 0 {
+		text := <-a.postedCh
+		if a.lastSeenID != "" { // the first load reads it from the channel
+			a.history = capHistory(append(a.history, llm.Message{Role: "assistant", Content: text}), a.cfgStore.Get().Agent.HistoryLimit)
+		}
+	}
 	for len(a.reactionCh) > 0 {
 		a.history = recordReaction(a.history, <-a.reactionCh, a.cfgStore.Get().Agent.HistoryLimit)
 	}
@@ -1215,6 +1255,8 @@ func (a *ChannelAgent) prepareMedia(ctx context.Context, cfg *config.Config, msg
 	if describe {
 		if desc := a.describeMedia(ctx, cfg, msg.ContentParts); desc != "" {
 			msg.ContentParts[0].Text += "\n" + mediaDescriptionLabel + desc + "]" // userMessageWithMedia puts the text first
+		} else if !strings.Contains(msg.ContentParts[0].Text, mediaUnseenNote) {
+			msg.ContentParts[0].Text += "\n" + mediaUnseenNote
 		}
 		stripMediaParts(msg, seesImages)
 	}
@@ -1418,10 +1460,12 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	combinedUserMsg := a.buildCombinedUserMessage(ctx, msgs, botID, botName)
 	var sourceImageURLs []string
+	var recentImages map[int]string // filled by startEarlierMedia before the tools run
 	if a.imageGenConfigured(cfg) {
+		recentImages = make(map[int]string)
 		sourceImageURLs = collectImageDataURLs(ctx, a.httpClient, msgs, combinedUserMsg.ContentParts)
 	}
-	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(lastMsg.ChannelID), sendFn, sourceImageURLs, lastMsg.ChannelID, lastMsg.ID), cfg.Agent.MaxReplyParts)
+	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(lastMsg.ChannelID), sendFn, sourceImageURLs, recentImages, lastMsg.ChannelID, lastMsg.ID), cfg.Agent.MaxReplyParts)
 	if a.scheduleStore != nil {
 		// The person who addressed the bot asked for the task, not whoever wrote last.
 		requesterID := lastAuthorID
@@ -1443,7 +1487,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	for _, m := range msgs {
 		attached = append(attached, m.Message, m.ReferencedMessage)
 	}
-	earlierMedia := a.startEarlierMedia(ctx, cfg, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
+	earlierMedia := a.startEarlierMedia(ctx, cfg, recentImages, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
 	a.prepareMedia(ctx, cfg, &combinedUserMsg)
 	systemPrompt := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed)
 
@@ -1527,7 +1571,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	reactFn := func(emoji string) error {
 		return fmt.Errorf("scheduled tasks have no message to react to; use reply")
 	}
-	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(a.channelID), sendFn, nil, a.channelID, ""), cfg.Agent.MaxReplyParts)
+	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(a.channelID), sendFn, nil, nil, a.channelID, ""), cfg.Agent.MaxReplyParts)
 	if a.scheduleStore != nil {
 		tools.RegisterTaskManagementTools(reg, a.scheduleStore, a.serverID)
 	}
@@ -1804,7 +1848,31 @@ func (a *ChannelAgent) buildCombinedUserMessage(ctx context.Context, msgs []*dis
 	for _, m := range msgs {
 		sources = append(sources, m.Message, m.ReferencedMessage)
 	}
-	return userMessageWithMedia(buildCombinedContent(msgs, botID, botName), downloadMediaParts(ctx, a.httpClient, a.images, newDownloadSlots(), true, sources...))
+	text := buildCombinedContent(msgs, botID, botName)
+	media := downloadMediaParts(ctx, a.httpClient, a.images, newDownloadSlots(), true, sources...)
+	if len(media) < countMedia(sources) {
+		text += "\n" + mediaUnseenNote
+	}
+	return userMessageWithMedia(text, media)
+}
+
+// countMedia returns how many different images, GIFs and videos msgs carry.
+func countMedia(msgs []*discordgo.Message) int {
+	urls := make(map[string]bool)
+	for _, m := range msgs {
+		if m == nil {
+			continue
+		}
+		for _, attachment := range m.Attachments {
+			if isModelImage(attachment.ContentType) || strings.HasPrefix(attachment.ContentType, "video/") {
+				urls[attachment.URL] = true
+			}
+		}
+		for _, u := range gifEmbedURLs(m) {
+			urls[u] = true
+		}
+	}
+	return len(urls)
 }
 
 // currentAgentConfig looks up the current per-agent config from the live
@@ -1916,7 +1984,7 @@ func (a *ChannelAgent) imageGenConfigured(cfg *config.Config) bool {
 	return cfg.Tools.Image.APIKey != "" || (agentCfg != nil && agentCfg.Image.APIKey != "")
 }
 
-func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tools.SendFunc, sourceImageURLs []string, sourceChannelID, sourceMessageID string) *tools.ImageGenDeps {
+func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tools.SendFunc, sourceImageURLs []string, recentImages map[int]string, sourceChannelID, sourceMessageID string) *tools.ImageGenDeps {
 	cfg := a.cfgStore.Get()
 
 	apiKey := cfg.Tools.Image.APIKey
@@ -1941,8 +2009,17 @@ func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tool
 		return nil
 	}
 	return &tools.ImageGenDeps{
-		SendImage:       sendImage,
-		SendText:        sendText,
+		SendImage: sendImage,
+		SendText: func(text string) error {
+			err := sendText(text)
+			if err == nil {
+				select {
+				case a.postedCh <- text:
+				default:
+				}
+			}
+			return err
+		},
 		ImageWg:         &a.imageWg,
 		ImageRunning:    &a.imageRunning,
 		Ctx:             a.ctx,
@@ -1950,6 +2027,7 @@ func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tool
 		Model:           model,
 		EditModel:       editModel,
 		SourceImageURLs: sourceImageURLs,
+		RecentImages:    recentImages,
 		Resolution:      resolution,
 		SafetyChecker:   safetyChecker,
 		TimeoutSeconds:  cfg.Tools.Image.TimeoutSeconds,

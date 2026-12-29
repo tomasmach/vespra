@@ -676,6 +676,7 @@ func NewDefaultRegistry(store *memory.Store, serverID string, dedupThreshold flo
 				channelID:       imageGenDeps.SourceChannelID,
 				messageID:       imageGenDeps.SourceMessageID,
 				sourceImageURLs: imageGenDeps.SourceImageURLs,
+				recentImages:    imageGenDeps.RecentImages,
 			})
 			r.Register(&visualMemoryRecallTool{store: imageGenDeps.VisualStore, serverID: imageGenDeps.ServerID})
 		}

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tomasmach/vespra/config"
 	"github.com/tomasmach/vespra/llm"
@@ -127,7 +128,7 @@ func TestImageGenCalledFlagSetOnSuccessfulCAS(t *testing.T) {
 	deps.Ctx = cancelledCtx
 	result, r := dispatchImageTool(t, deps, "generate_image", `{"prompt":"test prompt"}`)
 
-	if !strings.Contains(result, "Image generation started") {
+	if !strings.HasPrefix(result, "Started") {
 		t.Errorf("unexpected result: %q", result)
 	}
 	if !r.ImageGenCalled {
@@ -193,6 +194,83 @@ func TestImageGenNSFWBlocked(t *testing.T) {
 	}
 	if sent.filename != "" {
 		t.Error("SendImage should NOT be called when NSFW is flagged")
+	}
+}
+
+// Nano Banana sends no has_nsfw_concepts, so a missing one must not cost the image.
+func TestImageGenSendsImageFalDoesNotFlag(t *testing.T) {
+	for _, tt := range []struct {
+		safetyChecker bool
+		wantTolerance string
+	}{{true, "4"}, {false, "6"}} {
+		var call falCall
+		deps, sent := newImageGenDeps(t, falAnswering(t, &call, "jpeg", `{"images":[{"url":"IMAGE_URL"}]}`))
+		deps.SafetyChecker = tt.safetyChecker
+		dispatchImageTool(t, deps, "generate_image", `{"prompt":"test"}`)
+
+		if sent.filename != "generated.png" || len(sent.texts) != 0 {
+			t.Errorf("safety checker %v: sent file %q and texts %q, want the image only", tt.safetyChecker, sent.filename, sent.texts)
+		}
+		if got := call.body["safety_tolerance"]; got != tt.wantTolerance {
+			t.Errorf("safety checker %v: safety_tolerance = %v, want %s", tt.safetyChecker, got, tt.wantTolerance)
+		}
+	}
+}
+
+func TestImageGenMakesThreeImagesOfOneTurnInOrder(t *testing.T) {
+	var running, overlaps atomic.Int32
+	var prompts []string
+	deps, _ := newImageGenDeps(t, func(w http.ResponseWriter, r *http.Request) {
+		if running.Add(1) > 1 {
+			overlaps.Add(1)
+		}
+		defer running.Add(-1)
+		var body struct{ Prompt string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		prompts = append(prompts, body.Prompt)
+		time.Sleep(20 * time.Millisecond)
+		http.Error(w, "{}", http.StatusInternalServerError)
+	})
+	noop := func(string) error { return nil }
+	r := tools.NewDefaultRegistry(nil, "", 0, 0, noop, noop, nil, deps, 2)
+	var results []string
+	for i := range 4 {
+		result, err := r.Dispatch(context.Background(), "generate_image", json.RawMessage(fmt.Sprintf(`{"prompt":"image %d"}`, i+1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		results = append(results, result)
+	}
+	if !deps.ImageRunning.Load() {
+		t.Error("ImageRunning = false while images are waiting")
+	}
+	deps.ImageWg.Wait()
+
+	if want := []string{"image 1", "image 2", "image 3"}; !slices.Equal(prompts, want) || overlaps.Load() != 0 {
+		t.Errorf("fal got %q with %d overlaps, want %q one after another", prompts, overlaps.Load(), want)
+	}
+	if !strings.Contains(results[3], "at most 3 images") {
+		t.Errorf("fourth call returned %q, want a refusal", results[3])
+	}
+	if deps.ImageRunning.Load() {
+		t.Error("ImageRunning = true after the last image")
+	}
+}
+
+func TestImageGenEditsNumberedImageWithTheAttachedOne(t *testing.T) {
+	var call falCall
+	deps, _ := newImageGenDeps(t, falAnswering(t, &call, "edited", `{"images":[{"url":"IMAGE_URL"}]}`))
+	deps.SourceImageURLs = []string{"data:image/png;base64,attached"}
+	deps.RecentImages = map[int]string{7: "data:image/png;base64,recent"}
+	dispatchImageTool(t, deps, "generate_image", `{"prompt":"put them together","image_numbers":[7]}`)
+
+	if call.path != "/fal-ai/nano-banana-2/edit" {
+		t.Errorf("path = %q, want the edit endpoint", call.path)
+	}
+	if got, want := fmt.Sprint(call.body["image_urls"]), "[data:image/png;base64,recent data:image/png;base64,attached]"; got != want {
+		t.Errorf("image_urls = %s, want %s", got, want)
 	}
 }
 
@@ -345,6 +423,17 @@ func TestVisualMemoryRecallToolReturnsReferenceIDs(t *testing.T) {
 
 	if !strings.Contains(result, id) || !strings.Contains(result, "Alice in a red jacket") {
 		t.Fatalf("recall result did not include saved reference: %q", result)
+	}
+}
+
+func TestVisualMemoryRecallWithoutMatchListsSavedLabels(t *testing.T) {
+	deps, _ := newImageGenDeps(t, http.NotFound)
+	deps.VisualStore, deps.ServerID = newToolTestStore(t), "srv1"
+	saveAliceReference(t, deps.VisualStore)
+	result, _ := dispatchImageTool(t, deps, "visual_memory_recall", `{"query":"her sister"}`)
+
+	if want := "Nothing matches. Saved labels: Alice"; result != want {
+		t.Errorf("result = %q, want %q", result, want)
 	}
 }
 
