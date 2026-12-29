@@ -38,6 +38,7 @@ type contextTestServer struct {
 	quoted          []string // IDs of the messages those reply to
 	reacted         []string // IDs of the messages the bot reacted to
 	postStatus      int      // HTTP status that refuses each message of the bot; 0 accepts them
+	messageDeleted  bool     // Discord refuses reactions, because the message is gone
 	reactions       []string // emoji of each reaction the bot added, as Discord got it
 }
 
@@ -129,6 +130,9 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 				rec.quoted = append(rec.quoted, message.Reference.MessageID)
 			}
 			fmt.Fprint(w, `{"id":"reply"}`)
+		case req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/reactions/") && rec.messageDeleted:
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"message":"Unknown Message","code":10008}`)
 		case req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/reactions/"):
 			_, message, _ := strings.Cut(req.URL.Path, "/messages/")
 			messageID, _, _ := strings.Cut(message, "/")
@@ -461,6 +465,18 @@ func TestTextAddedAfterTheReplyIsNotRecordedAsTheAnswer(t *testing.T) {
 	logged, _, err := a.resources.Memory.ListConversations(context.Background(), "channel", 10, 0)
 	if err != nil || len(logged) != 1 || logged[0].Response != "Midnight stojí 50 eur." {
 		t.Errorf("conversation log = %+v, %v, want the reply that was sent", logged, err)
+	}
+}
+
+// The reported case: somebody deleted the message, so the reaction after the
+// answer failed, and the bot posted its remark about the finished work.
+func TestFailedReactionDoesNotAddAMessageAfterTheAnswer(t *testing.T) {
+	a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil,
+		toolStep("", "reply", `{"content":"Padesát."}`), toolStep("", "react", `{"emoji":"👍"}`), textStep("I have replied to the message."))
+	rec.messageDeleted = true
+	sayInChannel(a, 100, "<@bot> kolik stojí pivo?")
+	if want := []string{"Padesát."}; !slices.Equal(rec.sent, want) {
+		t.Errorf("sent %q, want %q", rec.sent, want)
 	}
 }
 
