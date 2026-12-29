@@ -310,10 +310,10 @@ func TestBuildCombinedContent(t *testing.T) {
 		msgAt("bob", "world", quick),
 		msgAt("alice", "again", later),
 	}, "", "")
-	want := "[3 messages arrived rapidly in quick succession]\n\n" +
+	want := "[3 new messages. Answer those meant for you.]\n" +
 		"[" + first.Format(messageTimeLayout) + "] alice (<@alice>): hello\n" +
 		"[" + quick.Format(messageTimeLayout) + "] bob (<@bob>): world\n" +
-		"[" + later.Format(messageTimeLayout) + "] alice (<@alice>): again (+2s)"
+		"[" + later.Format(messageTimeLayout) + "] alice (<@alice>): again"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
@@ -483,7 +483,7 @@ func runMediaTurn(t *testing.T, baseURL string, userMsg llm.Message) (*ChannelAg
 		mode:         config.ModeAll,
 		systemPrompt: "system",
 		sendFn:       send,
-		reg:          tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts),
+		reg:          tools.NewDefaultRegistry(nil, "", 0, 0, send, nil, nil, nil, cfg.Agent.MaxReplyParts),
 		llmMsgs:      []llm.Message{userMsg},
 		userMsgText:  "mach: read the comments in the picture",
 		addressed:    true,
@@ -715,97 +715,6 @@ func TestSanitizeHistory(t *testing.T) {
 	}
 }
 
-func TestShouldSuppressSmartMode(t *testing.T) {
-	tests := []struct {
-		name       string
-		mode       string
-		hasContent bool
-		replied    bool
-		reacted    bool
-		addressed  bool
-		internal   bool
-		webSearch  bool
-		imageGen   bool
-		want       bool
-	}{
-		{
-			name:       "normal suppression: smart, non-addressed, no flags",
-			mode:       "smart",
-			hasContent: true,
-			want:       true,
-		},
-		{
-			name:       "internal messages not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			internal:   true,
-			want:       false,
-		},
-		{
-			name:       "web search not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			webSearch:  true,
-			want:       false,
-		},
-		{
-			name:       "image gen not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			imageGen:   true,
-			want:       false,
-		},
-		{
-			name:       "addressed not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			addressed:  true,
-			want:       false,
-		},
-		{
-			name:       "non-smart mode not suppressed",
-			mode:       config.ModeAll,
-			hasContent: true,
-			want:       false,
-		},
-		{
-			name:       "replied not suppressed",
-			mode:       "smart",
-			hasContent: true,
-			replied:    true,
-			want:       false,
-		},
-		{
-			// Reacted=true means the bot only reacted (emoji) and did not reply.
-			// A react-only turn still suppresses smart mode — there is no text
-			// response to deliver, so suppression is correct behaviour.
-			name:       "reacted does not prevent suppression",
-			mode:       "smart",
-			hasContent: true,
-			reacted:    true,
-			want:       true,
-		},
-		{
-			name: "no content not suppressed",
-			mode: "smart",
-			want: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			reg := tools.NewRegistry()
-			reg.Replied = tt.replied
-			reg.Reacted = tt.reacted
-			reg.WebSearchCalled = tt.webSearch
-			reg.ImageGenCalled = tt.imageGen
-			got := shouldSuppressSmartMode(tt.mode, tt.hasContent, reg, tt.addressed, tt.internal)
-			if got != tt.want {
-				t.Errorf("shouldSuppressSmartMode() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestSendAllowedWindowExpiry(t *testing.T) {
 	for _, limit := range []int{2, 3} {
 		cfgStore := config.NewStoreFromConfig(&config.Config{
@@ -834,22 +743,21 @@ func TestSendAllowedWindowExpiry(t *testing.T) {
 
 func TestBuildSystemPromptSmartMode(t *testing.T) {
 	const (
-		smart   = "smart mode"
-		respond = "MUST respond"
-		decide  = "Decide whether to respond"
+		smart  = "smart mode"
+		decide = "Decide whether to respond"
 	)
 	for _, tt := range []struct {
 		mode      string
 		addressed bool
 		want      []string
 	}{
-		{config.ModeSmart, true, []string{smart, respond}},
+		{config.ModeSmart, true, nil},
 		{config.ModeSmart, false, []string{smart, decide}},
 		{config.ModeAll, false, nil},
 	} {
 		a := &ChannelAgent{soulText: "You are a test bot."}
 		got := a.buildSystemPrompt(&config.Config{}, tt.mode, "test-chan", nil, "TestBot", tt.addressed)
-		for _, s := range []string{smart, respond, decide} {
+		for _, s := range []string{smart, decide} {
 			if want := slices.Contains(tt.want, s); strings.Contains(got, s) != want {
 				t.Errorf("mode %s, addressed %v: prompt contains %q = %v, want %v", tt.mode, tt.addressed, s, !want, want)
 			}
@@ -1000,10 +908,8 @@ func TestIsAddressedToBotNameMention(t *testing.T) {
 func TestProducedNoOutput(t *testing.T) {
 	tests := []struct {
 		name       string
-		internal   bool
 		replied    bool
 		imageGen   bool
-		webSearch  bool
 		reacted    bool
 		hasContent bool
 		addressed  bool
@@ -1033,22 +939,10 @@ func TestProducedNoOutput(t *testing.T) {
 			want:      false,
 		},
 		{
-			name:      "web search produced output",
-			addressed: true,
-			webSearch: true,
-			want:      false,
-		},
-		{
 			name:       "has content produced output",
 			addressed:  true,
 			hasContent: true,
 			want:       false,
-		},
-		{
-			name:      "internal produced output",
-			internal:  true,
-			addressed: true,
-			want:      false,
 		},
 		{
 			name: "non-addressed produced output",
@@ -1060,9 +954,8 @@ func TestProducedNoOutput(t *testing.T) {
 			reg := tools.NewRegistry()
 			reg.Replied = tt.replied
 			reg.ImageGenCalled = tt.imageGen
-			reg.WebSearchCalled = tt.webSearch
 			reg.Reacted = tt.reacted
-			got := producedNoOutput(tt.internal, reg, tt.hasContent, tt.addressed)
+			got := producedNoOutput(reg, tt.hasContent, tt.addressed)
 			if got != tt.want {
 				t.Errorf("producedNoOutput() = %v, want %v", got, tt.want)
 			}
@@ -1534,7 +1427,7 @@ func TestTurnAnswersWhenToolRoundsRunOut(t *testing.T) {
 				return nil
 			}
 			searches := 0
-			reg := tools.NewReplyOnlyRegistry(send, func(string) error { return nil }, cfg.Agent.MaxReplyParts)
+			reg := tools.NewDefaultRegistry(nil, "", 0, 0, send, nil, nil, nil, cfg.Agent.MaxReplyParts)
 			reg.Register(endlessSearchTool{calls: &searches})
 			request := llm.Message{Role: "user", Content: "mach (<@1>): <@bot> sepiš celou story"}
 			a.processTurn(context.Background(), cfg, turnParams{

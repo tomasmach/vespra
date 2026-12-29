@@ -103,16 +103,13 @@ func (t *webFetchTool) client() *http.Client {
 
 func (t *webFetchTool) Name() string { return ToolNameWebFetch }
 func (t *webFetchTool) Description() string {
-	return "Fetch a web page and extract its readable text content. " +
-		"Use when you need to read actual page content — to get current data, " +
-		"read an article, or inspect a URL the user shared. " +
-		"Do NOT use just to provide a link to the user."
+	return "Read the text of a web page someone linked or a search found. It cannot read Discord links and uploads, logins or images. Do not guess addresses."
 }
 func (t *webFetchTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "url": {"type": "string", "description": "The URL to fetch."}
+            "url": {"type": "string"}
         },
         "required": ["url"]
     }`)
@@ -148,6 +145,9 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return "Error: this address does not exist (HTTP 404). Do not guess another one, search for it.", nil
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Sprintf("Error: HTTP %s", resp.Status), nil
 	}

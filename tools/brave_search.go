@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -19,21 +20,28 @@ type braveSearchResponse struct {
 			Title       string `json:"title"`
 			URL         string `json:"url"`
 			Description string `json:"description"`
+			Age         string `json:"age"`
+			// Further passages of the page; not every Brave plan has them.
+			ExtraSnippets []string `json:"extra_snippets"`
 		} `json:"results"`
 	} `json:"web"`
 }
 
 type braveClient struct {
-	apiKey string
+	apiKey  string
+	baseURL string // for testing
 }
 
 func newBraveClient(apiKey string) *braveClient {
-	return &braveClient{apiKey: apiKey}
+	return &braveClient{apiKey: apiKey, baseURL: braveSearchAPIBase}
 }
 
-func (c *braveClient) searchToMarkdown(ctx context.Context, query string, count int) (string, error) {
-	params := url.Values{"q": {query}, "count": {strconv.Itoa(count)}, "offset": {"0"}, "mkt": {"en-US"}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, braveSearchAPIBase+"?"+params.Encode(), nil)
+func (c *braveClient) searchToMarkdown(ctx context.Context, query, language string, count int) (string, error) {
+	params := url.Values{"q": {query}, "count": {strconv.Itoa(count)}, "country": {"ALL"}, "text_decorations": {"false"}}
+	if language != "" {
+		params.Set("search_lang", language)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"?"+params.Encode(), nil)
 	if err != nil {
 		return "", fmt.Errorf("create request: %w", err)
 	}
@@ -63,7 +71,15 @@ func (c *braveClient) searchToMarkdown(ctx context.Context, query string, count 
 
 	var sb strings.Builder
 	for i, r := range results {
-		fmt.Fprintf(&sb, "**%d. %s**\n\n%s\n\n%s\n\n", i+1, r.Title, r.Description, r.URL)
+		fmt.Fprintf(&sb, "%d. %s", i+1, r.Title)
+		if r.Age != "" {
+			fmt.Fprintf(&sb, " (%s)", r.Age)
+		}
+		fmt.Fprintf(&sb, "\n%s\n%s\n", r.URL, r.Description)
+		for _, snippet := range r.ExtraSnippets[:min(len(r.ExtraSnippets), 2)] {
+			fmt.Fprintln(&sb, snippet)
+		}
+		sb.WriteString("\n")
 	}
-	return sb.String(), nil
+	return html.UnescapeString(sb.String()), nil
 }
