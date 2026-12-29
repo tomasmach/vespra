@@ -601,8 +601,8 @@ func TestRunningTurnSurvivesShutdownButNotRestart(t *testing.T) {
 	}{
 		{"shutdown", shutDown, false, []string{"done"}},
 		{"restart", restart, false, nil},
-		{"shutdown during a web search", shutDown, true, []string{"searching", "done"}},
-		{"restart during a web search", restart, true, []string{"searching"}},
+		{"shutdown during a web search", shutDown, true, []string{"done"}},
+		{"restart during a web search", restart, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			asked, answer := make(chan struct{}), make(chan struct{})
@@ -861,7 +861,7 @@ func TestScheduledTaskRunsOnChannelAgent(t *testing.T) {
 			offers := func(chat int, name string) bool {
 				return slices.ContainsFunc(chats[chat].Tools, func(def llm.ToolDefinition) bool { return def.Function.Name == name })
 			}
-			if offers(0, "schedule_task") || !offers(0, "list_tasks") || !offers(0, "cancel_task") {
+			if offers(0, "schedule_task") || offers(0, "react") || !offers(0, "list_tasks") || !offers(0, "cancel_task") {
 				t.Errorf("scheduled turn tools: %+v", chats[0].Tools)
 			}
 			if offers(0, "search_messages") == tc.dm {
