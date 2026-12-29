@@ -23,6 +23,7 @@ import (
 // Tool name constants used across packages to avoid stringly-typed checks.
 const (
 	ToolNameReply              = "reply"
+	ToolNameReact              = "react"
 	ToolNameWebSearch          = "web_search"
 	ToolNameWebFetch           = "web_fetch"
 	ToolNameSearchMessages     = "search_messages"
@@ -581,9 +582,9 @@ type reactTool struct {
 	reacted *bool
 }
 
-func (t *reactTool) Name() string { return "react" }
+func (t *reactTool) Name() string { return ToolNameReact }
 func (t *reactTool) Description() string {
-	return "Add an emoji reaction to the user's message."
+	return "Add an emoji reaction to the user's message. Use it now and then, when a message is really funny, great or sad, or when a reaction says enough without a reply. Most messages get none."
 }
 func (t *reactTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{

@@ -128,6 +128,7 @@ type ChannelAgent struct {
 	sendMu            sync.Mutex     // guards sendTimestamps
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
 	awaitsAnswer      atomic.Bool    // true from a post of the bot, or the start of the agent, to the next message
+	answered          atomic.Bool    // true while a turn goes on after its answer, for example to save a memory; the bot does not show as typing then
 	lastPost          atomic.Int64   // UnixNano of the bot's newest post
 	spokeUpAt         time.Time      // when the bot last joined in on its own in smart mode
 	followUps         int            // answers in a row to people who did not address the bot
@@ -2208,6 +2209,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			request = append(request, llm.Message{Role: "user", Content: toolLimitNote})
 			defs = slices.DeleteFunc(defs, func(d llm.ToolDefinition) bool { return d.Function.Name != tools.ToolNameReply })
 		}
+		a.answered.Store(tp.reg.Replied && !tp.reg.NewResults)
 		choice, err := a.llm.Chat(ctx, request, defs, chatOpts)
 		if err != nil {
 			a.logger.Error("llm chat error", "error", err, "model", cmp.Or(chatOpts.Model, cfg.LLM.Model))
@@ -2225,6 +2227,9 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			break
 		}
 
+		if slices.ContainsFunc(choice.Message.ToolCalls, func(tc llm.ToolCall) bool { return tools.ReturnsContent(tc.Function.Name) }) {
+			a.answered.Store(false)
+		}
 		tp.llmMsgs = append(tp.llmMsgs, choice.Message)
 		mayAnswer := !tp.reg.Replied || tp.reg.NewResults
 		repliesBefore := tp.reg.ReplyCount
@@ -2251,7 +2256,8 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 				result = fmt.Sprintf("Error: %s", err)
 			}
 			imageNotStarted := tc.Function.Name == tools.ToolNameImageGen && !tp.reg.ImageGenCalled
-			if tools.ReturnsContent(tc.Function.Name) || strings.HasPrefix(result, "Error") || imageNotStarted {
+			failed := strings.HasPrefix(result, "Error") && tc.Function.Name != tools.ToolNameReact // nobody has to hear about a missing reaction
+			if tools.ReturnsContent(tc.Function.Name) || failed || imageNotStarted {
 				needsNextStep = true
 			}
 			toolCalls = append(toolCalls, toolCallRecord{Name: tc.Function.Name, Result: result})
@@ -2489,19 +2495,26 @@ func (a *ChannelAgent) runMemoryExtraction(ctx context.Context, history []llm.Me
 	}()
 }
 
-// startTyping sends a typing indicator immediately and refreshes every 8 seconds
-// until the returned cancel function is called.
+var typingRefresh = 8 * time.Second // variable for testing
+
+// startTyping sends a typing indicator immediately and refreshes it every
+// typingRefresh, except while a.answered is true, until the returned cancel
+// function is called.
 func (a *ChannelAgent) startTyping(ctx context.Context) context.CancelFunc {
+	a.answered.Store(false)
 	typingCtx, cancel := context.WithCancel(ctx)
 	go func() {
 		if err := a.resources.Session.ChannelTyping(a.channelID); err != nil {
 			a.logger.Warn("channel typing error", "error", err, "channel_id", a.channelID)
 		}
-		ticker := time.NewTicker(8 * time.Second)
+		ticker := time.NewTicker(typingRefresh)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
+				if a.answered.Load() {
+					continue
+				}
 				if err := a.resources.Session.ChannelTyping(a.channelID); err != nil {
 					a.logger.Debug("channel typing refresh error", "error", err, "channel_id", a.channelID)
 				}
