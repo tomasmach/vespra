@@ -66,7 +66,7 @@ func (c *braveClient) searchToMarkdown(ctx context.Context, query, language stri
 	results := braveResp.Web.Results
 	slog.Debug("brave search completed", "query", query, "results", len(results))
 	if len(results) == 0 {
-		return "No results found.", nil
+		return noSearchResults, nil
 	}
 
 	var sb strings.Builder

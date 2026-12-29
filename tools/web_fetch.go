@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"syscall"
@@ -104,7 +105,7 @@ func (t *webFetchTool) client() *http.Client {
 func (t *webFetchTool) Name() string { return ToolNameWebFetch }
 func (t *webFetchTool) Description() string {
 	return "Fetch a web page and extract its readable text content. " +
-		"Use when you need to read actual page content: to get current data, read an article, or inspect a URL the user shared. " +
+		"Use when you need to read actual page content: to get current data such as stock, prices or opening hours, read an article, or inspect a URL the user shared. " +
 		"Do NOT use just to provide a link to the user. It cannot read Discord links and uploads, logins or images. Do not guess addresses."
 }
 func (t *webFetchTool) Parameters() json.RawMessage {
@@ -179,7 +180,20 @@ func (t *webFetchTool) Call(ctx context.Context, args json.RawMessage) (string, 
 	if text == "" {
 		return "No readable text content found on the page.", nil
 	}
+	if final := resp.Request.URL; !samePage(req.URL, final) {
+		text = fmt.Sprintf("[Redirected to %s. This can be another page than the one you asked for: shops send the address of a product they no longer sell to a list of other products.]\n\n%s", final, text)
+	}
 	return text, nil
+}
+
+// samePage reports whether two addresses differ only in what sites commonly
+// redirect without changing the page: the scheme, www, a trailing slash, the
+// letter case or the query.
+func samePage(a, b *url.URL) bool {
+	normalize := func(u *url.URL) string {
+		return strings.ToLower(strings.TrimPrefix(u.Hostname(), "www.") + strings.TrimRight(u.Path, "/"))
+	}
+	return normalize(a) == normalize(b)
 }
 
 // readPageText returns the text of a page, or more than maxOutputChars of its
