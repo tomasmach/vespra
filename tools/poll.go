@@ -37,7 +37,7 @@ type createPollTool struct {
 
 func (t *createPollTool) Name() string { return ToolNameCreatePoll }
 func (t *createPollTool) Description() string {
-	return "Post a Discord poll when someone asks for one or people cannot agree. One per turn."
+	return "Post a native Discord poll in this channel, for example when people disagree about where to go or what to pick. One poll per turn."
 }
 func (t *createPollTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{` +

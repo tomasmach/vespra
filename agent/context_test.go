@@ -968,7 +968,8 @@ func TestBotUsesARestrictedEmojiOnlyWithItsRole(t *testing.T) {
 				t.Fatal(err)
 			}
 			prompt, _ := a.buildSystemPrompt(a.cfgStore.Get(), config.ModeAll, "channel", nil, "Vespra", true)
-			if got := strings.Count(prompt, ":cat:"); got != tc.listed {
+			_, list, _ := strings.Cut(prompt, "not in every message.\n")
+			if got := strings.Count(list, ":cat:"); got != tc.listed {
 				t.Errorf("prompt lists :cat: %d times, want %d", got, tc.listed)
 			}
 			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})

@@ -260,7 +260,7 @@ func messageLine(m *discordgo.Message, botID, botName string) string {
 	if m.ReferencedMessage != nil && m.ReferencedMessage.Author != nil {
 		quoted := *m.ReferencedMessage
 		if quoted.Author.ID == botID {
-			quoted.Content = withoutHabits(quoted.Content, []string{m.Author.ID}, isEmojiTag)
+			quoted.Content = withoutLeadingTag(quoted.Content, []string{m.Author.ID})
 		}
 		return fmt.Sprintf("%s (replying to %s: %q): %s",
 			authorLabel(m),
@@ -1655,15 +1655,15 @@ func mergeMemories(userMems, contentMems []memory.MemoryRow, limit int) []memory
 
 // buildSystemPrompt returns the instructions for one turn and the length of
 // their start that stays the same between turns. Providers cache a prompt only
-// up to the first difference, so the time, the memories and the smart mode
-// instruction come last.
+// up to the first difference, so the time and the memories come after it. How to
+// read the channel follows them: with the memories last the answers got worse.
 func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID string, memories []memory.MemoryRow, botName string, addressed bool) (string, int) {
 	var sb strings.Builder
 	if botName != "" {
 		fmt.Fprintf(&sb, "Your Discord username is %s.\n\n", botName)
 	}
 	sb.WriteString(a.soulText)
-	sb.WriteString("\n\nMessages show people as `Name (<@123>)`. Use the name. Write the tag `<@123>` only to notify someone, not for the person you answer. A plain @Name notifies nobody.")
+	sb.WriteString("\n\nMessages name each person with their mention tag, like `Name (<@123>)`. Write a tag like `<@123>` only when you want to notify that person; otherwise use their name. A plain @Name notifies nobody.")
 	sb.WriteString("\n\n")
 	sb.WriteString(soul.Humanizer)
 	sb.WriteString("\n")
@@ -1673,9 +1673,6 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 	}
 	if a.serverID != "" && !strings.HasPrefix(a.serverID, "DM:") && a.resources != nil {
 		sb.WriteString(a.resources.emojiPrompt(a.serverID))
-	}
-	if !strings.HasPrefix(a.serverID, "DM:") {
-		sb.WriteString(channelContextPrompt)
 	}
 	fixedLen := sb.Len()
 
@@ -1715,6 +1712,9 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 			fmt.Fprintf(&sb, "- (%s%s) %s\n", about, ageStr, m.Content)
 		}
 	}
+	if !strings.HasPrefix(a.serverID, "DM:") {
+		sb.WriteString(channelContextPrompt)
+	}
 	if mode == config.ModeSmart && !addressed {
 		sb.WriteString("\n\nYou are in smart mode. Decide whether to respond:\n- RESPOND when someone asks the channel a question, continues a conversation with you, mentions your name or shares something relevant to you.\n- STAY SILENT (no output at all, not even a reason) when people are talking to each other. Silence is the default.\nUse `react` sparingly.")
 	}
@@ -1728,9 +1728,11 @@ const channelContextPrompt = `
 
 ## Reading the channel
 
-The earlier messages are this channel's recent conversation, oldest first. People's messages start with the time they were sent, and people wrote most of them to each other. The assistant messages are yours.
+The messages before the last one are this channel's recent conversation, oldest first. People's messages start with the time they were sent. People wrote most of them to each other, not to you. The assistant messages are yours.
 
-Answer only the last message. Read it as the next line of that conversation. A short or vague one ("and why?", "explain it to him") refers to what people were just talking about, so find it above, also in other people's messages. When someone passes on another person's question, answer that question. Ask what they mean only when the conversation gives no clue. A lone "?" after your message means they did not understand you, so explain it plainly. Do not return to older messages on your own. A long gap usually means the older topic is over.`
+The last message is the one you answer. Read it as the next line of that conversation. A short or vague message ("how much?", "and why?", "explain it to him") continues what people were just talking about, so work out from the messages before it what it refers to, including messages written by other people, and answer that. When someone repeats or passes on another person's question to you, answer that question. Ask what someone means only when the conversation gives no clue.
+
+Answer only the last message. Do not reply to, revisit, or correct older messages on your own. A long gap before the last message usually means the older topic is over.`
 
 const emojiRefreshInterval = 10 * time.Minute
 
@@ -1800,33 +1802,42 @@ func (r *AgentResources) emojiPrompt(guildID string) string {
 	return formatServerEmoji(emojis, botRoles, r.emojiMeanings)
 }
 
-// formatServerEmoji lists the usable custom emoji by name for the system
-// prompt, the most used ones with their meaning; withServerEmoji turns the
-// names into tags. Other emoji are skipped because Discord does not render
-// them. The order is the server's own, so that new counts change
-// little of a prompt the provider caches.
+// formatServerEmoji lists usable custom emoji by name for the system prompt,
+// with their meaning when it is known; withServerEmoji turns the names into
+// tags. It lists at most maxListedEmoji, first the most used ones with a
+// meaning, because a long list made the answers worse. Other emoji are skipped
+// because Discord does not render them. The order is the server's own, so that
+// new counts change little of a prompt the provider caches.
 func formatServerEmoji(emojis []*discordgo.Emoji, botRoles []string, meanings map[string]memory.EmojiMeaning) string {
-	var usable, described []*discordgo.Emoji
-	for _, e := range emojis {
-		if e == nil || e.ID == "" || e.Name == "" || !usableEmoji(e, botRoles) {
-			continue
+	meaning := func(e *discordgo.Emoji) string {
+		if m := meanings[e.ID]; m.Name == e.Name {
+			return m.Meaning
 		}
-		usable = append(usable, e)
-		if m := meanings[e.ID]; m.Meaning != "" && m.Name == e.Name {
-			described = append(described, e)
-		}
+		return ""
 	}
+	usable := slices.DeleteFunc(slices.Clone(emojis), func(e *discordgo.Emoji) bool {
+		return e == nil || e.ID == "" || e.Name == "" || !usableEmoji(e, botRoles)
+	})
 	if len(usable) == 0 {
 		return ""
 	}
-	slices.SortStableFunc(described, func(a, b *discordgo.Emoji) int { return meanings[b.ID].Uses - meanings[a.ID].Uses })
-	described = described[:min(maxDescribedEmoji, len(described))]
+	rank := func(e *discordgo.Emoji) int {
+		if meaning(e) == "" {
+			return -1
+		}
+		return meanings[e.ID].Uses
+	}
+	best := slices.Clone(usable)
+	slices.SortStableFunc(best, func(a, b *discordgo.Emoji) int { return rank(b) - rank(a) })
+	best = best[:min(maxListedEmoji, len(best))]
+	listed := slices.DeleteFunc(usable, func(e *discordgo.Emoji) bool { return !slices.Contains(best, e) })
+
 	var names []string
 	var sb strings.Builder
-	sb.WriteString("\n\n## Server emoji\nThis server has its own emoji. Write or react with a name exactly as listed. Pick one by its meaning; most messages need none.\n")
-	for _, e := range usable {
-		if slices.Contains(described, e) {
-			fmt.Fprintf(&sb, ":%s: %s\n", e.Name, meanings[e.ID].Meaning)
+	fmt.Fprintf(&sb, "\n\n## Server emoji\nThis server has its own custom emoji. To use one, write its name exactly as listed, for example :%s:. The react tool accepts the same names. Use them now and then where a member of this server would, by their meaning, not in every message.\n", listed[0].Name)
+	for _, e := range listed {
+		if m := meaning(e); m != "" {
+			fmt.Fprintf(&sb, ":%s: %s\n", e.Name, m)
 		} else {
 			names = append(names, ":"+e.Name+":")
 		}
@@ -2123,7 +2134,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			break
 		}
 
-		request := buildMessages(tp.systemPrompt, slices.Concat(a.historyWithoutHabits(tp.llmMsgs[:turnStart]), tp.llmMsgs[turnStart:]))
+		request := buildMessages(tp.systemPrompt, slices.Concat(historyWithoutTags(tp.llmMsgs[:turnStart]), tp.llmMsgs[turnStart:]))
 		request[0].FixedLen = tp.fixedLen
 		if tp.earlierMedia != nil {
 			request = slices.Insert(request, 1, *tp.earlierMedia) // after the system prompt
@@ -2450,10 +2461,9 @@ var (
 	lineAuthorRe = regexp.MustCompile(`(?m)^.*? \(<@(\d+)>\)(?:: | \(replying to )`)
 )
 
-// historyWithoutHabits returns a copy of msgs in which the bot's own messages
-// went through withoutHabits.
-func (a *ChannelAgent) historyWithoutHabits(msgs []llm.Message) []llm.Message {
-	isEmoji := func(name, id string) bool { return isEmojiTag(name, id) || a.serverEmoji(name, id) != nil }
+// historyWithoutTags returns a copy of msgs in which the bot's own messages
+// went through withoutLeadingTag.
+func historyWithoutTags(msgs []llm.Message) []llm.Message {
 	var answered []string
 	out := slices.Clone(msgs)
 	for i := range out {
@@ -2469,11 +2479,11 @@ func (a *ChannelAgent) historyWithoutHabits(msgs []llm.Message) []llm.Message {
 				answered = append(answered, author[1])
 			}
 		case "assistant":
-			m.Content = withoutHabits(m.Content, answered, isEmoji)
+			m.Content = withoutLeadingTag(m.Content, answered)
 			m.ToolCalls = slices.Clone(m.ToolCalls)
 			for j := range m.ToolCalls {
 				if call := &m.ToolCalls[j].Function; call.Name == tools.ToolNameReply {
-					call.Arguments = replyWithoutHabits(call.Arguments, answered, isEmoji)
+					call.Arguments = replyWithoutLeadingTag(call.Arguments, answered)
 				}
 			}
 		}
@@ -2481,36 +2491,25 @@ func (a *ChannelAgent) historyWithoutHabits(msgs []llm.Message) []llm.Message {
 	return out
 }
 
-func isEmojiTag(_, id string) bool { return id != "" }
-
-// withoutHabits removes from a message of the bot its custom emoji and the
-// leading tag of a person it answers. A model that sees these in its earlier
-// messages repeats them in every new one. A message of nothing else keeps them.
-func withoutHabits(text string, answered []string, isEmoji func(name, id string) bool) string {
+// withoutLeadingTag removes from a message of the bot the leading tag of a
+// person it answers. A model that sees it in its earlier messages repeats it in
+// every new one. A message of nothing else keeps it.
+func withoutLeadingTag(text string, answered []string) string {
 	if tag := leadingTagRe.FindStringSubmatch(text); tag != nil && slices.Contains(answered, tag[1]) {
-		text = cmp.Or(text[len(tag[0]):], text)
+		return cmp.Or(text[len(tag[0]):], text)
 	}
-	stripped := replaceEmoji(text, func(match, _, name, id string) string {
-		if isEmoji(name, id) {
-			return ""
-		}
-		return match
-	})
-	if stripped == text {
-		return text
-	}
-	return cmp.Or(strings.TrimSpace(stripped), text)
+	return text
 }
 
-// replyWithoutHabits is withoutHabits for the JSON arguments of a reply call.
-func replyWithoutHabits(args string, answered []string, isEmoji func(name, id string) bool) string {
+// replyWithoutLeadingTag is withoutLeadingTag for the JSON arguments of a reply call.
+func replyWithoutLeadingTag(args string, answered []string) string {
 	var reply struct {
 		Content string `json:"content"`
 	}
 	if err := json.Unmarshal([]byte(args), &reply); err != nil {
 		return args
 	}
-	text := withoutHabits(reply.Content, answered, isEmoji)
+	text := withoutLeadingTag(reply.Content, answered)
 	if text == reply.Content {
 		return args
 	}

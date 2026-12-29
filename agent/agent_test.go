@@ -792,12 +792,12 @@ func TestBuildSystemPromptKeepsTheSameStartBetweenTurns(t *testing.T) {
 	if fixed != second[:secondLen] {
 		t.Errorf("the fixed part differs between turns:\n%s\n---\n%s", fixed, second[:secondLen])
 	}
-	for _, part := range []string{a.soulText, soul.Humanizer, soul.DiscordFormatting, channelContextPrompt} {
+	for _, part := range []string{a.soulText, soul.Humanizer, soul.DiscordFormatting} {
 		if !strings.Contains(fixed, part) {
 			t.Errorf("the fixed part lacks %.60q", part)
 		}
 	}
-	for _, part := range []string{"Current date and time:", "likes beer", "Decide whether to respond"} {
+	for _, part := range []string{"Current date and time:", "likes beer", channelContextPrompt, "Decide whether to respond"} {
 		if !strings.Contains(changing, part) {
 			t.Errorf("the part after the fixed one lacks %q", part)
 		}
@@ -1325,7 +1325,7 @@ func TestFormatServerEmoji(t *testing.T) {
 	}
 }
 
-func TestFormatServerEmojiListsAllOrNothing(t *testing.T) {
+func TestFormatServerEmojiListsNoMoreThanTheLimit(t *testing.T) {
 	if got := formatServerEmoji([]*discordgo.Emoji{{ID: "1", Name: "x", Available: false}}, nil, nil); got != "" {
 		t.Errorf("expected empty output when no emoji are usable, got %q", got)
 	}
@@ -1333,12 +1333,12 @@ func TestFormatServerEmojiListsAllOrNothing(t *testing.T) {
 	for i := range 190 {
 		many = append(many, &discordgo.Emoji{ID: fmt.Sprint(1000 + i), Name: fmt.Sprintf("e%d", i), Available: true})
 	}
-	if got := formatServerEmoji(many, nil, nil); !strings.HasSuffix(got, " :e189:") {
-		t.Errorf("the last of 190 emoji is missing in:\n%s", got)
+	if got := formatServerEmoji(many, nil, nil); !strings.HasSuffix(got, " :e39:") {
+		t.Errorf("the list does not end with the 40th emoji:\n%s", got)
 	}
 }
 
-func TestHistoryWithoutHabits(t *testing.T) {
+func TestHistoryWithoutTags(t *testing.T) {
 	reply := func(args string) llm.Message {
 		return llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{Function: llm.FunctionCall{Name: "reply", Arguments: args}}}}
 	}
@@ -1351,21 +1351,15 @@ func TestHistoryWithoutHabits(t *testing.T) {
 		reply(`{"content":":kek:"}`),
 	}
 	before := fmt.Sprintf("%+v", msgs)
-	session := newTestDiscordSession("bot1", "Vespra")
-	if err := session.State.GuildAdd(&discordgo.Guild{ID: "g1", Emojis: []*discordgo.Emoji{{ID: "1", Name: "kek", Available: true}}}); err != nil {
-		t.Fatal(err)
-	}
-	a := &ChannelAgent{serverID: "g1", resources: &AgentResources{Session: session}}
-
 	want := []llm.Message{
 		msgs[0],
-		{Role: "assistant", Content: "hello at 10:30:45, `:kek:`"},
+		{Role: "assistant", Content: "hello <:kek:1> at 10:30:45 :kek:, `:kek:`"},
 		msgs[2],
 		msgs[3],
-		reply(`{"content":"sure, ask <@8>"}`),
+		reply(`{"content":"sure <:kek:1>, ask <@8>"}`),
 		msgs[5],
 	}
-	if got := a.historyWithoutHabits(msgs); fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
+	if got := historyWithoutTags(msgs); fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
 		t.Errorf("got  %+v\nwant %+v", got, want)
 	}
 	if after := fmt.Sprintf("%+v", msgs); after != before {
@@ -1373,10 +1367,10 @@ func TestHistoryWithoutHabits(t *testing.T) {
 	}
 }
 
-func TestQuoteOfTheBotHasNoEmojiOrLeadingTag(t *testing.T) {
+func TestQuoteOfTheBotHasNoLeadingTag(t *testing.T) {
 	m := msg("why?")
 	m.ReferencedMessage = &discordgo.Message{Author: &discordgo.User{ID: "bot", Username: "Vespra"}, Content: "<@1> because <:kek:1>"}
-	want := `alice (<@1>) (replying to Vespra (<@bot>): "because"): why?`
+	want := `alice (<@1>) (replying to Vespra (<@bot>): "because <:kek:1>"): why?`
 	if got := historyUserContent(m.Message, "bot", "Vespra"); got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
