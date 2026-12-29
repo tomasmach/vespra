@@ -107,6 +107,9 @@ func (a *ChannelAgent) decideSmartTurn(ctx context.Context, cfg *config.Config, 
 	}
 	recent := a.catchUp(ctx, cfg, msgs[0].ID, msgs[len(msgs)-1].ID, len(msgs)-1)
 	a.noteEarlierPosts(recent)
+	if slices.ContainsFunc(msgs, func(m *discordgo.MessageCreate) bool { return a.pingsBotRole(m, botID) }) {
+		return decisionAnswerBot, recent
+	}
 	answer, speakUp := allowed()
 	if !answer && !speakUp {
 		return decisionStaySilent, recent
@@ -125,6 +128,16 @@ func (a *ChannelAgent) decideSmartTurn(ctx context.Context, cfg *config.Config, 
 		return decision, recent
 	}
 	return decisionStaySilent, recent
+}
+
+// pingsBotRole reports whether a message pings the role Discord made for the
+// bot, which it offers next to the bot itself when somebody types its name.
+func (a *ChannelAgent) pingsBotRole(msg *discordgo.MessageCreate, botID string) bool {
+	_, roles := a.botMember(msg.GuildID, botID)
+	return slices.ContainsFunc(msg.MentionRoles, func(id string) bool {
+		role, err := a.resources.Session.State.Role(msg.GuildID, id)
+		return err == nil && role.Managed && slices.Contains(roles, id)
+	})
 }
 
 func (a *ChannelAgent) askWhetherToWrite(ctx context.Context, recent []*discordgo.Message, msgs []*discordgo.MessageCreate) string {

@@ -125,3 +125,21 @@ func TestSmartModeWaitsLongerForATalkBetweenPeople(t *testing.T) {
 		}
 	}
 }
+
+func TestSmartModeAnswersAPingOfTheBotsOwnRole(t *testing.T) {
+	for name, managed := range map[string]bool{"role of the bot": true, "role people share with the bot": false} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeSmart, `{"data":[]}`, nil, textStep("Padesát."))
+			addBotMember(t, a)
+			if err := a.resources.Session.State.RoleAdd("server", &discordgo.Role{ID: "r1", Managed: managed}); err != nil {
+				t.Fatal(err)
+			}
+			msg := guildMsg("100", "u1", "roytak", "<@&r1> kolik stojí pivo?", time.Now())
+			msg.MentionRoles = []string{"r1"}
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{msg})
+			if answered := len(rec.sent) == 1; answered != managed {
+				t.Errorf("sent %q, want an answer without a decision = %v", rec.sent, managed)
+			}
+		})
+	}
+}
