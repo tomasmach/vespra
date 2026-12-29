@@ -18,6 +18,7 @@ Change one of these only when the task asks for it, and update the line here in 
 - When one turn is longer than `history_limit`, history keeps the messages it answered and the answer it sent, without its tool calls and results
 - Reactions from people on the bot's own messages are added to a running channel agent's history as a `[reaction]` user note, so the next turn sees them. A reaction never wakes an agent, calls the LLM or triggers a reply
 - Tool-call loop repeats until the LLM produces plain text (no tool calls), for at most `max_tool_iterations` rounds (default 15). A turn that uses them all without answering gets one more step that offers only the `reply` tool, so the bot answers from what it found instead of staying silent. A plain-text answer is sent even after a status reply when the bot read a page or searched messages since that reply and has not sent two replies yet; other text that comes on its own after a reply is dropped and does not enter history or the conversation log
+- `search_messages` searches only the current channel. A call with `content` reads one page of 25 matches, a call without it up to 4. The result stays under about 12,000 characters and says how many matches it shows of how many and where to continue. When Discord limits requests after the first page, the call returns what it has
 
 ## Images and names
 
@@ -39,6 +40,8 @@ Change one of these only when the task asks for it, and update the line here in 
 - Embeddings stored as little-endian float32 blobs in SQLite
 - Soft-delete only for memories (`forgotten=1` flag)
 - Scheduled tasks persist in `schedule.db`, run on the channel agent goroutine, and use local time; recurring tasks skip missed runs after restart. A one-shot task is deleted as soon as its message is sent, otherwise when its turn ends; when a model call failed or a restart aborted the turn before anything was sent, it runs again 10 minutes after it fired. A task runs even in a channel with response mode `none`. Its turn gets `search_messages` (server channels), `list_tasks` and `cancel_task`, but not `schedule_task`.
+- At most 3 waiting tasks of a server may tag the same person, whoever created them, so nobody is pinged over and over by split tasks. People may tag themselves in more, and tasks over the limit keep running
+- `list_tasks` shows who created a task and the first 200 characters of its text. Of a task in another channel it shows only the ID and the channel. Anyone may cancel a task
 
 ## Configuration and network
 

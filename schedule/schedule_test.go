@@ -3,6 +3,7 @@ package schedule
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -249,7 +250,7 @@ func TestCreateChecksHowOftenCronRuns(t *testing.T) {
 	for cronSpec, wantErr := range map[string]string{
 		"0 9 29 2 *":   "",
 		"0 9 31 2 *":   "cron has no next occurrence",
-		"*/10 * * * *": "cron runs must be at least 15 minutes apart",
+		"*/10 * * * *": "cron runs must be at least 15 minutes apart; do not split it into several tasks",
 	} {
 		task, err := store.Create(context.Background(), "server", "channel", "user", "wish a happy birthday", "", cronSpec)
 		got := ""
@@ -262,5 +263,49 @@ func TestCreateChecksHowOftenCronRuns(t *testing.T) {
 		if err == nil && (task.NextRun.Month() != time.February || task.NextRun.Day() != 29) {
 			t.Errorf("%s: next run %s", cronSpec, task.NextRun)
 		}
+	}
+}
+
+func TestCreateLimitsTasksTaggingSomebodyElse(t *testing.T) {
+	store := openTestStore(t)
+	create := func(serverID, creatorID, prompt string) (Task, error) {
+		return store.Create(context.Background(), serverID, "channel", creatorID, prompt, "", "0 9 * * *")
+	}
+	var first Task
+	for i, creatorID := range []string{"1", "2", "3"} {
+		task, err := create("server", creatorID, "ping <@!9> and <@9> about the tram")
+		if err != nil {
+			t.Fatalf("task %d: %v", i+1, err)
+		}
+		if i == 0 {
+			first = task
+		}
+	}
+	if _, err := create("server", "4", "tell <@8> and <@9> to hurry"); err == nil || !strings.Contains(err.Error(), "3 waiting tasks already tag <@9>") {
+		t.Errorf("fourth task tagging the same person: %v", err)
+	}
+	for name, task := range map[string][3]string{
+		"own reminder":   {"server", "9", "remind <@9> about the tram"},
+		"another person": {"server", "4", "remind <@99> about the tram"},
+		"another server": {"other", "4", "remind <@9> about the tram"},
+	} {
+		if _, err := create(task[0], task[1], task[2]); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// The own reminder counts too, so two of the four have to go.
+	pending, err := store.List(context.Background(), "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range pending {
+		if task.ID == first.ID || task.UserID == "9" {
+			if err := store.Cancel(context.Background(), "server", task.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := create("server", "4", "tell <@9> to hurry"); err != nil {
+		t.Errorf("after cancelling: %v", err)
 	}
 }

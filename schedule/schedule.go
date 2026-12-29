@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -33,6 +34,12 @@ CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
 // oneShotRetry is how long a fired one-shot task waits before it fires again
 // when the channel agent has not run it.
 const oneShotRetry = 10 * time.Minute
+
+// maxTasksTaggingUser limits the waiting tasks of a server that tag the same
+// person, whoever created them. People may still tag themselves in more.
+const maxTasksTaggingUser = 3
+
+var userTagRe = regexp.MustCompile(`<@!?(\d+)>`)
 
 type Task struct {
 	ID        int64
@@ -104,10 +111,13 @@ func (s *Store) Create(ctx context.Context, serverID, channelID, userID, prompt,
 				break
 			}
 			if next.Sub(run) < 15*time.Minute {
-				return task, fmt.Errorf("cron runs must be at least 15 minutes apart")
+				return task, fmt.Errorf("cron runs must be at least 15 minutes apart; do not split it into several tasks")
 			}
 			run = next
 		}
+	}
+	if err := s.checkTagLimit(ctx, task); err != nil {
+		return task, err
 	}
 	result, err := s.db.ExecContext(ctx, `
 		INSERT INTO tasks (server_id, channel_id, user_id, prompt, at, cron, next_run)
@@ -125,6 +135,33 @@ func (s *Store) Create(ctx context.Context, serverID, channelID, userID, prompt,
 	}
 	task.ID, err = result.LastInsertId()
 	return task, err
+}
+
+func (s *Store) checkTagLimit(ctx context.Context, task Task) error {
+	pending, err := s.List(ctx, task.ServerID)
+	if err != nil {
+		return err
+	}
+	tasksTagging := make(map[string]int)
+	for _, other := range pending {
+		for userID := range taggedUserIDs(other.Prompt) {
+			tasksTagging[userID]++
+		}
+	}
+	for userID := range taggedUserIDs(task.Prompt) {
+		if userID != task.UserID && tasksTagging[userID] >= maxTasksTaggingUser {
+			return fmt.Errorf("not scheduled: %d waiting tasks already tag <@%s> (maximum %d). Do not schedule it another way; say, without tagging them, that this person has too many waiting tasks and one must end or be cancelled first", tasksTagging[userID], userID, maxTasksTaggingUser)
+		}
+	}
+	return nil
+}
+
+func taggedUserIDs(prompt string) map[string]bool {
+	userIDs := make(map[string]bool)
+	for _, tag := range userTagRe.FindAllStringSubmatch(prompt, -1) {
+		userIDs[tag[1]] = true
+	}
+	return userIDs
 }
 
 func (s *Store) List(ctx context.Context, serverID string) ([]Task, error) {

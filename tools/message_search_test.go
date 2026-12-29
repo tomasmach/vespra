@@ -64,7 +64,7 @@ func TestSearchMessagesSendsFiltersAndFormatsResults(t *testing.T) {
 			mu.Lock()
 			searched = r.URL.Query()
 			mu.Unlock()
-			fmt.Fprintf(w, `{"total_results":30,"messages":[[{"id":"m1","channel_id":"channel1","timestamp":%q,"content":"kdo jde na pivo <@111>","author":{"id":"222","username":"paulee5"},"mentions":[{"id":"111","username":"roytak"}],"attachments":[{"id":"a1","filename":"pivo.jpg"}]}],[{"id":"m2","channel_id":"channel1","timestamp":%q,"content":"já","author":{"id":"111","username":"roytak"}}]]}`, sent, sent)
+			fmt.Fprintf(w, `{"total_results":30,"messages":[[{"id":"m1","channel_id":"channel1","timestamp":%q,"content":"kdo jde na pivo <@111>","author":{"id":"222","username":"paulee5"},"mentions":[{"id":"111","username":"roytak"}],"attachments":[{"id":"a1","filename":"pivo.jpg"}]}],[{"id":"m2","channel_id":"channel1","timestamp":%q,"content":"","author":{"id":"111","username":"roytak"}}]]}`, sent, sent)
 		default:
 			t.Errorf("unexpected request %s", r.URL)
 			w.WriteHeader(http.StatusNotFound)
@@ -79,7 +79,7 @@ func TestSearchMessagesSendsFiltersAndFormatsResults(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	for param, want := range map[string]string{"channel_id": "channel1", "include_nsfw": "true", "content": "pivo", "author_id": "222", "mentions": "111", "has": "image", "sort_order": "asc", "offset": ""} {
+	for param, want := range map[string]string{"channel_id": "channel1", "include_nsfw": "true", "content": "pivo", "slop": "100", "author_id": "222", "mentions": "111", "has": "image", "sort_order": "asc", "offset": ""} {
 		if got := searched.Get(param); got != want {
 			t.Errorf("%s = %q, want %q", param, got, want)
 		}
@@ -95,9 +95,10 @@ func TestSearchMessagesSendsFiltersAndFormatsResults(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"30 messages match. Showing 1-2; call again with offset 25 for more.\n",
-		"[2026-10-20 14:03] paulee5 (<@222>): kdo jde na pivo @roytak (<@111>) [attachment pivo.jpg] https://discord.com/channels/guild1/channel1/m1\n",
-		"[2026-10-20 14:03] roytak (<@111>): já https://discord.com/channels/guild1/channel1/m2\n",
+		"Showing 2 of 30 matches, only from this channel; call again with offset 25 for more.\n",
+		"https://discord.com/channels/guild1/channel1/ ",
+		"2026-10-20 14:03 paulee5 (<@222>) [m1]: kdo jde na pivo @roytak (<@111>) [attachment pivo.jpg]\n",
+		"2026-10-20 14:03 roytak (<@111>) [m2]: (no text)\n",
 	} {
 		if !strings.Contains(result, want) {
 			t.Errorf("result %q lacks %q", result, want)
@@ -118,6 +119,7 @@ func TestSearchMessagesResolvesPerson(t *testing.T) {
 		{"single prefix match", "roy", `[{"user":{"id":"4","username":"roytak"}}]`, "4", ""},
 		{"numeric nickname", "123", `[{"nick":"123","user":{"id":"5","username":"numbers"}}]`, "5", ""},
 		{"user ID", "123456789012345678", "", "123456789012345678", ""},
+		{"tag", "<@!42>", "", "42", ""},
 		{"shared nickname", "tom", `[{"nick":"tom","user":{"id":"1","username":"tomas"}},{"nick":"tom","user":{"id":"2","username":"tommy"}}]`, "", "(tomas, tommy)"},
 		{"several prefix matches", "to", `[{"user":{"id":"1","username":"tomas"}},{"user":{"id":"2","username":"tommy"}}]`, "", "(tomas, tommy)"},
 		{"nobody", "tom", `[]`, "", "no member"},
@@ -189,7 +191,7 @@ func TestSearchMessagesStopsPagingAtDiscordLimit(t *testing.T) {
 
 	result, err := reg.Dispatch(context.Background(), "search_messages", json.RawMessage(`{"offset":9975}`))
 
-	if err != nil || !strings.HasPrefix(result, "10001 messages match. Showing 9976-9976; Discord pages no further, so narrow the time range for more.\n") {
+	if err != nil || !strings.HasPrefix(result, "Showing 1 of 10001 matches, only from this channel, after skipping 9975; Discord pages no further, so narrow the time range for more.\n") {
 		t.Errorf("result %q, %v", result, err)
 	}
 }
@@ -227,11 +229,63 @@ func TestSearchMessagesWaitsForIndex(t *testing.T) {
 			if searches != tc.wantSearches {
 				t.Errorf("searched %d times, want %d", searches, tc.wantSearches)
 			}
-			if tc.wantResult && (err != nil || !strings.Contains(result, "roytak (<@1>): indexed")) {
+			if tc.wantResult && (err != nil || !strings.Contains(result, "roytak (<@1>) [m1]: indexed")) {
 				t.Errorf("result %q, %v", result, err)
 			}
 			if !tc.wantResult && (err == nil || !strings.Contains(err.Error(), "Index not yet available")) {
 				t.Errorf("error %v, want Discord's index message", err)
+			}
+		})
+	}
+}
+
+func TestSearchMessagesReadsSeveralPagesWithoutContent(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		args        string
+		textLength  int
+		limitedPage int
+		wantOffsets string
+		wantHeader  string
+	}{
+		{"four pages", `{"author":"<@1>"}`, 20, 0, "0 25 50 75", "Showing 100 of 130 matches, only from this channel; call again with offset 100 for more."},
+		{"last pages", `{"author":"<@1>","offset":100}`, 20, 0, "100 125", "Showing 30 of 130 matches, only from this channel, after skipping 100."},
+		{"one page with content", `{"content":"tram"}`, 20, 0, "0", "Showing 25 of 130 matches, only from this channel; call again with offset 25 for more."},
+		{"long messages", `{"author":"<@1>"}`, 260, 0, "0 25", "Showing 38 of 130 matches, only from this channel; call again with offset 38 for more."},
+		{"rate limit on the second page", `{"author":"<@1>"}`, 20, 25, "0 25", "Showing 25 of 130 matches, only from this channel; call again with offset 25 for more."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var offsets []string
+			reg := fakeDiscord(t, nil, func(w http.ResponseWriter, r *http.Request) {
+				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+				mu.Lock()
+				offsets = append(offsets, strconv.Itoa(offset))
+				mu.Unlock()
+				if tc.limitedPage > 0 && offset == tc.limitedPage {
+					w.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(w, `{"message":"You are being rate limited.","retry_after":60,"global":false}`)
+					return
+				}
+				var messages []string
+				for i := offset; i < min(offset+25, 130); i++ {
+					messages = append(messages, fmt.Sprintf(`[{"id":"m%d","channel_id":"channel1","timestamp":"2026-10-20T14:03:00Z","content":%q,"author":{"id":"1","username":"roytak"}}]`, i, strings.Repeat("a", tc.textLength)))
+				}
+				fmt.Fprintf(w, `{"total_results":130,"messages":[%s]}`, strings.Join(messages, ","))
+			})
+
+			result, err := reg.Dispatch(context.Background(), "search_messages", json.RawMessage(tc.args))
+
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil || !strings.HasPrefix(result, tc.wantHeader+"\n") {
+				t.Errorf("result %.200q, %v, want %q", result, err, tc.wantHeader)
+			}
+			if got := strings.Join(offsets, " "); got != tc.wantOffsets {
+				t.Errorf("read offsets %s, want %s", got, tc.wantOffsets)
+			}
+			if len(result) > 12000 {
+				t.Errorf("result has %d characters", len(result))
 			}
 		})
 	}

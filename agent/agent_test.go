@@ -1233,7 +1233,7 @@ func TestSearchMessagesTurnAnswersFromResults(t *testing.T) {
 			if !slices.Equal(rec.sent, tc.wantSent) {
 				t.Errorf("sent = %q, want %q", rec.sent, tc.wantSent)
 			}
-			if len(rec.requests) <= len(tc.steps) || !strings.Contains(strings.Join(rec.requests[len(tc.steps)], "\n"), "roytak (<@1>): na pivo jdu v osm") {
+			if len(rec.requests) <= len(tc.steps) || !strings.Contains(strings.Join(rec.requests[len(tc.steps)], "\n"), "roytak (<@1>) [m1]: na pivo jdu v osm") {
 				t.Errorf("the model never saw the search results in its %d steps", len(rec.requests))
 			}
 		})

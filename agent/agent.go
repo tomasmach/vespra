@@ -1529,7 +1529,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	}
 	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(a.channelID), sendFn, nil, a.channelID, ""), cfg.Agent.MaxReplyParts)
 	if a.scheduleStore != nil {
-		tools.RegisterTaskManagementTools(reg, a.scheduleStore, a.serverID)
+		tools.RegisterTaskManagementTools(reg, a.scheduleStore, a.serverID, a.channelID)
 	}
 	if guild {
 		tools.RegisterMessageSearch(reg, a.resources.Session, a.serverID, a.channelID, nil)
