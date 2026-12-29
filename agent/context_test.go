@@ -629,6 +629,10 @@ func TestReminderDiscordRefusesIsRetriedOnlyWhenItCanSucceed(t *testing.T) {
 		"plain text, server error":    {textStep("Jede tramvaj."), http.StatusInternalServerError, true},
 		"plain text, may not write":   {textStep("Jede tramvaj."), http.StatusForbidden, false},
 		"plain text, channel deleted": {textStep("Jede tramvaj."), http.StatusNotFound, false},
+		"reply tool, thread locked":   {reply, http.StatusBadRequest, false},
+		"plain text, thread locked":   {textStep("Jede tramvaj."), http.StatusBadRequest, false},
+		"plain text, token revoked":   {textStep("Jede tramvaj."), http.StatusUnauthorized, true},
+		"plain text, rate limit":      {textStep("Jede tramvaj."), http.StatusTooManyRequests, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, rec := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil, tc.step)

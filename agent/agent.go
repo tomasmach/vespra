@@ -1518,11 +1518,17 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	}
 }
 
-// refusedForGood reports whether Discord would refuse the same post again: the
-// channel is gone or the bot may not write there.
+// refusedForGood reports whether Discord would refuse the same post again, for
+// example because the channel is gone, a thread is locked or the bot may not
+// write there. A revoked token (401) is not the fault of the post, and deleting
+// on it would cost every reminder that comes due.
 func refusedForGood(err error) bool {
 	var refused *discordgo.RESTError
-	return errors.As(err, &refused) && (refused.Response.StatusCode == http.StatusForbidden || refused.Response.StatusCode == http.StatusNotFound)
+	if !errors.As(err, &refused) {
+		return false
+	}
+	status := refused.Response.StatusCode
+	return status >= 400 && status < 500 && status != http.StatusUnauthorized && status != http.StatusTooManyRequests
 }
 
 // recallMemories runs the two-pass recall: user-specific memories first,
