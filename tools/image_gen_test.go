@@ -69,7 +69,8 @@ func newImageGenDeps(t *testing.T, fal http.HandlerFunc) (*tools.ImageGenDeps, *
 			return nil
 		},
 		ImageWg:        &sync.WaitGroup{},
-		ImageRunning:   &atomic.Bool{},
+		ImagesPending:  &atomic.Int32{},
+		LastImageDone:  new(chan struct{}),
 		Ctx:            context.Background(),
 		APIKey:         "test-key",
 		Model:          "text-model",
@@ -159,17 +160,17 @@ func TestImageGenDefinitionAdvertisesReferenceImageIDs(t *testing.T) {
 
 func TestImageGenRejectedCallStartsNothing(t *testing.T) {
 	for name, tt := range map[string]struct {
-		alreadyRunning bool
-		args           string
-		want           string
+		pending int32
+		args    string
+		want    string
 	}{
-		"already running":           {true, `{"prompt":"test"}`, "already running"},
-		"empty prompt":              {false, `{"prompt":""}`, "prompt is required"},
-		"edit without source image": {false, `{"prompt":"make it cinematic","mode":"edit"}`, "requires an attached or replied-to image"},
+		"five images wait":          {6, `{"prompt":"test"}`, "5 images are already waiting"},
+		"empty prompt":              {0, `{"prompt":""}`, "prompt is required"},
+		"edit without source image": {0, `{"prompt":"make it cinematic","mode":"edit"}`, "requires an attached or replied-to image"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			deps, _ := newImageGenDeps(t, http.NotFound)
-			deps.ImageRunning.Store(tt.alreadyRunning)
+			deps.ImagesPending.Store(tt.pending)
 			result, r := dispatchImageTool(t, deps, "generate_image", tt.args)
 
 			if !strings.Contains(result, tt.want) {
@@ -178,8 +179,8 @@ func TestImageGenRejectedCallStartsNothing(t *testing.T) {
 			if r.ImageGenCalled {
 				t.Error("ImageGenCalled should be false when no generation starts")
 			}
-			if deps.ImageRunning.Load() != tt.alreadyRunning {
-				t.Errorf("ImageRunning = %v, want it unchanged", !tt.alreadyRunning)
+			if got := deps.ImagesPending.Load(); got != tt.pending {
+				t.Errorf("ImagesPending = %d, want %d as before", got, tt.pending)
 			}
 		})
 	}
@@ -243,8 +244,8 @@ func TestImageGenMakesThreeImagesOfOneTurnInOrder(t *testing.T) {
 		}
 		results = append(results, result)
 	}
-	if !deps.ImageRunning.Load() {
-		t.Error("ImageRunning = false while images are waiting")
+	if deps.ImagesPending.Load() == 0 {
+		t.Error("ImagesPending = 0 while images are waiting")
 	}
 	deps.ImageWg.Wait()
 
@@ -254,8 +255,32 @@ func TestImageGenMakesThreeImagesOfOneTurnInOrder(t *testing.T) {
 	if !strings.Contains(results[3], "at most 3 images") {
 		t.Errorf("fourth call returned %q, want a refusal", results[3])
 	}
-	if deps.ImageRunning.Load() {
-		t.Error("ImageRunning = true after the last image")
+	if got := deps.ImagesPending.Load(); got != 0 {
+		t.Errorf("ImagesPending = %d after the last image, want 0", got)
+	}
+}
+
+func TestImageGenMakesNoWaitingImageOnceTheAgentStops(t *testing.T) {
+	stopping := make(chan struct{})
+	var requests atomic.Int32
+	deps, sent := newImageGenDeps(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		<-stopping
+		http.Error(w, "{}", http.StatusInternalServerError)
+	})
+	deps.Stopping = stopping
+	noop := func(string) error { return nil }
+	for range 2 {
+		turn := tools.NewDefaultRegistry(nil, "", 0, 0, noop, noop, nil, deps, 2)
+		if _, err := turn.Dispatch(context.Background(), "generate_image", json.RawMessage(`{"prompt":"test"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stopping)
+	deps.ImageWg.Wait()
+
+	if want := []string{"Failed to generate image (HTTP 500).", "Failed to generate image: the bot is restarting."}; requests.Load() != 1 || !slices.Equal(sent.texts, want) {
+		t.Errorf("%d images requested and texts %q, want 1 and %q", requests.Load(), sent.texts, want)
 	}
 }
 

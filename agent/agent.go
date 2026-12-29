@@ -123,7 +123,8 @@ type ChannelAgent struct {
 	lastActive        atomic.Int64   // UnixNano; written by agent goroutine, read by Status()
 	extractionRunning atomic.Bool    // prevents concurrent extraction goroutines from piling up
 	extractionWg      sync.WaitGroup // tracks in-flight memory extraction goroutines
-	imageRunning      atomic.Bool    // prevents concurrent image generations
+	imagesPending     atomic.Int32   // generated images being made or waiting for the one before them
+	lastImageDone     chan struct{}  // closed when the last requested image is finished
 	imageWg           sync.WaitGroup // tracks in-flight image generation goroutines
 	sendMu            sync.Mutex     // guards sendTimestamps
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
@@ -919,7 +920,7 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 // The router keeps handing messages to an agent until run has waited for its
 // background work, so stopping before that work ends would lose them.
 func (a *ChannelAgent) hasWork() bool {
-	running := a.extractionRunning.Load() || a.imageRunning.Load()
+	running := a.extractionRunning.Load() || a.imagesPending.Load() > 0
 	return running || len(a.msgCh)+len(a.waitingCh)+len(a.taskCh) > 0
 }
 
@@ -2149,7 +2150,9 @@ func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tool
 			return err
 		},
 		ImageWg:         &a.imageWg,
-		ImageRunning:    &a.imageRunning,
+		ImagesPending:   &a.imagesPending,
+		LastImageDone:   &a.lastImageDone,
+		Stopping:        a.stopping,
 		Ctx:             a.ctx,
 		APIKey:          apiKey,
 		Model:           model,
