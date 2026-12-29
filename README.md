@@ -30,7 +30,7 @@ Vespra joins your Discord server as a member with its own personality. It rememb
 - **Memory that lasts.** Facts about people and the server are saved during conversations and found again by meaning and by keywords. Each server has its own memory.
 - **Knows when to talk.** In `smart` mode the model decides whether a message needs an answer. Every server, channel and thread can have its own [response mode](#response-modes).
 - **Follows the channel.** Before it answers, it reads what people wrote since its last turn, the images from the last 30 messages and the reactions to its own messages.
-- **Images.** It sees attached images and GIFs, generates and edits pictures through fal.ai, and remembers what a person or thing looks like for later pictures. Videos need a [`vision_model`](#configuration).
+- **Images.** It sees attached images and GIFs, generates and edits pictures through fal.ai, and remembers what a person or thing looks like for later pictures. Videos, and images when the main model cannot see them, need a [`vision_model`](#configuration).
 - **Web.** It searches the web and reads public pages.
 - **Reminders and recurring tasks.** "Remind me tomorrow at nine" or "post the weather every morning". Tasks survive a restart.
 - **Discord native.** Polls, custom emoji, search in the channel's history, threads and forum posts, slash commands.
@@ -49,16 +49,21 @@ In the [Discord Developer Portal](https://discord.com/developers/applications):
 2. On the same page turn on **Message Content Intent**. Discord refuses the connection without it.
 3. Invite the bot to your server with the scopes `bot` and `applications.commands` and these permissions: View Channels, Send Messages, Send Messages in Threads, Read Message History, Attach Files, Add Reactions, Create Polls.
 
-### 2. Write a config
+### 2. Get the code and write a config
 
-You also need an [Experiential Labs](https://platform.experientiallabs.ai/api-keys) API key for the chat model and the embeddings. Create `config/config.toml`:
+```bash
+git clone https://github.com/tomasmach/vespra
+cd vespra
+```
+
+You also need an [Experiential Labs](https://platform.experientiallabs.ai/api-keys) API key for the chat model and the embeddings. In the cloned folder create `config/config.toml`:
 
 ```toml
 [bot]
 token = "your-discord-bot-token"
 
 [llm]
-explabs_key = "your-explabs-key"                 # or set EXPLABS_API_KEY
+explabs_key = "your-explabs-key"
 model = "deepseek-v4.1-flash-uncensored"
 embedding_model = "text-embedding-3-small"
 ```
@@ -68,8 +73,6 @@ embedding_model = "text-embedding-3-small"
 **From source.** You need Go 1.24+ and a C compiler, because `go-sqlite3` uses CGO.
 
 ```bash
-git clone https://github.com/tomasmach/vespra
-cd vespra
 make build
 ./vespra --config ./config/config.toml
 ```
@@ -127,13 +130,14 @@ token = "..."                                    # default bot token (required)
 soul_file = "~/.config/vespra/soul.md"           # personality for servers without their own
 
 [llm]
-explabs_key = "..."                              # or set EXPLABS_API_KEY
+explabs_key = "..."                              # or set EXPLABS_API_KEY (docker-compose.yml does not pass it on)
 model = "deepseek-v4.1-flash-uncensored"
 embedding_model = "text-embedding-3-small"
 embedding_base_url = "https://api.openai.com/v1" # optional: embeddings straight from OpenAI
 embedding_key = "..."                            # key for embedding_base_url, or set EMBEDDING_API_KEY
 # vision_model = "..."                           # describes videos, and images when the main model cannot see them
 # glm_key = "..."                                # for agents with provider = "glm" and for GLM web search
+# glm_base_url = "..."                           # default https://open.bigmodel.cn/api/paas/v4; set it for a Z.AI key
 # fireworks_key = "..."                          # for agents with provider = "fireworks"
 request_timeout_seconds = 60
 
@@ -192,7 +196,7 @@ You remember everything people tell you and bring it up naturally in conversatio
 You are warm but not sycophantic. You never pretend to know things you don't.
 ```
 
-The agent's `soul_file` is used first, then the global one, then the built-in default.
+The agent's `soul_file` is used first, then the global one, then the built-in default. With Docker, put the files in `./config` and write their path as `/config/soul.md`, or create them in the web UI.
 
 ---
 
@@ -202,7 +206,7 @@ Open `http://localhost:8080` on the machine the bot runs on.
 
 - **Agents**: add, change and remove servers, their model, response mode and channel overrides
 - **Souls**: write several personalities per server and switch between them; a running channel uses the new text after its idle timeout or `/restart`
-- **Memories**: browse, search, edit and delete memories and remembered images
+- **Memories**: browse, search, edit and delete memories; browse and delete remembered images
 - **Conversations and logs**: read what the bot was asked and what it did
 - **Live Monitor**: see which channels are active right now
 - **Settings**: the global soul, image generation and the raw `config.toml`, which is checked before it is saved
@@ -234,7 +238,7 @@ Each active Discord channel has its own goroutine. When a message arrives, the b
 | `tools` | Tool registry and implementations |
 | `web` | Embedded web UI and its REST API |
 
-Chat, vision and embeddings go through the [Experiential Labs](https://platform.experientiallabs.ai) gateway by default. An agent can use GLM or Fireworks instead with `provider`.
+Chat, vision and embeddings go through the [Experiential Labs](https://platform.experientiallabs.ai) gateway by default. An agent can use GLM or Fireworks for chat with `provider` and `model`.
 
 [`docs/behavior.md`](docs/behavior.md) describes behavior that is hard to see from the code.
 
@@ -254,6 +258,7 @@ All data is in the folder of `memory.db_path`:
 |------|----------|
 | `vespra.db` | Memories from direct messages |
 | `agents/<server_id>/memory.db` | Memories and conversations of one server, unless its agent sets `db_path` |
+| `agents/<server_id>/media/visual/` | Remembered images of that server |
 | `schedule.db` | Scheduled tasks |
 | `logs.db` | Logs for the web UI |
 
@@ -267,7 +272,7 @@ All data is in the folder of `memory.db_path`:
 | `web_search` | Search the web with Brave or GLM; needs `llm.glm_key`, or `provider = "brave"` with a key |
 | `web_fetch` | Read one public web page; available together with `web_search` |
 | `generate_image` | Generate an image, or edit attached and replied-to images; needs a fal.ai key |
-| `visual_memory_save`, `visual_memory_recall` | Save and find reference images for `generate_image` |
+| `visual_memory_save`, `visual_memory_recall` | Save and find reference images for `generate_image`; needs a fal.ai key |
 | `search_messages` | Search the channel's whole history by author, mentioned person, time, content or attachment type (servers only) |
 | `create_poll` | Post a Discord poll with 2-10 answers (servers only) |
 | `schedule_task`, `list_tasks`, `cancel_task` | Create, list and cancel one-off or recurring tasks |
