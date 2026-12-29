@@ -9,15 +9,18 @@ Change one of these only when the task asks for it, and update the line here in 
 
 ## Conversation and history
 
-- One goroutine per active Discord channel; idle timeout after `IdleTimeoutMinutes`, put off while messages or tasks wait, or a memory extraction, web search or image generation is still running
+- One goroutine per active Discord channel; idle timeout after `IdleTimeoutMinutes`, put off while messages or tasks wait, or a memory extraction or image generation is still running
 - Threads are treated as independent channels; a thread without its own override inherits its parent channel's response mode (forum posts are threads too)
 - Conversation history is in-memory only (not persisted across restarts)
 - At the start of every turn the agent loads from Discord the channel messages its history does not cover yet (up to `history_backfill_limit`) and adds them as lines, so a turn in a `mention` channel knows what people said since the bot's last turn. A message nobody addressed to the bot costs no LLM or Discord call, and the lines carry the text as it stands at the start of the turn, without messages deleted since. Messages from other bots and from ignored users are left out
 - History lines start with the local time the message was sent (`[Dec 11 15:36]`) and name what a message carries besides text: `[image]`, `[video]`, `[gif]`, `[file: name]`, `[sticker: name]` and the text of a forwarded message. An image in a format models do not take, such as SVG or HEIC, is a `[file: name]` too: only PNG, JPEG, GIF and WebP go to the model, decided by the bytes of the file
-- The answer the bot sends after a web search stays in history; the raw search results do not
+- `web_search` returns its results in the same turn, so the bot answers once, with its personality, memories and other tools. The channel waits meanwhile: all web requests of one round share one search timeout, and after a search that timed out the turn starts no other
 - When one turn is longer than `history_limit`, history keeps the messages it answered and the answer it sent, without its tool calls and results
 - Reactions from people on the bot's own messages are added to a running channel agent's history as a `[reaction]` user note, so the next turn sees them. A reaction never wakes an agent, calls the LLM or triggers a reply
-- Tool-call loop repeats until the LLM produces plain text (no tool calls), for at most `max_tool_iterations` rounds (default 15). A turn that uses them all without answering gets one more step that offers only the `reply` tool, so the bot answers from what it found instead of staying silent. A plain-text answer is sent even after a status reply when the bot read a page or searched messages since that reply and has not sent two replies yet; other text that comes on its own after a reply is dropped and does not enter history or the conversation log
+- Tool-call loop repeats until the LLM produces plain text (no tool calls), for at most `max_tool_iterations` rounds (default 15). A turn that uses them all without answering gets one more step that offers only the `reply` tool, so the bot answers from what it found instead of staying silent. A turn ends only when the model has seen the results of its tools and its text was posted or the model was told it was not:
+  - Text without a tool call is the answer, also in `smart` mode. After a reply it is posted only when a tool returned something to read or failed since that reply; other text is dropped and does not enter history or the conversation log. The `reply` tool posts at most three messages per turn, and the answer after them still goes out
+  - Text next to a tool call is not posted at once and the model is told so. It is posted when the turn ends without any other answer. Several lines next to tools that only did something (`memory_save`, `react`) and succeeded are the answer and end the turn
+  - An answer that Discord refused does not enter history
 
 ## Images and names
 
@@ -31,14 +34,15 @@ Change one of these only when the task asks for it, and update the line here in 
 ## Discord output
 
 - Discord messages split at the 2000-char limit, after a line break or space so words stay whole. Discord has no tables, so the prompt forbids them and any markdown table outside a code block is sent as a list
-- Bot messages may ping users but never @everyone, @here or roles. In a server channel the first part of an answer is a Discord reply to the triggering message only when other messages arrived after it; later parts, scheduled tasks and search results are plain messages
+- Bot messages may ping users but never @everyone, @here or roles. In a server channel the first part of an answer is a Discord reply only when other messages arrived after the one it answers; later parts and scheduled tasks are plain messages. When several messages are answered together, the Discord reply and the `react` tool go to the last one addressed to the bot
+- A message over the limit of `send_rate_limit` per `send_rate_window_seconds` waits for its turn and is never dropped; a bot that is shutting down sends it at once
 - Bot messages suppress link previews; generated images still show because they are uploaded as attachments
 
 ## Memory and scheduled tasks
 
 - Embeddings stored as little-endian float32 blobs in SQLite
 - Soft-delete only for memories (`forgotten=1` flag)
-- Scheduled tasks persist in `schedule.db`, run on the channel agent goroutine, and use local time; recurring tasks skip missed runs after restart. A one-shot task is deleted as soon as its message is sent, otherwise when its turn ends; when a model call failed or a restart aborted the turn before anything was sent, it runs again 10 minutes after it fired. A task runs even in a channel with response mode `none`. Its turn gets `search_messages` (server channels), `list_tasks` and `cancel_task`, but not `schedule_task`.
+- Scheduled tasks persist in `schedule.db`, run on the channel agent goroutine, and use local time; recurring tasks skip missed runs after restart. A one-shot task is deleted as soon as its message is sent, otherwise when its turn ends; when a model call or the post failed or a restart aborted the turn before anything was sent, it runs again 10 minutes after it fired. A task runs even in a channel with response mode `none`. Its turn gets `search_messages` (server channels), `list_tasks` and `cancel_task`, but not `schedule_task` or `react`.
 
 ## Configuration and network
 

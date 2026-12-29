@@ -116,8 +116,6 @@ type ChannelAgent struct {
 	lastActive        atomic.Int64   // UnixNano; written by agent goroutine, read by Status()
 	extractionRunning atomic.Bool    // prevents concurrent extraction goroutines from piling up
 	extractionWg      sync.WaitGroup // tracks in-flight memory extraction goroutines
-	searchRunning     atomic.Bool    // prevents concurrent web searches
-	searchWg          sync.WaitGroup // tracks in-flight web search goroutines
 	imageRunning      atomic.Bool    // prevents concurrent image generations
 	imageWg           sync.WaitGroup // tracks in-flight image generation goroutines
 	sendMu            sync.Mutex     // guards sendTimestamps
@@ -127,10 +125,10 @@ type ChannelAgent struct {
 	lastSeenID string // newest channel message history already covers; catchUp loads what came after it
 
 	ctx        context.Context    // for background work of a turn; set at the start of run()
+	stopping   <-chan struct{}    // closed when the agent stops; set at the start of run()
 	msgCh      chan queuedMessage // buffered 100
 	waitingCh  chan queuedMessage // buffered 100; messages a scheduled turn found in msgCh, answered right after it
 	taskCh     chan schedule.Task
-	internalCh chan string        // buffered; receives system messages (e.g., web search results)
 	reactionCh chan reactionNote  // buffered; reactions to the bot's messages, recorded without a reply
 	cancel     context.CancelFunc // stops this agent and aborts its running turn
 }
@@ -275,14 +273,13 @@ func historyUserContent(m *discordgo.Message, botID, botName string) string {
 const maxVideoBytes = 50 * 1024 * 1024 // 50 MB
 const maxImageEditSourceImages = 14
 
-// internalTurnMaxIter caps LLM round-trips of system-generated turns (e.g. web search results).
-const internalTurnMaxIter = 3
-
 // scheduledTaskMinIter keeps room in a scheduled task turn for a history search,
 // a reply and the step after it, even when max_tool_iterations is set lower.
 const scheduledTaskMinIter = 4
 
 const toolLimitNote = "[SYSTEM:tool_limit] You have used every tool round of this turn. Answer now with the reply tool from what you already found; no other tool is available. If you could not find everything, say what you found and what is missing."
+
+const notPostedNote = "\n[Your text next to this call was not posted. Repeat in your answer what matters from it.]"
 
 // classifyAttachments partitions attachments into images that models take and
 // videos, skipping videos that exceed maxVideoBytes.
@@ -613,11 +610,6 @@ func collectImageDataURLs(ctx context.Context, client *http.Client, msgs []*disc
 // sendAllowed checks whether sending a message is within the configured rate
 // limit. It prunes expired timestamps and records the current send if allowed.
 // Background image generation calls it too, to report its errors.
-//
-// Budget note: a single turn can consume up to 4 slots (2 reply-tool calls ×
-// 2 Discord message parts each). With the default limit of 4 per 60s, a
-// follow-up turn within the same window may have its reply dropped — this
-// tight budget is intentional to prevent bot flooding.
 func (a *ChannelAgent) sendAllowed() bool {
 	cfg := a.cfgStore.Get()
 	limit := cfg.Agent.SendRateLimit
@@ -636,14 +628,19 @@ func (a *ChannelAgent) sendAllowed() bool {
 	return true
 }
 
+const sendLimitCheckInterval = 250 * time.Millisecond
+
+// rateLimitedSendFn sends through raw and waits while the channel is over its
+// limit. Messages that arrive meanwhile are answered together afterwards. A
+// stopping agent sends at once, so the limit does not hold a shutdown.
 func (a *ChannelAgent) rateLimitedSendFn(raw func(string) error) func(string) error {
 	return func(content string) error {
-		if !a.sendAllowed() {
-			a.logger.Warn("outgoing rate limit exceeded, dropping message", "channel_id", a.channelID)
-			// Return nil so the LLM does not see an error and retry — the LLM
-			// may believe it communicated successfully, which is acceptable because
-			// surfacing an error would trigger retry loops that worsen flooding.
-			return nil
+		for !a.sendAllowed() {
+			select {
+			case <-time.After(sendLimitCheckInterval):
+			case <-a.stopping:
+				return raw(content)
+			}
 		}
 		return raw(content)
 	}
@@ -670,13 +667,14 @@ func replyReference(trigger *discordgo.Message, newerMessages bool) *discordgo.M
 
 // channelSendFn returns a send function for channelID. Only its first message
 // may quote replyTo; later parts and a nil replyTo are sent plainly.
-func (a *ChannelAgent) channelSendFn(channelID string, replyTo *discordgo.Message) func(string) error {
+// othersFollow says that the turn has messages of other people after replyTo.
+func (a *ChannelAgent) channelSendFn(channelID string, replyTo *discordgo.Message, othersFollow bool) func(string) error {
 	var sent atomic.Bool // image generation sends its errors from a background goroutine
 	return func(content string) error {
 		var ref *discordgo.MessageReference
 		if !sent.Swap(true) {
 			// Messages that arrived while this turn ran wait in the channels.
-			ref = replyReference(replyTo, len(a.msgCh)+len(a.waitingCh) > 0)
+			ref = replyReference(replyTo, othersFollow || len(a.msgCh)+len(a.waitingCh) > 0)
 		}
 		return a.sendText(channelID, content, ref)
 	}
@@ -707,7 +705,6 @@ func newChannelAgent(channelID, serverID string, cfgStore *config.Store, llmClie
 		soulText:   soul.Load(cfgStore.Get(), serverID),
 		msgCh:      make(chan queuedMessage, 100),
 		waitingCh:  make(chan queuedMessage, 100),
-		internalCh: make(chan string, 10),
 		reactionCh: make(chan reactionNote, 100),
 		taskCh:     make(chan schedule.Task, 100),
 		logger:     slog.With("server_id", serverID, "channel_id", channelID),
@@ -739,13 +736,12 @@ func (a *ChannelAgent) threadParentID(ctx context.Context) string {
 
 func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 	turnCtx, abortBackground := context.WithCancel(turnCtx)
-	a.ctx = turnCtx
+	a.ctx, a.stopping = turnCtx, ctx.Done()
 	a.parentID = a.threadParentID(ctx)
 	// Wait for all in-flight background goroutines before returning,
 	// so that SQLite connections are not closed while they are still running.
 	defer a.extractionWg.Wait()
 	defer abortBackground() // nobody waits for a memory extraction, so it must not hold a shutdown
-	defer a.searchWg.Wait()
 	defer a.imageWg.Wait()
 
 	idleTimeout := time.Duration(a.cfgStore.Get().Agent.IdleTimeoutMinutes) * time.Minute
@@ -826,17 +822,6 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			idleTimer.Reset(idleTimeout)
 			a.handleScheduledTask(turnCtx, task)
 
-		case intMsg := <-a.internalCh:
-			flush(turnCtx)
-			idleTimer.Reset(idleTimeout)
-			// Wait for all in-flight searches to finish, then drain any
-			// additional results so everything is handled in one turn.
-			a.searchWg.Wait()
-			for len(a.internalCh) > 0 {
-				intMsg += "\n\n" + <-a.internalCh
-			}
-			a.handleInternalMessage(turnCtx, intMsg)
-
 		case note := <-a.reactionCh:
 			a.history = recordReaction(a.history, note, a.cfgStore.Get().Agent.HistoryLimit)
 
@@ -879,10 +864,6 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 				msg := <-a.msgCh
 				a.handleMessages(drainCtx, []*discordgo.MessageCreate{msg.MessageCreate})
 			}
-			a.searchWg.Wait()
-			for turnCtx.Err() == nil && len(a.internalCh) > 0 {
-				a.handleInternalMessage(drainCtx, <-a.internalCh)
-			}
 			return
 		}
 	}
@@ -892,9 +873,8 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 // The router keeps handing messages to an agent until run has waited for its
 // background work, so stopping before that work ends would lose them.
 func (a *ChannelAgent) hasWork() bool {
-	running := a.extractionRunning.Load() || a.searchRunning.Load() || a.imageRunning.Load()
-	// A search puts its result in the queue before it stops running, so the queues are read last.
-	return running || len(a.msgCh)+len(a.waitingCh)+len(a.taskCh)+len(a.internalCh) > 0
+	running := a.extractionRunning.Load() || a.imageRunning.Load()
+	return running || len(a.msgCh)+len(a.waitingCh)+len(a.taskCh) > 0
 }
 
 // newerID reports whether Discord message ID id is newer than than. IDs are
@@ -1187,7 +1167,6 @@ type turnParams struct {
 	reg          *tools.Registry
 	llmMsgs      []llm.Message
 	userMsgText  string // human-readable user input for conversation logging
-	internal     bool   // true for system-generated turns (e.g., web search results); skips LogConversation
 	maxIter      int    // override cfg.Agent.MaxToolIterations; 0 = use config default
 	addressed    bool   // true when the turn is addressed to the bot (DM, @mention, reply, name) or is a scheduled task
 	// earlierMedia goes to the model in front of llmMsgs and never enters
@@ -1345,18 +1324,10 @@ func buildCombinedContent(msgs []*discordgo.MessageCreate, botID, botName string
 	if len(msgs) == 1 {
 		return historyUserContent(msgs[0].Message, botID, botName)
 	}
-	firstTime := msgs[0].Timestamp
-	lines := make([]string, 0, len(msgs)+2)
-	lines = append(lines, fmt.Sprintf("[%d messages arrived rapidly in quick succession]", len(msgs)))
-	lines = append(lines, "")
+	lines := make([]string, 0, len(msgs)+1)
+	lines = append(lines, fmt.Sprintf("[%d new messages. Answer those meant for you.]", len(msgs)))
 	for _, m := range msgs {
-		line := historyUserContent(m.Message, botID, botName)
-		gap := m.Timestamp.Sub(firstTime)
-		if gap >= time.Second {
-			secs := int(gap.Seconds())
-			line += fmt.Sprintf(" (+%ds)", secs)
-		}
-		lines = append(lines, line)
+		lines = append(lines, historyUserContent(m.Message, botID, botName))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1370,12 +1341,14 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	lastMsg := msgs[len(msgs)-1]
 	mode := cfg.ResolveResponseMode(a.serverID, lastMsg.ChannelID, a.parentID)
 
-	var anyAddressed bool
-	var addressedAuthorID string
+	// The person who addressed the bot gets the answer, not whoever wrote last.
+	target := lastMsg
+	var anyAddressed, othersFollow bool
 	for _, m := range msgs {
 		if isAddressedToBot(m, botID, botName) {
-			anyAddressed = true
-			addressedAuthorID = m.Author.ID
+			target, anyAddressed, othersFollow = m, true, false
+		} else if anyAddressed && m.Author.ID != target.Author.ID {
+			othersFollow = true
 		}
 	}
 
@@ -1412,9 +1385,9 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	// batch messages that never reached the agent, such as other bots'.
 	recent := a.catchUp(ctx, cfg, msgs[0].ID, lastMsg.ID, len(msgs)-1)
 
-	sendFn := a.rateLimitedSendFn(a.channelSendFn(lastMsg.ChannelID, lastMsg.Message))
+	sendFn := a.rateLimitedSendFn(a.channelSendFn(lastMsg.ChannelID, target.Message, othersFollow))
 	reactFn := func(emoji string) error {
-		return a.resources.Session.MessageReactionAdd(lastMsg.ChannelID, lastMsg.ID, emoji)
+		return a.resources.Session.MessageReactionAdd(target.ChannelID, target.ID, emoji)
 	}
 	combinedUserMsg := a.buildCombinedUserMessage(ctx, msgs, botID, botName)
 	var sourceImageURLs []string
@@ -1423,12 +1396,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(lastMsg.ChannelID), sendFn, sourceImageURLs, lastMsg.ChannelID, lastMsg.ID), cfg.Agent.MaxReplyParts)
 	if a.scheduleStore != nil {
-		// The person who addressed the bot asked for the task, not whoever wrote last.
-		requesterID := lastAuthorID
-		if addressedAuthorID != "" {
-			requesterID = addressedAuthorID
-		}
-		tools.RegisterScheduleTools(reg, a.scheduleStore, a.serverID, lastMsg.ChannelID, requesterID)
+		tools.RegisterScheduleTools(reg, a.scheduleStore, a.serverID, lastMsg.ChannelID, target.Author.ID)
 	}
 	if lastMsg.GuildID != "" {
 		var mentions []*discordgo.User
@@ -1516,7 +1484,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 		systemPrompt += fmt.Sprintf(" This task repeats. If it says when to stop and that time has come, cancel it with cancel_task (task ID %d).", task.ID)
 	}
 	// No send rate limit: tasks are capped per server, and a dropped reminder is lost.
-	send := a.channelSendFn(a.channelID, nil)
+	send := a.channelSendFn(a.channelID, nil, false)
 	sendFn := func(content string) error {
 		err := send(content)
 		if err == nil {
@@ -1524,10 +1492,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 		}
 		return err
 	}
-	reactFn := func(emoji string) error {
-		return fmt.Errorf("scheduled tasks have no message to react to; use reply")
-	}
-	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(a.channelID), sendFn, nil, a.channelID, ""), cfg.Agent.MaxReplyParts)
+	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, nil, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(a.channelID), sendFn, nil, a.channelID, ""), cfg.Agent.MaxReplyParts)
 	if a.scheduleStore != nil {
 		tools.RegisterTaskManagementTools(reg, a.scheduleStore, a.serverID)
 	}
@@ -1535,7 +1500,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 		tools.RegisterMessageSearch(reg, a.resources.Session, a.serverID, a.channelID, nil)
 	}
 	llmMsgs := append(slices.Clone(a.history), llm.Message{Role: "user", Content: content})
-	_, err := a.processTurn(ctx, cfg, turnParams{
+	err := a.processTurn(ctx, cfg, turnParams{
 		mode:         mode,
 		systemPrompt: systemPrompt,
 		sendFn:       sendFn,
@@ -1547,54 +1512,6 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	})
 	if err == nil {
 		deleteOneShot()
-	}
-}
-
-// handleInternalMessage processes a system-generated message (e.g., web search results)
-// through the normal agent turn loop. Web search is NOT registered to prevent loops.
-// Of this turn only the answer the bot sent stays in history.
-func (a *ChannelAgent) handleInternalMessage(ctx context.Context, content string) {
-	a.lastActive.Store(time.Now().UnixNano())
-
-	cfg := a.cfgStore.Get()
-	mode := cfg.ResolveResponseMode(a.serverID, a.channelID, a.parentID)
-	stopTyping := a.startTyping(ctx)
-	defer stopTyping()
-
-	// Build a focused system prompt — no soul/personality/memories to avoid
-	// the LLM re-generating its earlier conversational response.
-	var sb strings.Builder
-	botName := a.resources.Session.State.User.Username
-	if botName != "" {
-		fmt.Fprintf(&sb, "Your Discord username is %s.\n\n", botName)
-	}
-	sb.WriteString("You are receiving web search results. Summarize the findings for the user. Do NOT repeat or rephrase anything you said earlier in the conversation. Do NOT reference or claim to have previously told the user anything — you have not spoken to them yet in this context. Focus on presenting only the new information clearly, with relevant sources and links. Reply IMMEDIATELY with the data — do NOT send a status message first. You MUST call the reply tool exactly once with the complete answer.\n")
-	sb.WriteString(soul.DiscordFormatting)
-	if lang := cfg.ResolveLanguage(a.serverID, a.channelID); lang != "" {
-		fmt.Fprintf(&sb, "\n\nAlways respond in %s.", lang)
-	}
-
-	sendFn := a.rateLimitedSendFn(a.channelSendFn(a.channelID, nil))
-	reactFn := func(emoji string) error { return nil }
-	reg := tools.NewReplyOnlyRegistry(sendFn, reactFn, cfg.Agent.MaxReplyParts)
-
-	llmMsgs := append(slices.Clone(a.history), llm.Message{Role: "user", Content: content})
-
-	// The search results are a transient system message and must not stay in
-	// history. The answer does, so a follow-up question finds what the bot said.
-	history := a.history
-	answer, _ := a.processTurn(ctx, cfg, turnParams{
-		mode:         mode,
-		systemPrompt: sb.String(),
-		sendFn:       sendFn,
-		reg:          reg,
-		llmMsgs:      llmMsgs,
-		internal:     true,
-		maxIter:      internalTurnMaxIter,
-	})
-	a.history = history
-	if answer != "" {
-		a.history = capHistory(append(a.history, llm.Message{Role: "assistant", Content: answer}), cfg.Agent.HistoryLimit)
 	}
 }
 
@@ -1694,12 +1611,8 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 	if !strings.HasPrefix(a.serverID, "DM:") {
 		sb.WriteString(channelContextPrompt)
 	}
-	if mode == config.ModeSmart {
-		if addressed {
-			sb.WriteString("\n\nYou are in smart mode but the user directly mentioned or replied to you — you MUST respond using the `reply` or `react` tools. Prefer `reply` — only use `react` alone when a reaction is clearly more appropriate than words.")
-		} else {
-			sb.WriteString("\n\nYou are in smart mode. Decide whether to respond:\n- RESPOND (via `reply` or `react` tools) when: someone asks a question to the channel, continues a conversation with you, mentions your name, shares something interesting or relevant to you\n- STAY SILENT (produce no output at all) when: people are clearly talking to each other, the message is not directed at you, it's a side conversation you're not part of\nUse `react` sparingly — only when the message genuinely resonates, is funny, or deserves acknowledgment. Do not react to most messages; silence is the default.\nDo NOT write meta-commentary about why you are staying silent.")
-		}
+	if mode == config.ModeSmart && !addressed {
+		sb.WriteString("\n\nYou are in smart mode. Decide whether to respond:\n- RESPOND when: someone asks a question to the channel, continues a conversation with you, mentions your name, shares something interesting or relevant to you\n- STAY SILENT (produce no output at all) when: people are clearly talking to each other, the message is not directed at you, it's a side conversation you're not part of\nUse `react` sparingly — only when the message genuinely resonates, is funny, or deserves acknowledgment. Do not react to most messages; silence is the default.\nDo NOT write meta-commentary about why you are staying silent.")
 	}
 	return sb.String()
 }
@@ -1840,7 +1753,7 @@ func (a *ChannelAgent) chatOptions() *llm.ChatOptions {
 	return opts
 }
 
-// webSearchDeps returns the dependency bundle for the async web search tool,
+// webSearchDeps returns the dependency bundle for the web search tool,
 // or nil if web search is not configured (no GLM key or Brave key).
 func (a *ChannelAgent) webSearchDeps() *tools.WebSearchDeps {
 	cfg := a.cfgStore.Get()
@@ -1864,18 +1777,8 @@ func (a *ChannelAgent) webSearchDeps() *tools.WebSearchDeps {
 	}
 
 	return &tools.WebSearchDeps{
-		DeliverResult: func(result string) {
-			select {
-			case a.internalCh <- result:
-			default:
-				a.logger.Warn("internal channel full, dropping web search result")
-			}
-		},
 		LLM:            a.llm,
 		Model:          glmModel,
-		Ctx:            a.ctx,
-		SearchWg:       &a.searchWg,
-		SearchRunning:  &a.searchRunning,
 		TimeoutSeconds: timeout,
 		SearchProvider: cfg.Tools.Search.Provider,
 		SearchAPIKey:   cfg.Tools.Search.APIKey,
@@ -1960,11 +1863,10 @@ func (a *ChannelAgent) imageGenDeps(sendImage tools.SendImageFunc, sendText tool
 	}
 }
 
-// processTurn runs the tool-call loop, applies content suppression, logs the
-// conversation, sends the reply, and updates history. It returns the text the
-// bot sent, "" when it sent none; a reply sent before the turn failed counts.
-// The error is the LLM call that ended the turn early.
-func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp turnParams) (string, error) {
+// processTurn runs the tool-call loop, sends the answer, logs the conversation
+// and updates history. The error is the LLM call that ended the turn early, or
+// the failed post of its answer.
+func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp turnParams) error {
 	chatOpts := a.chatOptions()
 
 	maxIter := cfg.Agent.MaxToolIterations
@@ -1976,12 +1878,15 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 
 	var toolCalls []toolCallRecord
 	var assistantContent string
+	var besideCalls bool      // assistantContent was written next to tool calls, so llmMsgs has it already
 	var lastChoice llm.Choice // most recent LLM response, kept for diagnostics
-	var chatErr error
-	postReplyIter := -1 // iteration at which the reply tool first fired
+	var turnErr error
+	var unpostedText string // written next to tool calls and not posted yet
+	var unpostedNoteAt int  // index in llmMsgs of the message that tells the model so
+	roundsAfterReply := 0   // since the last reply, without new results
 	for iter := 0; ; iter++ {
 		answerRound := iter == maxIter
-		if answerRound && tp.reg.Replied && !tp.reg.WebFetchCalled {
+		if answerRound && tp.reg.Replied && !tp.reg.NewResults {
 			break
 		}
 
@@ -2000,56 +1905,46 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			a.logger.Error("llm chat error", "error", err, "model", cmp.Or(chatOpts.Model, cfg.LLM.Model))
 			nothingToRecord := !tp.reg.Replied && !tp.reg.Polled
 			if nothingToRecord && (!answerRound || ctx.Err() != nil) {
-				return "", err
+				return err
 			}
-			chatErr = err
+			turnErr = err
 			break
 		}
 		lastChoice = choice
 
 		if len(choice.Message.ToolCalls) == 0 {
 			assistantContent = choice.Message.Content
-			if tp.reg.Replied && assistantContent != "" {
-				repliesBefore := tp.reg.ReplyCount
-				if !looksLikeToolCall(assistantContent, tp.reg.Definitions()) {
-					a.replyAfterStatus(ctx, tp.reg, assistantContent)
-				}
-				assistantContent = ""
-				if tp.reg.ReplyCount > repliesBefore {
-					assistantContent = tp.reg.ReplyText // may be the rest of an earlier reply that failed halfway
-				}
-			}
 			break
 		}
 
 		tp.llmMsgs = append(tp.llmMsgs, choice.Message)
-		var hasFetchTool, readsContent bool
-		var webFetches map[int]func() (string, error)
+		mayAnswer := !tp.reg.Replied || tp.reg.NewResults
+		repliesBefore := tp.reg.ReplyCount
+		var needsNextStep bool // a result the model has to see before the turn may end
+		var webRequests map[int]func() (string, error)
 		if !answerRound {
-			webFetches = tp.reg.StartWebFetches(ctx, choice.Message.ToolCalls)
+			webRequests = tp.reg.StartWebRequests(ctx, choice.Message.ToolCalls)
 		}
 		for i, tc := range choice.Message.ToolCalls {
 			if answerRound && tc.Function.Name != tools.ToolNameReply {
 				tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "tool", Content: "Not run: no tool rounds left in this turn.", ToolCallID: tc.ID})
 				continue
 			}
-			switch tc.Function.Name {
-			case tools.ToolNameWebFetch, tools.ToolNameSearchMessages:
-				readsContent, hasFetchTool = true, true
-			case tools.ToolNameWebSearch, tools.ToolNameImageGen:
-				hasFetchTool = true
-			}
 			a.logger.Debug("tool call", "tool", tc.Function.Name)
 			var result string
 			var err error
-			if fetchedPage := webFetches[i]; fetchedPage != nil {
-				result, err = fetchedPage()
+			if response := webRequests[i]; response != nil {
+				result, err = response()
 			} else {
 				result, err = tp.reg.Dispatch(ctx, tc.Function.Name, []byte(tc.Function.Arguments))
 			}
 			if err != nil {
 				a.logger.Warn("tool dispatch error", "tool", tc.Function.Name, "error", err)
 				result = fmt.Sprintf("Error: %s", err)
+			}
+			imageNotStarted := tc.Function.Name == tools.ToolNameImageGen && !tp.reg.ImageGenCalled
+			if tools.ReturnsContent(tc.Function.Name) || strings.HasPrefix(result, "Error") || imageNotStarted {
+				needsNextStep = true
 			}
 			toolCalls = append(toolCalls, toolCallRecord{Name: tc.Function.Name, Result: result})
 			tp.llmMsgs = append(tp.llmMsgs, llm.Message{
@@ -2059,43 +1954,56 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			})
 		}
 
-		// A reply sent alongside web_fetch or search_messages is a status message whatever
-		// the call order, so the answer that follows the fetched content may still be sent.
-		if readsContent && tp.reg.Replied {
-			tp.reg.WebFetchCalled = true
+		// A reply sent alongside such a tool is a status message whatever the call
+		// order, so the answer that follows the result may still be sent.
+		if needsNextStep && tp.reg.Replied {
+			tp.reg.NewResults = true
 		}
 
-		// Multi-line content next to side-effect tools only (memory ops, react, create_poll) is
+		text := choice.Message.Content
+		replied := tp.reg.ReplyCount > repliesBefore
+		// Multi-line content next to side-effect tools only (memory_save, react, create_poll) is
 		// a structured final answer. A single line is a transitional status comment (e.g.
-		// "Ukládám si tvoji strategii..."). Without this stop the LLM goes on to call
-		// web_fetch unnecessarily, because it sees no sent reply in the context.
-		finalContent := !tp.reg.Replied && !hasFetchTool && strings.Contains(choice.Message.Content, "\n")
-		// Search results and generated images arrive later from their own goroutines, and
-		// another step could fire additional searches. Content next to such a call is the
-		// "searching" status message, sent after the loop.
-		if answerRound || finalContent || tp.reg.WebSearchCalled || tp.reg.ImageGenCalled {
-			if !tp.reg.Replied {
-				assistantContent = choice.Message.Content
+		// "Ukládám si tvoji strategii..."). Without this stop the LLM goes on to call more
+		// tools, because it sees no sent reply in the context.
+		finalContent := !needsNextStep && mayAnswer && !replied && strings.Contains(text, "\n")
+		// A generated image arrives later from its own goroutine. Content next to that call
+		// is the status message.
+		imageOnTheWay := !needsNextStep && tp.reg.ImageGenCalled
+		if answerRound || finalContent || imageOnTheWay {
+			if mayAnswer && !replied {
+				assistantContent, besideCalls = text, true
 			}
 			break
 		}
 
-		searchAnswerSent := tp.internal && tp.reg.Replied && !readsContent
-		if searchAnswerSent {
-			break
+		if replied {
+			unpostedText = ""
+		}
+		if text != "" && (!tp.reg.Replied || tp.reg.NewResults) {
+			last := len(tp.llmMsgs) - 1
+			tp.llmMsgs[last].Content += notPostedNote
+			if mayAnswer && !replied {
+				unpostedText, unpostedNoteAt = text, last
+			}
 		}
 
-		// General post-reply cap: allow 1 more iteration for react/memory, then stop.
-		if tp.reg.Replied && postReplyIter < 0 {
-			postReplyIter = iter
+		// A reply without anything new to read leaves room for a reaction or a
+		// memory, not for an endless turn.
+		if tp.reg.Replied && !tp.reg.NewResults {
+			roundsAfterReply++
+		} else {
+			roundsAfterReply = 0
 		}
-		// Content read after a status reply keeps the next step open for the answer.
-		if tp.reg.Replied && readsContent {
-			postReplyIter = max(postReplyIter, iter-1)
-		}
-		if postReplyIter >= 0 && iter > postReplyIter+1 {
+		if roundsAfterReply > 2 {
 			break
 		}
+	}
+
+	if assistantContent == "" && unpostedText != "" && turnErr == nil && !tp.reg.ImageGenCalled {
+		assistantContent, besideCalls = unpostedText, true
+		noted := &tp.llmMsgs[unpostedNoteAt]
+		noted.Content = strings.TrimSuffix(noted.Content, notPostedNote)
 	}
 
 	if tp.mode == "smart" && !tp.reg.Replied && !tp.reg.Reacted && !tp.reg.Polled && assistantContent == "" {
@@ -2107,18 +2015,25 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		assistantContent = ""
 	}
 
-	if shouldSuppressSmartMode(tp.mode, assistantContent != "", tp.reg, tp.addressed, tp.internal) {
-		a.logger.Debug("suppressed smart-mode plain-text non-reply", "content", assistantContent)
-		assistantContent = ""
-	}
-
-	if assistantContent != "" && !tp.reg.Replied && tools.IsStageDirection(assistantContent) {
+	if assistantContent != "" && tools.IsStageDirection(assistantContent) {
 		a.logger.Debug("suppressed stage-direction non-reply", "content", assistantContent)
 		assistantContent = ""
 	}
 
-	// Internal turns (e.g., web search result delivery) are skipped to avoid polluting logs.
-	if !tp.internal && (assistantContent != "" || tp.reg.Replied || tp.reg.Polled) {
+	if assistantContent != "" {
+		posted, err := a.postAnswer(cfg, tp, assistantContent)
+		if err != nil {
+			a.logger.Error("send answer", "error", err)
+			turnErr = err
+		}
+		if !posted {
+			assistantContent = ""
+		} else if tp.reg.Replied {
+			assistantContent = tp.reg.ReplyText // may be the rest of an earlier reply that failed halfway
+		}
+	}
+
+	if assistantContent != "" || tp.reg.Replied || tp.reg.Polled {
 		var toolCallsJSON string
 		if len(toolCalls) > 0 {
 			if b, err := json.Marshal(toolCalls); err == nil {
@@ -2135,23 +2050,14 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		}
 	}
 
-	if assistantContent != "" && !tp.reg.Replied {
-		parts := tools.FormatForDiscord(assistantContent, 2000, cfg.Agent.MaxReplyParts)
-		for _, p := range parts {
-			if err := tp.sendFn(p); err != nil {
-				a.logger.Error("send message", "error", err)
-			}
-		}
-	}
-
 	// Never send a generic error message to Discord. When the bot was addressed but
 	// produced nothing (empty content, refusal, token limit), stay silent and log
 	// the response metadata so the cause can be diagnosed.
-	if producedNoOutput(tp.internal, tp.reg, assistantContent != "", tp.addressed) {
+	if turnErr == nil && producedNoOutput(tp.reg, assistantContent != "", tp.addressed) {
 		a.logger.Warn("LLM produced no output for addressed message; staying silent", lastChoice.LogAttrs()...)
 	}
 
-	if assistantContent != "" {
+	if assistantContent != "" && !besideCalls {
 		tp.llmMsgs = append(tp.llmMsgs, llm.Message{Role: "assistant", Content: assistantContent})
 	}
 	trimCutsTurnRequest := len(tp.llmMsgs)-cfg.Agent.HistoryLimit >= turnStart
@@ -2181,45 +2087,31 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			a.runMemoryExtraction(ctx, a.history)
 		}
 	}
-	if tp.reg.Replied {
-		return tp.reg.ReplyText, chatErr
-	}
-	return assistantContent, chatErr
+	return turnErr
 }
 
-// shouldSuppressSmartMode reports whether plain-text content from the LLM should
-// be dropped in smart mode. Content is preserved when:
-//   - the reply tool was already used,
-//   - the message was addressed to the bot,
-//   - it's an internal turn (e.g. web search result delivery),
-//   - the web_search or generate_image tool was invoked.
-//
-// Note: reg.Reacted is intentionally NOT an exemption. If the LLM only reacted
-// (emoji reaction) without calling the reply tool, any trailing plain-text is
-// still suppressed — the model should not leak text alongside a bare reaction
-// in smart mode.
-func shouldSuppressSmartMode(mode string, hasContent bool, reg *tools.Registry, addressed, internal bool) bool {
-	if mode != config.ModeSmart || !hasContent || reg.Replied || addressed || internal {
-		return false
+// postAnswer posts the text that ends a turn and reports whether any of it
+// reached the channel. After a reply only text that follows new results is
+// posted.
+func (a *ChannelAgent) postAnswer(cfg *config.Config, tp turnParams, text string) (posted bool, err error) {
+	if tp.reg.Replied {
+		return tp.reg.PostAnswer(text)
 	}
-	return !reg.WebSearchCalled && !reg.ImageGenCalled
+	for _, part := range tools.FormatForDiscord(text, 2000, cfg.Agent.MaxReplyParts) {
+		if sendErr := tp.sendFn(part); sendErr != nil {
+			err = sendErr
+			continue
+		}
+		posted = true
+	}
+	return posted, err
 }
 
 // producedNoOutput reports whether the bot was directly addressed but produced
 // no visible output at all — no reply, no image, no reaction, no poll, and no plain-text
 // content.
-func producedNoOutput(internal bool, reg *tools.Registry, hasContent, addressed bool) bool {
-	return !internal && !reg.Replied && !reg.ImageGenCalled && !reg.WebSearchCalled && !reg.Reacted && !reg.Polled && !hasContent && addressed
-}
-
-func (a *ChannelAgent) replyAfterStatus(ctx context.Context, reg *tools.Registry, content string) {
-	args, err := json.Marshal(map[string]string{"content": content})
-	if err == nil {
-		_, err = reg.Dispatch(ctx, tools.ToolNameReply, args)
-	}
-	if err != nil {
-		a.logger.Error("send answer after status reply", "error", err)
-	}
+func producedNoOutput(reg *tools.Registry, hasContent, addressed bool) bool {
+	return !reg.Replied && !reg.ImageGenCalled && !reg.Reacted && !reg.Polled && !hasContent && addressed
 }
 
 // runMemoryExtraction launches a background goroutine that reviews recent history
