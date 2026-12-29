@@ -37,13 +37,10 @@ func TestBraveSearchAsksWorldwideInTheChosenLanguage(t *testing.T) {
 // The channel answers nobody while a search runs, so a search that hangs holds
 // the turn for one timeout, however many searches the model asks for.
 func TestHangingSearchesHoldTheTurnForOneTimeout(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-time.After(20 * time.Second):
-		}
-	}))
+	testDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-testDone }))
 	defer srv.Close()
+	defer close(testDone)
 	client := llm.New(config.NewStoreFromConfig(&config.Config{LLM: config.LLMConfig{GLMKey: "key", GLMBaseURL: srv.URL, RequestTimeoutSeconds: 10}}))
 	reg := NewDefaultRegistry(nil, "", 0, 0, nil, nil, &WebSearchDeps{LLM: client, TimeoutSeconds: 1}, nil, 1)
 	calls := make([]llm.ToolCall, 2*maxParallelRequests+1)
