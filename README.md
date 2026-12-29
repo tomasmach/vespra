@@ -131,7 +131,7 @@ soul_file = "~/.config/vespra/soul.md"           # personality for servers witho
 
 [llm]
 explabs_key = "..."                              # or set EXPLABS_API_KEY (docker-compose.yml does not pass it on)
-# openrouter_key = "..."                         # or set OPENROUTER_API_KEY; for provider = "openrouter"
+# openrouter_key = "..."                         # or set OPENROUTER_API_KEY (docker-compose.yml does not pass it on); for provider = "openrouter"
 # provider = "openrouter"                        # explabs (default) | openrouter; for servers without their own provider
 model = "deepseek-v4.1-flash-uncensored"
 embedding_model = "text-embedding-3-small"
