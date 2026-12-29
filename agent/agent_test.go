@@ -874,6 +874,82 @@ func TestBuildSystemPromptServerChannelAnswersLatestMessage(t *testing.T) {
 	}
 }
 
+// The prompt takes a few notes about the author and those that fit the message,
+// says whom each is about, and searches without the tags of the people in it.
+func TestPromptGetsMemoriesThatFitTheMessage(t *testing.T) {
+	var embedded []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct {
+			Input string `json:"input"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		embedded = append(embedded, body.Input)
+		if strings.Contains(body.Input, "beer") {
+			fmt.Fprint(w, `{"data":[{"embedding":[1,0]}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"embedding":[0,1]}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := &config.Config{
+		LLM:   config.LLMConfig{BaseURL: srv.URL, RequestTimeoutSeconds: 2},
+		Agent: config.TurnConfig{MemoryRecallLimit: 8, MemoryRecallThreshold: 0.35},
+	}
+	client := llm.New(config.NewStoreFromConfig(cfg))
+	mem, err := memory.New(&config.MemoryConfig{DBPath: filepath.Join(t.TempDir(), "memory.db")}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &ChannelAgent{serverID: "server", resources: &AgentResources{Memory: mem}, logger: slog.Default()}
+	ctx := context.Background()
+	prompt := func(userID, message string) string {
+		return a.buildSystemPrompt(cfg, config.ModeAll, "channel", a.recallMemories(ctx, cfg, userID, message), "Vespra", true)
+	}
+
+	if got := prompt("100", "<@200> what beer?"); strings.Contains(got, "## Memories") {
+		t.Errorf("prompt of a server without memories mentions them:\n%s", got)
+	}
+	for i, m := range []struct{ userID, content string }{
+		{"100", "Jana has a cat"},
+		{"100", "Jana plays chess"},
+		{"100", "Jana collects stamps"},
+		{"200", "Petr drinks only pale beer"},
+		{"petr", "Petr brews beer at home"},
+		{"300", "Olga knows what Petr said"},
+	} {
+		if _, err := mem.Save(ctx, m.content, "server", m.userID, "", 0.9-0.1*float64(i), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	embedded = nil
+
+	notes := func(prompt string) []string {
+		var lines []string
+		for line := range strings.Lines(prompt) {
+			if strings.HasPrefix(line, "- (") {
+				lines = append(lines, strings.TrimSpace(line))
+			}
+		}
+		slices.Sort(lines)
+		return lines
+	}
+	aboutBeer := []string{"- (<@200>, today) Petr drinks only pale beer", "- (today) Petr brews beer at home"}
+	if got, want := notes(prompt("100", "<@200> what beer does Petr like")), append([]string{"- (<@100>, today) Jana has a cat", "- (<@100>, today) Jana plays chess"}, aboutBeer...); !slices.Equal(got, want) {
+		t.Errorf("notes = %q, want %q", got, want)
+	}
+	if got := notes(prompt("400", "beer")); !slices.Equal(got, aboutBeer) {
+		t.Errorf("notes for an author without memories = %q, want %q", got, aboutBeer)
+	}
+	if got := notes(prompt("400", "<@!200> <@&500>")); got != nil {
+		t.Errorf("notes for a message of nothing but tags = %q, want none", got)
+	}
+	if want := []string{"what beer does Petr like", "beer"}; !slices.Equal(embedded, want) {
+		t.Errorf("searched for %q, want %q", embedded, want)
+	}
+}
+
 func TestIsDirectedAtOther(t *testing.T) {
 	const botID = "bot123"
 	const botName = "Machmonstrum"

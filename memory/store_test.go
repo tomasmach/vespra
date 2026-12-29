@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -429,6 +430,42 @@ func TestSaveDedupKeepsAFactWithoutAUserApartFromFactsAboutUsers(t *testing.T) {
 	}
 }
 
+func TestSaveDedupKeepsCorrectionsAndDetails(t *testing.T) {
+	for name, tt := range map[string]struct {
+		userID, stored, saved string
+		want                  []string
+	}{
+		"shorter correction":             {"100", "Jana has her birthday on 12 May", "Jana has her birthday on 2 May", []string{"Jana has her birthday on 2 May"}},
+		"correction without old details": {"100", "Jana works as a nurse in the hospital in Brno", "Jana works as a teacher in Brno", []string{"Jana works as a nurse in the hospital in Brno", "Jana works as a teacher in Brno"}},
+		"vague text":                     {"100", "Jana has a dog named Rex, a black labrador", "Jana has a dog.", []string{"Jana has a dog named Rex, a black labrador"}},
+		"vague text in other words":      {"100", "Jana has a dog named Rex, a black labrador", "Jana owns a dog", []string{"Jana has a dog named Rex, a black labrador", "Jana owns a dog"}},
+		"another person, nobody named":   {"", "Jana has her birthday on 12 May", "Petr has his birthday on 12 May", []string{"Jana has her birthday on 12 May", "Petr has his birthday on 12 May"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newTestStore(t, fakeEmbeddingServer(t, 4))
+			ctx := context.Background()
+			for _, content := range []string{tt.stored, tt.saved, tt.saved} {
+				if _, err := store.Save(ctx, content, "srv1", tt.userID, "", 0.5, 0.85); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			rows, _, err := store.List(ctx, ListOptions{ServerID: "srv1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, row := range rows {
+				got = append(got, row.Content)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("memories = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRecallByUser(t *testing.T) {
 	embSrv := fakeEmbeddingServer(t, 4)
 	store := newTestStore(t, embSrv)
@@ -481,6 +518,59 @@ func TestRecallRespectsSimThreshold(t *testing.T) {
 	}
 	if len(results3) != 0 {
 		t.Errorf("expected no results above the similarity threshold, got %d", len(results3))
+	}
+}
+
+func TestRecallSharedWordAloneIsNotEnough(t *testing.T) {
+	var down atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case down.Load():
+			w.WriteHeader(http.StatusBadRequest)
+		case bytes.Contains(body, []byte("beer")):
+			w.Write([]byte(`{"data":[{"embedding":[1,0]}]}`))
+		default:
+			w.Write([]byte(`{"data":[{"embedding":[0,1]}]}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	store := newTestStore(t, srv)
+	ctx := context.Background()
+	const similar, sharedWord, noEmbedding = "Jana drinks only pale beer", "Petr rides his favourite bicycle", "favourite pub of the server"
+	for _, content := range []string{similar, sharedWord, noEmbedding} {
+		down.Store(content == noEmbedding)
+		if _, err := store.Save(ctx, content, "srv1", "", "", 0.5, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for name, tt := range map[string]struct {
+		threshold     float64
+		embeddingDown bool
+		want          []string
+	}{
+		"for the prompt":               {0.35, false, []string{similar, noEmbedding}},
+		"for the prompt, no service":   {0.35, true, []string{similar, sharedWord, noEmbedding}},
+		"asked for by memory_recall":   {0, false, []string{similar, sharedWord, noEmbedding}},
+		"by memory_recall, no service": {0, true, []string{similar, sharedWord, noEmbedding}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			down.Store(tt.embeddingDown)
+			rows, err := store.Recall(ctx, "favourite beer", "srv1", 8, tt.threshold)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, row := range rows {
+				got = append(got, row.Content)
+			}
+			slices.Sort(got)
+			want := slices.Sorted(slices.Values(tt.want))
+			if !slices.Equal(got, want) {
+				t.Errorf("recalled %q, want %q", got, want)
+			}
+		})
 	}
 }
 

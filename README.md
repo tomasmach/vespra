@@ -246,7 +246,7 @@ Chat, vision and embeddings go through the [Experiential Labs](https://platform.
 
 Memories are scoped to a server, and servers never share them. Each person's direct messages have their own scope, `DM:<user_id>`.
 
-Search combines cosine similarity of embeddings with SQLite FTS5 keyword search and merges both lists with Reciprocal Rank Fusion. When the embedding takes longer than 5 seconds, only the keyword search runs.
+Search combines cosine similarity of embeddings with SQLite FTS5 keyword search and merges both lists with Reciprocal Rank Fusion. When the embedding takes longer than 5 seconds, only the keyword search runs. An answer gets the memories that fit the message plus a few about its author, at most `memory_recall_limit` under `[agent]` (default 8).
 
 A forgotten memory is hidden from search but stays in the database.
 

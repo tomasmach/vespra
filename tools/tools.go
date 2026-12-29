@@ -140,9 +140,9 @@ type SendFunc func(content string) error
 // ReactFunc adds an emoji reaction to the triggering message.
 type ReactFunc func(emoji string) error
 
-// userTagRe finds the ID in a user tag like <@123>, also inside the
-// "Name (<@123>)" form in which the model sees people.
-var userTagRe = regexp.MustCompile(`<@!?(\d+)>`)
+// userIDRe finds the ID in what models send for a user: 123, the tag <@123>, or
+// the "Name (<@123>)" form in which they see people. A bare name has none.
+var userIDRe = regexp.MustCompile(`(?:^@?|<@!?)(\d+)(?:>|$)`)
 
 type memorySaveTool struct {
 	store          *memory.Store
@@ -152,18 +152,17 @@ type memorySaveTool struct {
 
 func (t *memorySaveTool) Name() string { return "memory_save" }
 func (t *memorySaveTool) Description() string {
-	return "Save important information to long-term memory. " +
-		"Use this for: user preferences or opinions, personal facts (location, job, hobbies, relationships), " +
-		"decisions made, goals or plans, tasks to follow up on, or anything the user explicitly asks to remember. " +
-		"Check memory_recall first to avoid saving duplicates."
+	return "Remember a fact for weeks: what people tell you about themselves or ask you to remember. " +
+		"Not jokes, insults, claims about somebody else or orders against them. " +
+		"A wish about your behavior applies only to the person who made it, so save whose it is."
 }
 func (t *memorySaveTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "content": {"type": "string", "description": "The memory content to save."},
-            "user_id": {"type": "string", "description": "Optional Discord user ID this memory is about."},
-            "importance": {"type": "number", "description": "Importance score 0.0-1.0, default 0.5."}
+            "content": {"type": "string", "description": "One or two sentences that make sense on their own, with the person's name."},
+            "user_id": {"type": "string", "description": "Whom it is about: 123 from <@123>. Leave out when it is about nobody."},
+            "importance": {"type": "number", "description": "0 to 1, default 0.5."}
         },
         "required": ["content"]
     }`)
@@ -184,8 +183,10 @@ func (t *memorySaveTool) Call(ctx context.Context, args json.RawMessage) (string
 	if p.Importance != nil {
 		importance = min(max(*p.Importance, 0), 1)
 	}
-	if m := userTagRe.FindStringSubmatch(p.UserID); m != nil {
+	if m := userIDRe.FindStringSubmatch(p.UserID); m != nil {
 		p.UserID = m[1]
+	} else {
+		p.UserID = ""
 	}
 	result, err := t.store.Save(ctx, p.Content, t.serverID, p.UserID, "", importance, t.dedupThreshold)
 	if err != nil {
@@ -195,7 +196,7 @@ func (t *memorySaveTool) Call(ctx context.Context, args json.RawMessage) (string
 	case memory.SaveStatusUpdated:
 		return fmt.Sprintf("Memory updated with new details (id: %s)", result.ID), nil
 	case memory.SaveStatusExists:
-		return fmt.Sprintf("Memory already exists (id: %s)", result.ID), nil
+		return fmt.Sprintf("Nothing new, the saved memory stays (id: %s): %s", result.ID, result.Content), nil
 	default:
 		return fmt.Sprintf("Memory saved (id: %s)", result.ID), nil
 	}
@@ -209,16 +210,14 @@ type memoryRecallTool struct {
 
 func (t *memoryRecallTool) Name() string { return "memory_recall" }
 func (t *memoryRecallTool) Description() string {
-	return "Search long-term memory for relevant facts. " +
-		"Call this proactively when the topic might connect to something already saved, " +
-		"and before calling memory_save to check for duplicates."
+	return "Search long-term memory for something the memories in your instructions do not contain."
 }
 func (t *memoryRecallTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "Search query."},
-            "top_n": {"type": "integer", "description": "Max results to return."}
+            "query": {"type": "string"},
+            "top_n": {"type": "integer"}
         },
         "required": ["query"]
     }`)
@@ -244,7 +243,11 @@ func (t *memoryRecallTool) Call(ctx context.Context, args json.RawMessage) (stri
 	}
 	var sb strings.Builder
 	for _, r := range rows {
-		fmt.Fprintf(&sb, "[%s] (importance: %.1f) %s\n", r.ID, r.Importance, r.Content)
+		about := ""
+		if tag := r.UserTag(); tag != "" {
+			about = "(" + tag + ") "
+		}
+		fmt.Fprintf(&sb, "[%s] %s%s\n", r.ID, about, r.Content)
 	}
 	return sb.String(), nil
 }
@@ -256,13 +259,13 @@ type memoryForgetTool struct {
 
 func (t *memoryForgetTool) Name() string { return "memory_forget" }
 func (t *memoryForgetTool) Description() string {
-	return "Soft-delete a memory so it no longer appears in searches."
+	return "Delete a memory that is wrong or that someone asks you to forget."
 }
 func (t *memoryForgetTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
         "type": "object",
         "properties": {
-            "memory_id": {"type": "string", "description": "ID of the memory to forget."}
+            "memory_id": {"type": "string", "description": "From memory_recall."}
         },
         "required": ["memory_id"]
     }`)

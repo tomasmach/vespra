@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,10 +24,21 @@ type MemoryRow struct {
 	CreatedAt  time.Time
 }
 
+// UserTag returns the Discord tag of the person the memory is about, or "" when
+// that is not known. Some stored rows hold a name or other text instead of an ID.
+func (r MemoryRow) UserTag() string {
+	id := strings.Trim(r.UserID, "<@!>")
+	if id == "" || strings.Trim(id, "0123456789") != "" {
+		return ""
+	}
+	return "<@" + id + ">"
+}
+
 // SaveResult holds the outcome of a Save operation.
 type SaveResult struct {
-	ID     string // memory ID (new or existing)
-	Status string // one of the SaveStatus* constants
+	ID      string // memory ID (new or existing)
+	Status  string // one of the SaveStatus* constants
+	Content string // what the memory says after the operation
 }
 
 // SaveStatus constants for SaveResult.Status.
@@ -70,14 +82,16 @@ var recallEmbedTimeout = 5 * time.Second
 
 // Recall returns the memories that best match query by meaning or by keyword,
 // at most topN of them. A negative topN, which models send to ask for
-// everything, returns up to 50. An answer waits for the result, so when the
-// embedding takes longer than recallEmbedTimeout, retries included, only
-// keywords are searched.
+// everything, returns up to 50. With a positive simThreshold a keyword match
+// counts only when the memory is that similar too, or has no embedding to
+// compare. An answer waits for the result, so when the embedding takes longer
+// than recallEmbedTimeout, retries included, only keywords are searched.
 func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, simThreshold float64) ([]MemoryRow, error) {
 	if topN < 0 {
 		topN = 50
 	}
 	var semanticIDs []string
+	unlike := make(map[string]bool)
 
 	embedCtx, cancel := context.WithTimeout(ctx, recallEmbedTimeout)
 	defer cancel()
@@ -85,13 +99,16 @@ func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, si
 	if err != nil {
 		slog.Warn("embed failed, falling back to keyword-only search", "error", err)
 	} else {
-		results, err := s.similar(ctx, serverID, vec, simThreshold)
+		results, err := s.similar(ctx, serverID, vec, 0)
 		if err != nil {
 			return nil, err
 		}
-		semanticIDs = make([]string, len(results))
-		for i, r := range results {
-			semanticIDs[i] = r.id
+		for _, r := range results {
+			if simThreshold > 0 && float64(r.score) < simThreshold {
+				unlike[r.id] = true
+				continue
+			}
+			semanticIDs = append(semanticIDs, r.id)
 		}
 	}
 
@@ -110,6 +127,7 @@ func (s *Store) Recall(ctx context.Context, query, serverID string, topN int, si
 		}
 	}
 
+	keywordIDs = slices.DeleteFunc(keywordIDs, func(id string) bool { return unlike[id] })
 	merged := rrfMerge(semanticIDs, keywordIDs)
 	if len(merged) > topN {
 		merged = merged[:topN]

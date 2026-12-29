@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unicode/utf16"
 
+	"github.com/tomasmach/vespra/memory"
 	"github.com/tomasmach/vespra/tools"
 )
 
@@ -69,6 +70,39 @@ func TestMemorySaveStoresWhatRecallFinds(t *testing.T) {
 		if row.Importance < 0 || row.Importance > 1 {
 			t.Errorf("%q has importance %v", row.Content, row.Importance)
 		}
+	}
+
+	if _, err := r.Dispatch(ctx, "memory_save", json.RawMessage(`{"content":"Petr has a boat","user_id":"Petr"}`)); err != nil {
+		t.Fatal(err)
+	}
+	named, _, err := store.List(ctx, memory.ListOptions{ServerID: "server", Query: "boat"})
+	if err != nil || len(named) != 1 || named[0].UserID != "" {
+		t.Errorf("memory saved with a name instead of an ID = %+v, %v, want it without a user", named, err)
+	}
+}
+
+func TestMemoryForgetTakesTheIDFromRecall(t *testing.T) {
+	ctx := context.Background()
+	noop := func(string) error { return nil }
+	r := tools.NewDefaultRegistry(newToolTestStore(t), "server", 0, 8, noop, noop, nil, nil, 2)
+	dispatch := func(name, args string) string {
+		t.Helper()
+		result, err := r.Dispatch(ctx, name, json.RawMessage(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	dispatch("memory_save", `{"content":"Petr wants to be called captain","user_id":"555"}`)
+
+	found := dispatch("memory_recall", `{"query":"captain"}`)
+	id, rest, _ := strings.Cut(strings.TrimPrefix(found, "["), "] ")
+	if rest != "(<@555>) Petr wants to be called captain\n" {
+		t.Fatalf("memory_recall = %q", found)
+	}
+	dispatch("memory_forget", fmt.Sprintf(`{"memory_id":%q}`, id))
+	if after := dispatch("memory_recall", `{"query":"captain"}`); after != "No memories found." {
+		t.Errorf("memory_recall after memory_forget = %q", after)
 	}
 }
 
