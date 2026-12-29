@@ -29,7 +29,10 @@ const (
 // sentences made it squeeze hours into one paragraph.
 const recapNote = `
 [If you were asked for a recap, it may be longer than your usual answer: 4 to 6 lines, each starting with "- " and covering one topic in one or two short sentences. No introduction and no closing line. Pick the topics from the whole time, first the ones people spent the most messages on, and prefer what people did and laughed at among themselves to what they asked you. One topic per line, not a list of everything. Tell it in your own voice, like a friend who sat there and is telling somebody who was away. Call yourself "I".
-"A to B" means that A answers B. Write only what a line above says: who did it, to whom, and what came of it. Jokes, threats and plans did not happen. Your memories do not count here.]`
+"A to B" means that A answers B. Write only what a line above says: who did it, to whom, and what came of it. Jokes, threats and plans did not happen. Your memories do not count here.
+When the request or the task asks for another form, or for a tag of somebody, that comes first.]`
+
+const readLimitNote = "You cannot read more of the channel in this answer. Answer from what you have."
 
 var customEmojiRe = regexp.MustCompile(`<a?:(\w+):\d+>`)
 
@@ -38,6 +41,9 @@ var customEmojiRe = regexp.MustCompile(`<a?:(\w+):\d+>`)
 // call covers days. When there are too many messages, the oldest are left out:
 // the model often did not call again for a second part, and lost the newest.
 func (t *searchMessagesTool) readChannel(ctx context.Context, afterID, beforeID int64) (string, error) {
+	if t.readRunes >= maxReadRunes-maxReadLineRunes {
+		return readLimitNote, nil
+	}
 	var msgs []*discordgo.Message // newest first
 	complete := false
 	last := ""
@@ -96,7 +102,7 @@ func (t *searchMessagesTool) readChannel(ctx context.Context, afterID, beforeID 
 	case len(lines) == 0 && complete:
 		return "Nobody wrote in this channel in that time.", nil
 	case len(lines) == 0:
-		return "You cannot read more of the channel in this answer. Answer from what you have.", nil
+		return readLimitNote, nil
 	}
 	var text strings.Builder
 	var day string

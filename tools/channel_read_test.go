@@ -62,7 +62,7 @@ func TestSearchMessagesReadsWholeTimeRange(t *testing.T) {
 	}
 	for _, want := range []string{
 		"All 239 messages",
-		"People: Alszak (<@1>), kiro (<@2>)\n",
+		"People: kiro (<@2>), Alszak (<@1>)\n",
 		"2026-12-29\n15:31 Alszak: čau @kiro :KEKW: [3 reactions]\n15:31 kiro to Alszak: [image]\n15:31 kiro: zpráva 0.\n",
 		"15:34 kiro: zpráva 236.\n",
 	} {
