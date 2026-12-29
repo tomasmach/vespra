@@ -267,22 +267,3 @@ func TestReactToolDoesNotSetReactedOnError(t *testing.T) {
 		t.Error("Reacted should remain false when react returns an error")
 	}
 }
-
-func TestReactToolEmojiFormats(t *testing.T) {
-	for emoji, want := range map[string]string{
-		"<:fire:971088588706033684>": "fire:971088588706033684",
-		"<a:wave:456>":               "wave:456",
-		"👍":                          "👍",
-	} {
-		var got string
-		react := func(emoji string) error { got = emoji; return nil }
-		r := tools.NewDefaultRegistry(nil, "", 0, 0, func(string) error { return nil }, react, nil, nil, 2)
-		args, _ := json.Marshal(map[string]string{"emoji": emoji})
-		if _, err := r.Dispatch(context.Background(), "react", args); err != nil {
-			t.Fatalf("react %q: %v", emoji, err)
-		}
-		if got != want {
-			t.Errorf("react %q sent %q, want %q", emoji, got, want)
-		}
-	}
-}

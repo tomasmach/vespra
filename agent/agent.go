@@ -18,7 +18,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf16"
 
 	"github.com/bwmarrin/discordgo"
 	"golang.org/x/text/unicode/norm"
@@ -250,10 +249,14 @@ func messageBody(m *discordgo.Message, botID, botName string) string {
 func messageLine(m *discordgo.Message, botID, botName string) string {
 	body := messageBody(m, botID, botName)
 	if m.ReferencedMessage != nil && m.ReferencedMessage.Author != nil {
+		quoted := *m.ReferencedMessage
+		if quoted.Author.ID == botID {
+			quoted.Content = withoutHabits(quoted.Content, []string{m.Author.ID}, isEmojiTag)
+		}
 		return fmt.Sprintf("%s (replying to %s: %q): %s",
 			authorLabel(m),
-			authorLabel(m.ReferencedMessage),
-			truncateRunes(messageBody(m.ReferencedMessage, botID, botName), maxQuotedRunes),
+			authorLabel(&quoted),
+			truncateRunes(messageBody(&quoted, botID, botName), maxQuotedRunes),
 			body)
 	}
 	return fmt.Sprintf("%s: %s", authorLabel(m), body)
@@ -1388,7 +1391,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 
 	sendFn := a.rateLimitedSendFn(a.channelSendFn(lastMsg.ChannelID, target.Message, othersFollow))
 	reactFn := func(emoji string) error {
-		return a.resources.Session.MessageReactionAdd(target.ChannelID, target.ID, emoji)
+		return a.resources.Session.MessageReactionAdd(target.ChannelID, target.ID, a.reactionName(emoji))
 	}
 	combinedUserMsg := a.buildCombinedUserMessage(ctx, msgs, botID, botName)
 	var sourceImageURLs []string
@@ -1622,7 +1625,7 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 		fmt.Fprintf(&sb, "\n\nAlways respond in %s.", lang)
 	}
 	if a.serverID != "" && !strings.HasPrefix(a.serverID, "DM:") && a.resources != nil {
-		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID)))
+		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID), a.resources.botRoles(a.serverID)))
 	}
 	if !strings.HasPrefix(a.serverID, "DM:") {
 		sb.WriteString(channelContextPrompt)
@@ -1646,10 +1649,7 @@ The last message is the one you answer. Read it as the next line of that convers
 
 Answer only the last message. Do not reply to, revisit, or correct older messages on your own. A long gap before the last message usually means the older topic is over.`
 
-const (
-	maxPromptEmoji       = 50
-	emojiRefreshInterval = 10 * time.Minute
-)
+const emojiRefreshInterval = 10 * time.Minute
 
 // guildEmojis returns the guild's custom emoji, preferring the gateway state
 // cache and falling back to REST. The result is cached so a busy server does
@@ -1680,52 +1680,114 @@ func (r *AgentResources) guildEmojis(guildID string) []*discordgo.Emoji {
 	return r.emojis
 }
 
-// formatServerEmoji lists up to maxPromptEmoji usable custom emoji in the
-// form the model must write them. Unavailable emoji are skipped because
-// Discord does not render them.
-func formatServerEmoji(emojis []*discordgo.Emoji) string {
-	var tags []string
-	for _, e := range emojis {
-		if len(tags) >= maxPromptEmoji {
-			break
-		}
-		if e == nil || e.ID == "" || e.Name == "" || !e.Available {
-			continue
-		}
-		tags = append(tags, e.MessageFormat())
+// botRoles returns the IDs of the bot's roles in the guild, nil when its
+// member is not known.
+func (r *AgentResources) botRoles(guildID string) []string {
+	if r.Session == nil {
+		return nil
 	}
-	if len(tags) == 0 {
-		return ""
+	state := r.Session.State
+	member, err := state.Member(guildID, state.User.ID)
+	if err != nil {
+		return nil
 	}
-	return "\n\n## Server emoji\nThis server has its own custom emoji. To use one, write its tag exactly as listed, for example " + tags[0] + ". The react tool accepts the same tags. Use them now and then where a member of this server would, not in every message.\n" + strings.Join(tags, " ")
+	state.RLock()
+	defer state.RUnlock()
+	return slices.Clone(member.Roles)
 }
 
-var emojiTagRe = regexp.MustCompile(`<a?:\w+:(\d+)>`)
+// usableEmoji reports whether a bot with botRoles may use e. An emoji for
+// Twitch subscribers only is limited to their role.
+func usableEmoji(e *discordgo.Emoji, botRoles []string) bool {
+	return e.Available && (len(e.Roles) == 0 || slices.ContainsFunc(e.Roles, func(role string) bool { return slices.Contains(botRoles, role) }))
+}
 
-// withServerEmoji rewrites each tag of a server emoji to that emoji's own tag.
-// Discord replaces a tag whose animated flag does not match the emoji, such as
-// <:name:id> for an animated one, with plain ":name:" text. Content the fixed
-// tags would push over Discord's 2000-character limit is left as it is.
-func (a *ChannelAgent) withServerEmoji(content string) string {
-	if a.serverID == "" || strings.HasPrefix(a.serverID, "DM:") || !emojiTagRe.MatchString(content) {
-		return content
-	}
-	tags := make(map[string]string)
-	for _, e := range a.resources.guildEmojis(a.serverID) {
-		if e != nil && e.Name != "" {
-			tags[e.ID] = e.MessageFormat()
+// formatServerEmoji lists the usable custom emoji by name for the system
+// prompt; withServerEmoji turns the names into tags. Other emoji are skipped
+// because Discord does not render them.
+func formatServerEmoji(emojis []*discordgo.Emoji, botRoles []string) string {
+	var names []string
+	for _, e := range emojis {
+		if e != nil && e.ID != "" && e.Name != "" && usableEmoji(e, botRoles) {
+			names = append(names, ":"+e.Name+":")
 		}
 	}
-	fixed := emojiTagRe.ReplaceAllStringFunc(content, func(tag string) string {
-		if own, ok := tags[emojiTagRe.FindStringSubmatch(tag)[1]]; ok {
-			return own
+	if len(names) == 0 {
+		return ""
+	}
+	return "\n\n## Server emoji\nThis server has its own emoji. Write or react with a name exactly as listed.\n" + strings.Join(names, " ")
+}
+
+// emojiRe matches an emoji tag or a bare :name: with the spaces in front of it,
+// or a piece of code, so that nothing inside code matches as an emoji.
+var emojiRe = regexp.MustCompile("(?s)```.+?(?:```|$)|``.+?``|`[^`]+`" + `|([ \t]*)(?:<a?:(\w+):(\d+)>|:(\w+):)`)
+
+// replaceEmoji replaces every emoji tag and :name: in s outside code, together
+// with the spaces in front of it. id is empty for a bare name.
+func replaceEmoji(s string, replace func(match, space, name, id string) string) string {
+	return emojiRe.ReplaceAllStringFunc(s, func(match string) string {
+		m := emojiRe.FindStringSubmatch(match)
+		name := cmp.Or(m[2], m[4])
+		if name == "" {
+			return match
 		}
-		return tag
+		return replace(match, m[1], name, m[3])
 	})
-	if len(utf16.Encode([]rune(fixed))) > 2000 {
-		return content
+}
+
+// serverEmoji returns the server's emoji with the given ID, otherwise the one
+// with the given name, or nil. A tag copied from a message can carry the ID of
+// an emoji the bot may not use, such as one for Twitch subscribers only, and
+// Discord shows such a tag from a bot as plain :name: text.
+func (a *ChannelAgent) serverEmoji(name, id string) *discordgo.Emoji {
+	if a.serverID == "" || strings.HasPrefix(a.serverID, "DM:") || a.resources == nil {
+		return nil
 	}
-	return fixed
+	botRoles := a.resources.botRoles(a.serverID)
+	var sameName, unusable *discordgo.Emoji
+	for _, e := range a.resources.guildEmojis(a.serverID) {
+		switch {
+		case e == nil || e.ID == "" || e.Name == "":
+		case e.ID == id && usableEmoji(e, botRoles):
+			return e
+		case e.ID == id:
+			unusable = e
+		case e.Name == name && sameName == nil && usableEmoji(e, botRoles):
+			sameName = e
+		}
+	}
+	return cmp.Or(sameName, unusable)
+}
+
+// withServerEmoji rewrites each name or tag of a server emoji outside code to
+// that emoji's own tag.
+func (a *ChannelAgent) withServerEmoji(content string) string {
+	return replaceEmoji(content, func(match, space, name, id string) string {
+		if e := a.serverEmoji(name, id); e != nil {
+			return space + e.MessageFormat()
+		}
+		return match
+	})
+}
+
+// reactionRe matches a whole custom emoji: name, :name:, name:id or a tag.
+var reactionRe = regexp.MustCompile(`^(?:<a?:|:)?(\w+)(?::(\d+))?[:>]?$`)
+
+// reactionName returns emoji the way Discord's reaction endpoint takes it: a
+// custom one as name:id, a Unicode one as it is.
+func (a *ChannelAgent) reactionName(emoji string) string {
+	emoji = strings.TrimSpace(emoji)
+	m := reactionRe.FindStringSubmatch(emoji)
+	if m == nil {
+		return emoji
+	}
+	if e := a.serverEmoji(m[1], m[2]); e != nil {
+		return e.APIName()
+	}
+	if m[2] != "" {
+		return m[1] + ":" + m[2]
+	}
+	return emoji
 }
 
 func (a *ChannelAgent) buildCombinedUserMessage(ctx context.Context, msgs []*discordgo.MessageCreate, botID, botName string) llm.Message {
@@ -1804,7 +1866,7 @@ func (a *ChannelAgent) webSearchDeps() *tools.WebSearchDeps {
 func (a *ChannelAgent) makeSendImageFn(channelID string) tools.SendImageFunc {
 	return func(filename string, data io.Reader, caption string) error {
 		_, err := a.resources.Session.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
-			Content:         a.withServerEmoji(caption),
+			Content:         caption,
 			Files:           []*discordgo.File{{Name: filename, Reader: data}},
 			Flags:           discordgo.MessageFlagsSuppressEmbeds,
 			AllowedMentions: safeMentions(),
@@ -1819,7 +1881,7 @@ func (a *ChannelAgent) makeSendImageFn(channelID string) tools.SendImageFunc {
 // sendText suppresses link previews so links stay plain text. Attachments are not embeds, so they still show.
 func (a *ChannelAgent) sendText(channelID, content string, ref *discordgo.MessageReference) error {
 	_, err := a.resources.Session.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
-		Content:         a.withServerEmoji(content),
+		Content:         content,
 		Reference:       ref,
 		Flags:           discordgo.MessageFlagsSuppressEmbeds,
 		AllowedMentions: safeMentions(),
@@ -1894,6 +1956,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	// Nobody waits for an answer here, so text next to a tool call can be a
 	// remark about staying silent. The next step decides.
 	maySayNothing := tp.mode == config.ModeSmart && !tp.addressed
+	tp.reg.RewriteReply = a.withServerEmoji
 
 	var toolCalls []toolCallRecord
 	var assistantContent string
@@ -1909,7 +1972,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			break
 		}
 
-		request := buildMessages(tp.systemPrompt, tp.llmMsgs)
+		request := buildMessages(tp.systemPrompt, slices.Concat(a.historyWithoutHabits(tp.llmMsgs[:turnStart]), tp.llmMsgs[turnStart:]))
 		if tp.earlierMedia != nil {
 			request = slices.Insert(request, 1, *tp.earlierMedia) // after the system prompt
 		}
@@ -2121,7 +2184,7 @@ func (a *ChannelAgent) postAnswer(cfg *config.Config, tp turnParams, text string
 	if tp.reg.Replied {
 		return tp.reg.PostAnswer(text)
 	}
-	for _, part := range tools.FormatForDiscord(text, 2000, cfg.Agent.MaxReplyParts) {
+	for _, part := range tools.FormatForDiscord(a.withServerEmoji(text), 2000, cfg.Agent.MaxReplyParts) {
 		if sendErr := tp.sendFn(part); sendErr != nil {
 			err = sendErr
 			continue
@@ -2227,6 +2290,86 @@ func looksLikeToolCall(s string, defs []llm.ToolDefinition) bool {
 		}
 	}
 	return false
+}
+
+var (
+	leadingTagRe = regexp.MustCompile(`^<@!?(\d+)>[,:]?\s+`)
+	// lineAuthorRe finds the author of each line that messageLine wrote.
+	lineAuthorRe = regexp.MustCompile(`(?m)^.*? \(<@(\d+)>\)(?:: | \(replying to )`)
+)
+
+// historyWithoutHabits returns a copy of msgs in which the bot's own messages
+// went through withoutHabits.
+func (a *ChannelAgent) historyWithoutHabits(msgs []llm.Message) []llm.Message {
+	isEmoji := func(name, id string) bool { return isEmojiTag(name, id) || a.serverEmoji(name, id) != nil }
+	var answered []string
+	out := slices.Clone(msgs)
+	for i := range out {
+		m := &out[i]
+		switch m.Role {
+		case "user":
+			text := m.Content
+			if len(m.ContentParts) > 0 {
+				text = m.ContentParts[0].Text
+			}
+			answered = nil
+			for _, author := range lineAuthorRe.FindAllStringSubmatch(text, -1) {
+				answered = append(answered, author[1])
+			}
+		case "assistant":
+			m.Content = withoutHabits(m.Content, answered, isEmoji)
+			m.ToolCalls = slices.Clone(m.ToolCalls)
+			for j := range m.ToolCalls {
+				if call := &m.ToolCalls[j].Function; call.Name == tools.ToolNameReply {
+					call.Arguments = replyWithoutHabits(call.Arguments, answered, isEmoji)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func isEmojiTag(_, id string) bool { return id != "" }
+
+// withoutHabits removes from a message of the bot its custom emoji and the
+// leading tag of a person it answers. A model that sees these in its earlier
+// messages repeats them in every new one. A message of nothing else keeps them.
+func withoutHabits(text string, answered []string, isEmoji func(name, id string) bool) string {
+	if tag := leadingTagRe.FindStringSubmatch(text); tag != nil && slices.Contains(answered, tag[1]) {
+		text = cmp.Or(text[len(tag[0]):], text)
+	}
+	stripped := replaceEmoji(text, func(match, _, name, id string) string {
+		if isEmoji(name, id) {
+			return ""
+		}
+		return match
+	})
+	if stripped == text {
+		return text
+	}
+	return cmp.Or(strings.TrimSpace(stripped), text)
+}
+
+// replyWithoutHabits is withoutHabits for the JSON arguments of a reply call.
+func replyWithoutHabits(args string, answered []string, isEmoji func(name, id string) bool) string {
+	var reply struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(args), &reply); err != nil {
+		return args
+	}
+	text := withoutHabits(reply.Content, answered, isEmoji)
+	if text == reply.Content {
+		return args
+	}
+	reply.Content = text
+	var out strings.Builder
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(reply); err != nil {
+		return args
+	}
+	return strings.TrimSpace(out.String())
 }
 
 func buildMessages(systemPrompt string, history []llm.Message) []llm.Message {

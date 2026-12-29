@@ -26,7 +26,8 @@ import (
 // contextTestServer is the gateway and Discord in one. It serves those of
 // channelMessages (Discord messages as JSON, newest first) whose ID is below a
 // history request's "before", if it has one, and answers each chat request with the next of
-// replies, then with empty content.
+// replies, then with empty content. "{repeat}" in a reply stands for the arguments
+// of the last tool call the request shows, as a JSON string.
 type contextTestServer struct {
 	mu              sync.Mutex
 	requests        [][]string // per chat request: the content of each message after the system prompt; content parts stay JSON
@@ -35,6 +36,7 @@ type contextTestServer struct {
 	quoted          []string // IDs of the messages those reply to
 	reacted         []string // IDs of the messages the bot reacted to
 	postStatus      int      // HTTP status that refuses each message of the bot; 0 accepts them
+	reactions       []string // emoji of each reaction the bot added, as Discord got it
 }
 
 func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages []string, replies ...string) (*ChannelAgent, *contextTestServer) {
@@ -53,14 +55,19 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 		case strings.HasSuffix(req.URL.Path, "/chat/completions"):
 			var chat struct {
 				Messages []struct {
-					Content json.RawMessage `json:"content"`
+					Content   json.RawMessage `json:"content"`
+					ToolCalls []llm.ToolCall  `json:"tool_calls"`
 				} `json:"messages"`
 			}
 			if err := json.NewDecoder(req.Body).Decode(&chat); err != nil {
 				t.Error(err)
 			}
 			var contents []string
+			var lastArguments string
 			for _, m := range chat.Messages[1:] {
+				if len(m.ToolCalls) > 0 {
+					lastArguments = m.ToolCalls[0].Function.Arguments
+				}
 				var text string
 				if err := json.Unmarshal(m.Content, &text); err != nil {
 					text = string(m.Content)
@@ -70,7 +77,8 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 			rec.requests = append(rec.requests, contents)
 			reply := `{"role":"assistant","content":""}`
 			if n := len(rec.requests); n <= len(replies) {
-				reply = replies[n-1]
+				quoted, _ := json.Marshal(lastArguments)
+				reply = strings.ReplaceAll(replies[n-1], `"{repeat}"`, string(quoted))
 			}
 			fmt.Fprintf(w, `{"choices":[{"message":%s}]}`, reply)
 		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/messages"):
@@ -109,6 +117,8 @@ func newContextTestAgent(t *testing.T, mode, modelList string, channelMessages [
 			_, message, _ := strings.Cut(req.URL.Path, "/messages/")
 			messageID, _, _ := strings.Cut(message, "/")
 			rec.reacted = append(rec.reacted, messageID)
+			_, emoji, _ := strings.Cut(req.URL.Path, "/reactions/")
+			rec.reactions = append(rec.reactions, strings.TrimSuffix(emoji, "/@me"))
 			w.WriteHeader(http.StatusNoContent)
 		case strings.HasSuffix(req.URL.Path, "/guilds/server/messages/search"):
 			fmt.Fprint(w, `{"total_results":1,"messages":[[{"id":"m1","channel_id":"channel","timestamp":"2026-10-20T14:03:00Z","content":"na pivo jdu v osm","author":{"id":"1","username":"roytak"}}]]}`)
@@ -878,5 +888,109 @@ func TestSmartModeReadsTheMessageAfterTheBotSpoke(t *testing.T) {
 				t.Errorf("%d chat requests after the next message to someone else, want still 1", n)
 			}
 		})
+	}
+}
+
+// The reported case: a member's tag of a subscriber-only :cat: has the ID of an
+// emoji the bot may not use, and the server has a normal :cat: too.
+func TestBotUsesTheServersOwnEmoji(t *testing.T) {
+	const cat = "<:cat:111>"
+	long := strings.Repeat("a", 1000) + " " + strings.Repeat("b", 990) + " :cat:"
+	call := func(tool, key, value string) string {
+		args, _ := json.Marshal(map[string]string{key: value})
+		return fmt.Sprintf(`{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":%q,"arguments":%q}}]}`, tool, args)
+	}
+	newAgent := func(t *testing.T, reply string) (*ChannelAgent, *contextTestServer) {
+		a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, reply)
+		if err := a.resources.Session.State.GuildAdd(&discordgo.Guild{ID: "server", Emojis: []*discordgo.Emoji{
+			{ID: "111", Name: "cat", Available: true},
+			{ID: "222", Name: "wave", Animated: true, Available: true},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		return a, rec
+	}
+
+	for content, want := range map[string][]string{
+		"hi <:cat:999> :cat: <:wave:222> <:other:999>": {"hi " + cat + " " + cat + " <a:wave:222> <:other:999>"},
+		"at 10:30:45 :smile: :cat:":                    {"at 10:30:45 :smile: " + cat},
+		"write `:cat:` or ``<:cat:9>`` for :cat:":      {"write `:cat:` or ``<:cat:9>`` for " + cat},
+		"```yaml\na:cat:b\n```\n:cat:":                 {"```yaml\na:cat:b\n```\n" + cat},
+		":cat: ```\ncut off :cat:":                     {cat + " ```\ncut off :cat:"},
+		long:                                           {strings.Repeat("a", 1000) + " " + strings.Repeat("b", 990) + " ", cat},
+	} {
+		for name, reply := range map[string]string{
+			"plain text": fmt.Sprintf(`{"role":"assistant","content":%q}`, content),
+			"reply tool": call("reply", "content", content),
+		} {
+			a, rec := newAgent(t, reply)
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj <:cat:999>", time.Time{})})
+			if !slices.Equal(rec.sent, want) {
+				t.Errorf("%s: %q sent as %q, want %q", name, content, rec.sent, want)
+			}
+		}
+	}
+
+	a, rec := newAgent(t, `{"role":"assistant","content":"Good morning <:cat:999>"}`)
+	a.handleScheduledTask(context.Background(), schedule.Task{UserID: "u1", Prompt: "say good morning with <:cat:999>"})
+	if want := []string{"Good morning " + cat}; !slices.Equal(rec.sent, want) {
+		t.Errorf("scheduled task sent %q, want %q", rec.sent, want)
+	}
+
+	for emoji, want := range map[string]string{
+		":cat:": "cat:111", "cat": "cat:111", "<:cat:999>": "cat:111", "<a:wave:222>": "wave:222", "<:other:999>": "other:999", "👍": "👍",
+	} {
+		a, rec := newAgent(t, call("react", "emoji", emoji))
+		a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})
+		if want := []string{want}; !slices.Equal(rec.reactions, want) {
+			t.Errorf("reaction %q sent as %q, want %q", emoji, rec.reactions, want)
+		}
+	}
+}
+
+// A subscriber-only emoji is in the server's list too, limited to a role.
+func TestBotUsesARestrictedEmojiOnlyWithItsRole(t *testing.T) {
+	restricted := &discordgo.Emoji{ID: "999", Name: "cat", Roles: []string{"sub"}, Managed: true, Available: true}
+	normal := &discordgo.Emoji{ID: "111", Name: "cat", Available: true}
+	for name, tc := range map[string]struct {
+		members []*discordgo.Member
+		sent    string
+		listed  int
+	}{
+		"unknown member":   {nil, "hi <:cat:111> and <:cat:111>", 1},
+		"without the role": {[]*discordgo.Member{{User: &discordgo.User{ID: "bot"}, Roles: []string{"mod"}}}, "hi <:cat:111> and <:cat:111>", 1},
+		"with the role":    {[]*discordgo.Member{{User: &discordgo.User{ID: "bot"}, Roles: []string{"sub"}}}, "hi <:cat:999> and <:cat:999>", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil, `{"role":"assistant","content":"hi <:cat:999> and :cat:"}`)
+			if err := a.resources.Session.State.GuildAdd(&discordgo.Guild{ID: "server", Emojis: []*discordgo.Emoji{restricted, normal}, Members: tc.members}); err != nil {
+				t.Fatal(err)
+			}
+			prompt := a.buildSystemPrompt(a.cfgStore.Get(), config.ModeAll, "channel", nil, "Vespra", true)
+			if got := strings.Count(prompt, ":cat:"); got != tc.listed {
+				t.Errorf("prompt lists :cat: %d times, want %d", got, tc.listed)
+			}
+			a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "u1", "roytak", "ahoj", time.Time{})})
+			if want := []string{tc.sent}; !slices.Equal(rec.sent, want) {
+				t.Errorf("sent %q, want %q", rec.sent, want)
+			}
+		})
+	}
+}
+
+// The model repeats the status reply it sees. The reply tool recognizes only an
+// exact repeat, so the model must see its replies of this turn as it wrote them.
+func TestRepeatedStatusReplyDoesNotReplaceTheAnswer(t *testing.T) {
+	const search = `{"id":"s1","type":"function","function":{"name":"search_messages","arguments":"{\"content\":\"pivo\"}"}}`
+	reply := func(arguments string) string {
+		return `{"id":"r1","type":"function","function":{"name":"reply","arguments":"` + arguments + `"}}`
+	}
+	a, rec := newContextTestAgent(t, config.ModeAll, `{"data":[]}`, nil,
+		`{"role":"assistant","tool_calls":[`+reply(`{\"content\":\"<@7> Looking <:cat:111>\"}`)+`,`+search+`]}`,
+		`{"role":"assistant","tool_calls":[`+reply(`{repeat}`)+`,`+search+`]}`,
+		`{"role":"assistant","tool_calls":[`+reply(`{\"content\":\"The answer is 42\"}`)+`]}`)
+	a.handleMessages(context.Background(), []*discordgo.MessageCreate{guildMsg("100", "7", "roytak", "kdy je pivo?", time.Time{})})
+	if want := []string{"<@7> Looking <:cat:111>", "The answer is 42"}; !slices.Equal(rec.sent, want) {
+		t.Errorf("sent %q, want %q", rec.sent, want)
 	}
 }
