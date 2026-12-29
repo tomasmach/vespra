@@ -267,6 +267,7 @@ func (u emojiUsage) read(ctx context.Context, session *discordgo.Session, channe
 }
 
 // add counts the emoji in msgs, newest first, and keeps examples of their use.
+// A use without any words tells nothing about the meaning and does not count.
 func (u emojiUsage) add(msgs []*discordgo.Message) {
 	for i, m := range msgs {
 		if !u.fromPerson(m) {
@@ -298,9 +299,12 @@ func (u emojiUsage) add(msgs []*discordgo.Message) {
 				example = ""
 			}
 		}
+		if example == "" {
+			continue
+		}
 		for _, id := range ids {
 			u.uses[id]++
-			if example != "" && len(u.examples[id]) < maxEmojiExamples && !slices.Contains(u.examples[id], example) {
+			if len(u.examples[id]) < maxEmojiExamples && !slices.Contains(u.examples[id], example) {
 				u.examples[id] = append(u.examples[id], example)
 			}
 		}

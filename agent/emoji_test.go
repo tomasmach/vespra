@@ -227,6 +227,12 @@ func TestEmojiIsAskedAgainOncePeopleUseIt(t *testing.T) {
 	if wait := time.Until(unused.DueAt); wait > 8*24*time.Hour {
 		t.Errorf("an unused emoji is checked again in %v, want a week", wait)
 	}
+	fake.messages["public"] = `[
+		{"id":"4","content":"<:e0:1000>","author":{"id":"1","username":"karel"}},
+		{"id":"3","content":"hello from a bot","author":{"id":"9","username":"other","bot":true}}]`
+	if got := learnWhenDue(); got.Uses != 0 || len(fake.asked) != 1 {
+		t.Errorf("a use that says nothing: %d uses in %d requests, want 0 in 1", got.Uses, len(fake.asked))
+	}
 	fake.messages["public"] = `[{"id":"5","content":"we won again <:e0:1000>","author":{"id":"1","username":"karel"}}]`
 	fake.answer = func([]string) (int, string) { return http.StatusPaymentRequired, "" }
 	if got := learnWhenDue(); got.Meaning != unused.Meaning || len(fake.asked) != 2 {
@@ -235,6 +241,9 @@ func TestEmojiIsAskedAgainOncePeopleUseIt(t *testing.T) {
 	fake.answer = func([]string) (int, string) { return http.StatusOK, "1: grey cat, for a victory" }
 	if got := learnWhenDue(); got.Meaning != "grey cat, for a victory" || got.Uses != 1 {
 		t.Errorf("after people used it: meaning %q with %d uses, want the new one with 1", got.Meaning, got.Uses)
+	}
+	if last := fake.asked[len(fake.asked)-1]; !strings.Contains(last, "we won again") {
+		t.Errorf("the model did not get the message with the emoji: %s", last)
 	}
 	fake.messages["public"] = "[]"
 	learnWhenDue()
