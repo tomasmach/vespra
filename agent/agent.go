@@ -1692,7 +1692,7 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 		fmt.Fprintf(&sb, "\n\nAlways respond in %s.", lang)
 	}
 	if a.serverID != "" && !strings.HasPrefix(a.serverID, "DM:") && a.resources != nil {
-		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID)))
+		sb.WriteString(formatServerEmoji(a.resources.guildEmojis(a.serverID), a.resources.botRoles(a.serverID)))
 	}
 	if !strings.HasPrefix(a.serverID, "DM:") {
 		sb.WriteString(channelContextPrompt)
@@ -1751,13 +1751,35 @@ func (r *AgentResources) guildEmojis(guildID string) []*discordgo.Emoji {
 	return r.emojis
 }
 
+// botRoles returns the IDs of the bot's roles in the guild, nil when its
+// member is not known.
+func (r *AgentResources) botRoles(guildID string) []string {
+	if r.Session == nil {
+		return nil
+	}
+	state := r.Session.State
+	member, err := state.Member(guildID, state.User.ID)
+	if err != nil {
+		return nil
+	}
+	state.RLock()
+	defer state.RUnlock()
+	return slices.Clone(member.Roles)
+}
+
+// usableEmoji reports whether a bot with botRoles may use e. An emoji for
+// Twitch subscribers only is limited to their role.
+func usableEmoji(e *discordgo.Emoji, botRoles []string) bool {
+	return e.Available && (len(e.Roles) == 0 || slices.ContainsFunc(e.Roles, func(role string) bool { return slices.Contains(botRoles, role) }))
+}
+
 // formatServerEmoji lists the usable custom emoji by name for the system
-// prompt; withServerEmoji turns the names into tags. Unavailable emoji are
-// skipped because Discord does not render them.
-func formatServerEmoji(emojis []*discordgo.Emoji) string {
+// prompt; withServerEmoji turns the names into tags. Other emoji are skipped
+// because Discord does not render them.
+func formatServerEmoji(emojis []*discordgo.Emoji, botRoles []string) string {
 	var names []string
 	for _, e := range emojis {
-		if e != nil && e.ID != "" && e.Name != "" && e.Available {
+		if e != nil && e.ID != "" && e.Name != "" && usableEmoji(e, botRoles) {
 			names = append(names, ":"+e.Name+":")
 		}
 	}
@@ -1792,19 +1814,20 @@ func (a *ChannelAgent) serverEmoji(name, id string) *discordgo.Emoji {
 	if a.serverID == "" || strings.HasPrefix(a.serverID, "DM:") || a.resources == nil {
 		return nil
 	}
-	var sameName, unavailable *discordgo.Emoji
+	botRoles := a.resources.botRoles(a.serverID)
+	var sameName, unusable *discordgo.Emoji
 	for _, e := range a.resources.guildEmojis(a.serverID) {
 		switch {
 		case e == nil || e.ID == "" || e.Name == "":
-		case e.ID == id && e.Available:
+		case e.ID == id && usableEmoji(e, botRoles):
 			return e
 		case e.ID == id:
-			unavailable = e
-		case e.Name == name && e.Available && sameName == nil:
+			unusable = e
+		case e.Name == name && sameName == nil && usableEmoji(e, botRoles):
 			sameName = e
 		}
 	}
-	return cmp.Or(sameName, unavailable)
+	return cmp.Or(sameName, unusable)
 }
 
 // withServerEmoji rewrites each name or tag of a server emoji outside code to
@@ -2025,7 +2048,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			break
 		}
 
-		request := buildMessages(tp.systemPrompt, a.historyWithoutHabits(tp.llmMsgs))
+		request := buildMessages(tp.systemPrompt, slices.Concat(a.historyWithoutHabits(tp.llmMsgs[:turnStart]), tp.llmMsgs[turnStart:]))
 		if tp.earlierMedia != nil {
 			request = slices.Insert(request, 1, *tp.earlierMedia) // after the system prompt
 		}

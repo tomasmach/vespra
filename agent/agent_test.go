@@ -1301,7 +1301,7 @@ func TestFormatServerEmoji(t *testing.T) {
 		{ID: "222", Name: "wave", Animated: true, Available: true},
 		{ID: "333", Name: "gone", Available: false},
 	}
-	got := formatServerEmoji(emojis)
+	got := formatServerEmoji(emojis, nil)
 	for _, want := range []string{":kek:", ":wave:"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("expected %q in output, got:\n%s", want, got)
@@ -1313,14 +1313,14 @@ func TestFormatServerEmoji(t *testing.T) {
 }
 
 func TestFormatServerEmojiListsAllOrNothing(t *testing.T) {
-	if got := formatServerEmoji([]*discordgo.Emoji{{ID: "1", Name: "x", Available: false}}); got != "" {
+	if got := formatServerEmoji([]*discordgo.Emoji{{ID: "1", Name: "x", Available: false}}, nil); got != "" {
 		t.Errorf("expected empty output when no emoji are usable, got %q", got)
 	}
 	var many []*discordgo.Emoji
 	for i := range 190 {
 		many = append(many, &discordgo.Emoji{ID: fmt.Sprint(1000 + i), Name: fmt.Sprintf("e%d", i), Available: true})
 	}
-	if got := formatServerEmoji(many); !strings.HasSuffix(got, " :e189:") {
+	if got := formatServerEmoji(many, nil); !strings.HasSuffix(got, " :e189:") {
 		t.Errorf("the last of 190 emoji is missing in:\n%s", got)
 	}
 }
