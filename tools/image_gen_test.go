@@ -261,14 +261,23 @@ func TestImageGenMakesThreeImagesOfOneTurnInOrder(t *testing.T) {
 }
 
 func TestImageGenMakesNoWaitingImageOnceTheAgentStops(t *testing.T) {
-	stopping := make(chan struct{})
+	stopping, told := make(chan struct{}), make(chan struct{})
 	var requests atomic.Int32
 	deps, sent := newImageGenDeps(t, func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		<-stopping
+		<-told // the image being made outlasts the stop
 		http.Error(w, "{}", http.StatusInternalServerError)
 	})
 	deps.Stopping = stopping
+	sendText := deps.SendText
+	deps.SendText = func(text string) error {
+		defer func() {
+			if strings.Contains(text, "restarting") {
+				close(told)
+			}
+		}()
+		return sendText(text)
+	}
 	noop := func(string) error { return nil }
 	for range 2 {
 		turn := tools.NewDefaultRegistry(nil, "", 0, 0, noop, noop, nil, deps, 2)
@@ -279,7 +288,7 @@ func TestImageGenMakesNoWaitingImageOnceTheAgentStops(t *testing.T) {
 	close(stopping)
 	deps.ImageWg.Wait()
 
-	if want := []string{"Failed to generate image (HTTP 500).", "Failed to generate image: the bot is restarting."}; requests.Load() != 1 || !slices.Equal(sent.texts, want) {
+	if want := []string{"Failed to generate image: the bot is restarting.", "Failed to generate image (HTTP 500)."}; requests.Load() != 1 || !slices.Equal(sent.texts, want) {
 		t.Errorf("%d images requested and texts %q, want 1 and %q", requests.Load(), sent.texts, want)
 	}
 }

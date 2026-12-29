@@ -158,7 +158,10 @@ func (t *imageGenTool) start(mustWait bool, generate func()) {
 		defer t.deps.ImagesPending.Add(-1)
 		defer close(done)
 		if mustWait {
-			<-previous
+			select {
+			case <-previous:
+			case <-t.deps.Stopping: // the bot may exit before the image being made is finished
+			}
 			select {
 			case <-t.deps.Stopping:
 				t.notify("Failed to generate image: the bot is restarting.")
