@@ -785,8 +785,8 @@ func TestBuildSystemPromptServerChannelAnswersLatestMessage(t *testing.T) {
 func TestBuildSystemPromptKeepsTheSameStartBetweenTurns(t *testing.T) {
 	a := &ChannelAgent{serverID: "server", soulText: "You are a test bot."}
 	beer := []memory.MemoryRow{{ID: "m1", Content: "likes beer", CreatedAt: time.Now()}}
-	first, fixedLen := a.buildSystemPrompt(&config.Config{}, config.ModeSmart, "c1", beer, "TestBot", true)
-	second, secondLen := a.buildSystemPrompt(&config.Config{}, config.ModeSmart, "c1", nil, "TestBot", false)
+	first, fixedLen := a.buildSystemPrompt(&config.Config{}, config.ModeSmart, "c1", beer, "TestBot", false)
+	second, secondLen := a.buildSystemPrompt(&config.Config{}, config.ModeSmart, "c1", nil, "TestBot", true)
 
 	fixed, changing := first[:fixedLen], first[fixedLen:]
 	if fixed != second[:secondLen] {
@@ -797,7 +797,7 @@ func TestBuildSystemPromptKeepsTheSameStartBetweenTurns(t *testing.T) {
 			t.Errorf("the fixed part lacks %.60q", part)
 		}
 	}
-	for _, part := range []string{"Current date and time:", "likes beer", "MUST respond"} {
+	for _, part := range []string{"Current date and time:", "likes beer", "Decide whether to respond"} {
 		if !strings.Contains(changing, part) {
 			t.Errorf("the part after the fixed one lacks %q", part)
 		}
