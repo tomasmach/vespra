@@ -689,6 +689,13 @@ func TestChatMarksClaudeRequestsForCaching(t *testing.T) {
 	if len(messages[0].ContentParts) > 0 || len(messages[1].ContentParts) > 0 {
 		t.Error("Chat changed the caller's messages")
 	}
+
+	if _, err := client.Chat(context.Background(), messages, nil, &llm.ChatOptions{Model: "anthropic/claude-haiku-5.5", SingleUse: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint((*capturedBody)["messages"]); strings.Contains(got, "cache_control") {
+		t.Errorf("a request nothing follows asks for caching: %s", got)
+	}
 }
 
 func TestVisionModelWinsOverPerAgentProviderForImageContent(t *testing.T) {

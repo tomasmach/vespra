@@ -127,6 +127,9 @@ type ChannelAgent struct {
 	sendMu            sync.Mutex     // guards sendTimestamps
 	sendTimestamps    []time.Time    // sliding window for outgoing rate limit
 	awaitsAnswer      atomic.Bool    // true from a post of the bot, or the start of the agent, to the next message
+	lastPost          atomic.Int64   // UnixNano of the bot's newest post
+	spokeUpAt         time.Time      // when the bot last joined in on its own in smart mode
+	followUps         int            // answers in a row to people who did not address the bot
 
 	imageNumbers map[string]int // number of each recent image by its URL; a number is never used again for another image
 
@@ -793,6 +796,7 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 		coalesceBuffer []*discordgo.MessageCreate
 		debounceTimer  *time.Timer
 		deadlineTimer  *time.Timer
+		deadlineAt     time.Time // comes closer when somebody addresses the bot during the longer wait of smart mode
 		// An answer that skipped time already waited in the queue ends sooner.
 		// The maximum wait of the messages after it still counts from when that
 		// answer would have ended, or it would cut a quick series in two.
@@ -845,16 +849,16 @@ func (a *ChannelAgent) run(ctx, turnCtx context.Context) {
 			} else {
 				coalesceBuffer = append(coalesceBuffer, msg.MessageCreate)
 				stopTimer(debounceTimer)
-				debounce := time.Duration(cfg.Agent.CoalesceDebounceMs) * time.Millisecond
+				debounce, maxWait := a.waitTimes(cfg, coalesceBuffer)
 				debounceTimer = time.NewTimer(time.Until(msg.arrivedAt.Add(debounce)))
 				readAt := time.Now()
 				fullWaitEnd = readAt.Add(debounce)
 				if readAt.Before(maxWaitFrom) {
 					readAt = maxWaitFrom
 				}
-				if deadlineTimer == nil {
-					maxWait := time.Duration(cfg.Agent.CoalesceMaxWaitMs) * time.Millisecond
-					deadlineTimer = time.NewTimer(time.Until(readAt.Add(maxWait)))
+				if deadline := readAt.Add(maxWait); deadlineTimer == nil || deadline.Before(deadlineAt) {
+					stopTimer(deadlineTimer)
+					deadlineTimer, deadlineAt = time.NewTimer(time.Until(deadline)), deadline
 				}
 			}
 
@@ -1155,18 +1159,32 @@ func (a *ChannelAgent) isForSomeoneElse(msg *discordgo.MessageCreate, botID, bot
 	if !isDirectedAtOther(msg, botID, botName) {
 		return false
 	}
-	state := a.resources.Session.State
-	member, err := state.Member(msg.GuildID, botID)
-	if err != nil {
+	if _, err := a.resources.Session.State.Member(msg.GuildID, botID); err != nil {
 		return false
 	}
+	return !a.namesBot(msg, botID)
+}
+
+// botMember returns the bot's nickname and roles on a server, empty when the
+// gateway has not sent them.
+func (a *ChannelAgent) botMember(guildID, botID string) (nick string, roles []string) {
+	state := a.resources.Session.State
+	member, err := state.Member(guildID, botID)
+	if err != nil {
+		return "", nil
+	}
 	state.RLock()
-	nick, roles := member.Nick, slices.Clone(member.Roles)
-	state.RUnlock()
+	defer state.RUnlock()
+	return member.Nick, slices.Clone(member.Roles)
+}
+
+// namesBot reports whether a message has the bot's server nickname or role.
+func (a *ChannelAgent) namesBot(msg *discordgo.MessageCreate, botID string) bool {
+	nick, roles := a.botMember(msg.GuildID, botID)
 	namesRole := slices.ContainsFunc(msg.MentionRoles, func(role string) bool { return slices.Contains(roles, role) })
 	namesNick := slices.ContainsFunc(strings.Fields(nick), func(word string) bool { return containsBotName(msg.Content, word) }) ||
 		nick != "" && strings.Contains(strings.ToLower(msg.Content), strings.ToLower(nick))
-	return !namesRole && !namesNick
+	return namesRole || namesNick
 }
 
 // looksLikeBotName reports whether name is likely a morphological variant of
@@ -1209,7 +1227,6 @@ func containsBotName(content, botName string) bool {
 
 // turnParams holds the inputs of one processTurn call.
 type turnParams struct {
-	mode         string
 	systemPrompt string
 	fixedLen     int // length of the start of systemPrompt that is the same in every turn
 	sendFn       func(string) error
@@ -1217,7 +1234,8 @@ type turnParams struct {
 	llmMsgs      []llm.Message
 	userMsgText  string // human-readable user input for conversation logging
 	maxIter      int    // override cfg.Agent.MaxToolIterations; 0 = use config default
-	addressed    bool   // true when the turn is addressed to the bot (DM, @mention, reply, name) or is a scheduled task
+	addressed    bool   // true when the turn is addressed to the bot (DM, @mention, reply, name, smart mode decided so) or is a scheduled task
+	unasked      bool   // true when the bot joins in on its own in smart mode; it posts at most one message
 	// earlierMedia goes to the model in front of llmMsgs and never enters
 	// history; nil when there is none. Next to the newest message it drew a
 	// text-only model away from that message.
@@ -1417,11 +1435,23 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		return
 	}
 
-	stopTyping := func() {}
-	if mode != config.ModeSmart || anyAddressed {
-		stopTyping = a.startTyping(ctx)
+	addressed := anyAddressed
+	unasked := false // the bot joins in on its own
+	var recent []*discordgo.Message
+	if mode == config.ModeSmart && !anyAddressed {
+		var decision string
+		decision, recent = a.decideSmartTurn(ctx, cfg, msgs, mayAnswerBot)
+		if decision == decisionStaySilent {
+			return
+		}
+		addressed, unasked = decision == decisionAnswerBot, decision == decisionSpeakUp
+	} else {
+		a.followUps = 0
 	}
-	defer stopTyping()
+
+	if !unasked {
+		defer a.startTyping(ctx)()
+	}
 
 	recallParts := make([]string, 0, len(msgs))
 	var mentions []*discordgo.User
@@ -1436,7 +1466,9 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 
 	// Fetching back from the last message also covers media posted between the
 	// batch messages that never reached the agent, such as other bots'.
-	recent := a.catchUp(ctx, cfg, msgs[0].ID, lastMsg.ID, len(msgs)-1)
+	if recent == nil {
+		recent = a.catchUp(ctx, cfg, msgs[0].ID, lastMsg.ID, len(msgs)-1)
+	}
 
 	sendFn := a.rateLimitedSendFn(a.channelSendFn(lastMsg.ChannelID, target.Message, othersFollow))
 	reactFn := func(emoji string) error {
@@ -1445,17 +1477,26 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	combinedUserMsg := a.buildCombinedUserMessage(ctx, msgs, botID, botName)
 	var sourceImageURLs []string
 	var recentImages map[int]string // filled by startEarlierMedia before the tools run
-	if a.imageGenConfigured(cfg) {
+	if a.imageGenConfigured(cfg) && !unasked {
 		recentImages = make(map[int]string)
 		sourceImageURLs = collectImageDataURLs(ctx, a.httpClient, msgs, combinedUserMsg.ContentParts)
 	}
-	reg := tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(lastMsg.ChannelID), sendFn, sourceImageURLs, recentImages, lastMsg.ChannelID, lastMsg.ID), cfg.Agent.MaxReplyParts)
-	if a.scheduleStore != nil {
+	var reg *tools.Registry
+	if unasked {
+		// Only its final text may reach the channel, so nothing else that posts is offered.
+		reg = tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, nil, a.webSearchDeps(), nil, 1)
+		reg.Remove(tools.ToolNameReply)
+	} else {
+		reg = tools.NewDefaultRegistry(a.resources.Memory, a.serverID, cfg.Agent.MemoryDedupThreshold, cfg.Agent.MemoryRecallLimit, sendFn, reactFn, a.webSearchDeps(), a.imageGenDeps(a.makeSendImageFn(lastMsg.ChannelID), sendFn, sourceImageURLs, recentImages, lastMsg.ChannelID, lastMsg.ID), cfg.Agent.MaxReplyParts)
+	}
+	if a.scheduleStore != nil && !unasked {
 		tools.RegisterScheduleTools(reg, a.scheduleStore, a.serverID, lastMsg.ChannelID, target.Author.ID)
 	}
 	if lastMsg.GuildID != "" {
 		tools.RegisterMessageSearch(reg, a.resources.Session, lastMsg.GuildID, lastMsg.ChannelID, mentions)
-		tools.RegisterPoll(reg, a.resources.Session, lastMsg.ChannelID)
+		if !unasked {
+			tools.RegisterPoll(reg, a.resources.Session, lastMsg.ChannelID)
+		}
 	}
 
 	attached := make([]*discordgo.Message, 0, 2*len(msgs))
@@ -1464,7 +1505,7 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 	earlierMedia := a.startEarlierMedia(ctx, cfg, recentImages, buildCombinedContent(msgs, botID, botName), recent, botID, botName, attached...)
 	a.prepareMedia(ctx, cfg, &combinedUserMsg)
-	systemPrompt, fixedLen := a.buildSystemPrompt(cfg, mode, lastMsg.ChannelID, <-memories, botName, anyAddressed)
+	systemPrompt, fixedLen := a.buildSystemPrompt(cfg, lastMsg.ChannelID, <-memories, botName, unasked)
 
 	llmMsgs := append(slices.Clone(a.history), combinedUserMsg)
 
@@ -1474,7 +1515,6 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 	}
 
 	a.processTurn(ctx, cfg, turnParams{
-		mode:          mode,
 		systemPrompt:  systemPrompt,
 		fixedLen:      fixedLen,
 		sendFn:        sendFn,
@@ -1483,7 +1523,8 @@ func (a *ChannelAgent) handleMessages(ctx context.Context, msgs []*discordgo.Mes
 		earlierMedia:  <-earlierMedia,
 		lastMessageID: lastMsg.ID,
 		userMsgText:   strings.Join(userLogLines, "\n"),
-		addressed:     anyAddressed,
+		addressed:     addressed,
+		unasked:       unasked,
 	})
 }
 
@@ -1527,7 +1568,7 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	}
 	content := fmt.Sprintf("[Scheduled task created by <@%s>, scheduled for %s]\n%s", task.UserID, when, task.Prompt)
 	memories := a.recallMemories(ctx, cfg, task.UserID, task.Prompt, nil)
-	systemPrompt, fixedLen := a.buildSystemPrompt(cfg, mode, a.channelID, memories, botName, true)
+	systemPrompt, fixedLen := a.buildSystemPrompt(cfg, a.channelID, memories, botName, false)
 	systemPrompt += fmt.Sprintf("\n\nCarry out this scheduled task now and post the result here. If it is for the person who created it, notify them with <@%s>.", task.UserID)
 	guild := !strings.HasPrefix(a.serverID, "DM:")
 	if guild {
@@ -1555,7 +1596,6 @@ func (a *ChannelAgent) handleScheduledTask(ctx context.Context, task schedule.Ta
 	}
 	llmMsgs := append(slices.Clone(a.history), llm.Message{Role: "user", Content: content})
 	err := a.processTurn(ctx, cfg, turnParams{
-		mode:         mode,
 		systemPrompt: systemPrompt,
 		fixedLen:     fixedLen,
 		sendFn:       sendFn,
@@ -1657,7 +1697,7 @@ func mergeMemories(userMems, contentMems []memory.MemoryRow, limit int) []memory
 // their start that stays the same between turns. Providers cache a prompt only
 // up to the first difference, so the time and the memories come after it. How to
 // read the channel follows them: with the memories last the answers got worse.
-func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID string, memories []memory.MemoryRow, botName string, addressed bool) (string, int) {
+func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, channelID string, memories []memory.MemoryRow, botName string, unasked bool) (string, int) {
 	var sb strings.Builder
 	if botName != "" {
 		fmt.Fprintf(&sb, "Your Discord username is %s.\n\n", botName)
@@ -1715,8 +1755,8 @@ func (a *ChannelAgent) buildSystemPrompt(cfg *config.Config, mode, channelID str
 	if !strings.HasPrefix(a.serverID, "DM:") {
 		sb.WriteString(channelContextPrompt)
 	}
-	if mode == config.ModeSmart && !addressed {
-		sb.WriteString("\n\nYou are in smart mode. Decide whether to respond:\n- RESPOND when someone asks the channel a question, continues a conversation with you, mentions your name or shares something relevant to you.\n- STAY SILENT (no output at all, not even a reason) when people are talking to each other. Silence is the default.\nUse `react` sparingly.")
+	if unasked {
+		sb.WriteString(speakUpPrompt)
 	}
 	return sb.String(), fixedLen
 }
@@ -2024,7 +2064,7 @@ func (a *ChannelAgent) makeSendImageFn(channelID string) tools.SendImageFunc {
 			AllowedMentions: safeMentions(),
 		})
 		if err == nil {
-			a.awaitsAnswer.Store(true)
+			a.notePost()
 		}
 		return err
 	}
@@ -2039,7 +2079,7 @@ func (a *ChannelAgent) sendText(channelID, content string, ref *discordgo.Messag
 		AllowedMentions: safeMentions(),
 	})
 	if err == nil {
-		a.awaitsAnswer.Store(true)
+		a.notePost()
 	}
 	return err
 }
@@ -2117,7 +2157,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	turnStart := len(tp.llmMsgs)
 	// Nobody waits for an answer here, so text next to a tool call can be a
 	// remark about staying silent. The next step decides.
-	maySayNothing := tp.mode == config.ModeSmart && !tp.addressed
+	maySayNothing := tp.unasked
 	tp.reg.RewriteReply = a.withServerEmoji
 
 	var toolCalls []toolCallRecord
@@ -2130,7 +2170,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	roundsAfterReply := 0   // since the last reply, without new results
 	for iter := 0; ; iter++ {
 		answerRound := iter == maxIter
-		if answerRound && tp.reg.Replied && !tp.reg.NewResults {
+		if answerRound && (tp.unasked || tp.reg.Replied && !tp.reg.NewResults) {
 			break
 		}
 
@@ -2249,8 +2289,8 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		assistantContent, besideCalls = unpostedText, true
 	}
 
-	if tp.mode == "smart" && !tp.reg.Replied && !tp.reg.Reacted && !tp.reg.Polled && assistantContent == "" {
-		a.logger.Debug("smart mode: LLM chose not to respond", "addressed", tp.addressed)
+	if tp.unasked && assistantContent == "" {
+		a.logger.Debug("smart mode: LLM chose not to respond")
 	}
 
 	if assistantContent != "" && looksLikeToolCall(assistantContent, tp.reg.Definitions()) {
@@ -2260,6 +2300,11 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 
 	if assistantContent != "" && tools.IsStageDirection(assistantContent) {
 		a.logger.Debug("suppressed stage-direction non-reply", "content", assistantContent)
+		assistantContent = ""
+	}
+
+	if assistantContent != "" && tp.unasked && a.conversationMovedOn() {
+		a.logger.Debug("smart mode: the conversation moved on, answer dropped")
 		assistantContent = ""
 	}
 
@@ -2329,7 +2374,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		a.lastSeenID = tp.lastMessageID
 	}
 	if tp.reg.Polled {
-		a.awaitsAnswer.Store(true)
+		a.notePost()
 	}
 	if assistantContent != "" || tp.reg.Replied || tp.reg.Polled {
 		a.turnCount++
@@ -2347,7 +2392,11 @@ func (a *ChannelAgent) postAnswer(cfg *config.Config, tp turnParams, text string
 	if tp.reg.Replied {
 		return tp.reg.PostAnswer(text)
 	}
-	for _, part := range tools.FormatForDiscord(a.withServerEmoji(text), 2000, cfg.Agent.MaxReplyParts) {
+	maxParts := cfg.Agent.MaxReplyParts
+	if tp.unasked {
+		maxParts = 1
+	}
+	for _, part := range tools.FormatForDiscord(a.withServerEmoji(text), 2000, maxParts) {
 		if sendErr := tp.sendFn(part); sendErr != nil {
 			err = sendErr
 			continue

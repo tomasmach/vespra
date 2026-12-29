@@ -28,7 +28,7 @@ Vespra joins your Discord server as a member with its own personality. It rememb
 ## Features
 
 - **Memory that lasts.** Facts about people and the server are saved during conversations and found again by meaning and by keywords. Each server has its own memory.
-- **Knows when to talk.** In `smart` mode the model decides whether a message needs an answer. Every server, channel and thread can have its own [response mode](#response-modes).
+- **Knows when to talk.** In `smart` mode it answers people who talk to it and joins in on its own only now and then, when somebody asks the whole channel something it can help with. Every server, channel and thread can have its own [response mode](#response-modes).
 - **Follows the channel.** Before it answers, it reads what people wrote since its last turn, the images from the last 30 messages and the reactions to its own messages.
 - **Images.** It sees attached images and GIFs, generates and edits pictures through fal.ai, and remembers what a person or thing looks like for later pictures. Videos, and images when the main model cannot see them, need a [`vision_model`](#configuration).
 - **Web.** It searches the web and reads public pages.
@@ -111,7 +111,7 @@ They need the Manage Server permission by default, and only the person who runs 
 
 | Mode | Behavior |
 |------|----------|
-| `smart` | AI decides whether the message warrants a response; messages for another person are skipped |
+| `smart` | Responds like `mention`, goes on with a conversation without a mention, and on its own answers a question for the whole channel, at most once in 10 minutes |
 | `mention` | Only responds when @mentioned, called by name, replied to, or in a DM |
 | `all` | Responds to every message |
 | `none` | Does not answer messages; scheduled tasks and slash commands still work |

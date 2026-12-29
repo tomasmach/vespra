@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -69,6 +70,12 @@ func (r *Registry) Register(t Tool) {
 		r.names = append(r.names, t.Name())
 	}
 	r.tools[t.Name()] = t
+}
+
+// Remove takes a tool out of the registry.
+func (r *Registry) Remove(name string) {
+	delete(r.tools, name)
+	r.names = slices.DeleteFunc(r.names, func(n string) bool { return n == name })
 }
 
 // Definitions returns all registered tools as LLM tool definitions in
