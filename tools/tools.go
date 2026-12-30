@@ -51,7 +51,7 @@ type Registry struct {
 	Replied        bool          // set to true when the reply tool is called
 	ReplyText      string        // the content argument passed to the reply tool
 	ReplyCount     int           // number of replies posted in this turn
-	NewResults     bool          // set when a tool returned something to read or one other than react failed, cleared by a sent reply; unlocks the next reply
+	NewResults     bool          // set when a tool returned something to read or one other than react failed, except a memory_recall after the answer; cleared by a sent reply; unlocks the next reply
 	ImageGenCalled bool          // set to true when generate_image is invoked
 	Reacted        bool          // set to true when the react tool is called
 	Polled         bool          // set to true when create_poll posts a poll
@@ -105,10 +105,16 @@ func (r *Registry) Dispatch(ctx context.Context, name string, args json.RawMessa
 		slog.Warn("dispatch: unknown tool", "tool", name)
 		return "", fmt.Errorf("tool %q is not available, respond to the user without it", name)
 	}
-	if ReturnsContent(name) {
+	if ReturnsContent(name) && !(name == ToolNameMemoryRecall && r.Answered()) {
 		r.NewResults = true
 	}
 	return t.Call(ctx, args)
+}
+
+// Answered reports whether a reply was sent and nothing since then calls for
+// another one.
+func (r *Registry) Answered() bool {
+	return r.Replied && !r.NewResults
 }
 
 // ReturnsContent reports whether the named tool returns something the model has
