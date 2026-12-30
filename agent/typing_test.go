@@ -33,11 +33,12 @@ func TestBotDoesNotShowAsTypingAfterItsAnswer(t *testing.T) {
 	t.Cleanup(func() { typingRefresh = oldRefresh })
 
 	for name, tc := range map[string]struct {
-		first  string
+		steps  []string
 		typing bool
 	}{
-		"answer":                      {toolStep("", "reply", `{"content":"Padesát."}`), false},
-		"status message and a search": {toolStep("", "reply", `{"content":"Mrknu."}`, "memory_recall", `{"query":"pivo"}`), true},
+		"answer":                        {[]string{toolStep("", "reply", `{"content":"Padesát."}`)}, false},
+		"answer and a look into memory": {[]string{toolStep("", "reply", `{"content":"Padesát."}`), toolStep("", "memory_recall", `{"query":"pivo"}`)}, false},
+		"status message and a search":   {[]string{toolStep("", "reply", `{"content":"Mrknu."}`, "memory_recall", `{"query":"pivo"}`)}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, _ := newContextTestAgent(t, config.ModeMention, `{"data":[]}`, nil)
@@ -47,8 +48,8 @@ func TestBotDoesNotShowAsTypingAfterItsAnswer(t *testing.T) {
 			var requests, during atomic.Int32
 			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				if requests.Add(1) == 1 {
-					fmt.Fprintf(w, `{"choices":[{"message":%s}]}`, tc.first)
+				if n := int(requests.Add(1)); n <= len(tc.steps) {
+					fmt.Fprintf(w, `{"choices":[{"message":%s}]}`, tc.steps[n-1])
 					return
 				}
 				time.Sleep(50 * time.Millisecond) // a refresh sent just before the answer may still arrive

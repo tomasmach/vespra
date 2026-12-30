@@ -2197,7 +2197,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	roundsAfterReply := 0   // since the last reply, without new results
 	for iter := 0; ; iter++ {
 		answerRound := iter == maxIter
-		if answerRound && (tp.unasked || tp.reg.Replied && !tp.reg.NewResults) {
+		if answerRound && (tp.unasked || tp.reg.Answered()) {
 			break
 		}
 
@@ -2212,7 +2212,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			request = append(request, llm.Message{Role: "user", Content: toolLimitNote})
 			defs = slices.DeleteFunc(defs, func(d llm.ToolDefinition) bool { return d.Function.Name != tools.ToolNameReply })
 		}
-		a.answered.Store(tp.reg.Replied && !tp.reg.NewResults)
+		a.answered.Store(tp.reg.Answered())
 		choice, err := a.llm.Chat(ctx, request, defs, chatOpts)
 		if err != nil {
 			a.logger.Error("llm chat error", "error", err, "model", cmp.Or(chatOpts.Model, cfg.LLM.Model))
@@ -2230,13 +2230,18 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			break
 		}
 
-		if slices.ContainsFunc(choice.Message.ToolCalls, func(tc llm.ToolCall) bool { return tools.ReturnsContent(tc.Function.Name) }) {
+		answeredBefore := tp.reg.Answered()
+		checksMemoryAfterAnswer := func(tool string) bool { return answeredBefore && tool == tools.ToolNameMemoryRecall }
+		if slices.ContainsFunc(choice.Message.ToolCalls, func(tc llm.ToolCall) bool {
+			return tools.ReturnsContent(tc.Function.Name) && !checksMemoryAfterAnswer(tc.Function.Name)
+		}) {
 			a.answered.Store(false)
 		}
 		tp.llmMsgs = append(tp.llmMsgs, choice.Message)
-		mayAnswer := !tp.reg.Replied || tp.reg.NewResults
+		mayAnswer := !answeredBefore
 		repliesBefore := tp.reg.ReplyCount
 		var needsNextStep bool // a result the model has to see before the turn may end
+		var mayAnswerAgain bool
 		var webRequests map[int]func() (string, error)
 		if !answerRound {
 			webRequests = tp.reg.StartWebRequests(ctx, choice.Message.ToolCalls)
@@ -2262,6 +2267,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 			failed := strings.HasPrefix(result, "Error") && tc.Function.Name != tools.ToolNameReact // nobody has to hear about a missing reaction
 			if tools.ReturnsContent(tc.Function.Name) || failed || imageNotStarted {
 				needsNextStep = true
+				mayAnswerAgain = mayAnswerAgain || !checksMemoryAfterAnswer(tc.Function.Name)
 			}
 			toolCalls = append(toolCalls, toolCallRecord{Name: tc.Function.Name, Result: result})
 			tp.llmMsgs = append(tp.llmMsgs, llm.Message{
@@ -2273,7 +2279,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 
 		// A reply sent alongside such a tool is a status message whatever the call
 		// order, so the answer that follows the result may still be sent.
-		if needsNextStep && tp.reg.Replied {
+		if mayAnswerAgain && tp.reg.Replied {
 			tp.reg.NewResults = true
 		}
 
@@ -2297,7 +2303,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 		if replied {
 			unpostedText = ""
 		}
-		if text != "" && (!tp.reg.Replied || tp.reg.NewResults) {
+		if text != "" && !tp.reg.Answered() {
 			last := len(tp.llmMsgs) - 1
 			tp.llmMsgs[last].Content += notPostedNote
 			if mayAnswer && !replied {
@@ -2307,7 +2313,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 
 		// A reply without anything new to read leaves room for a reaction or a
 		// memory, not for an endless turn.
-		if tp.reg.Replied && !tp.reg.NewResults {
+		if tp.reg.Answered() && !needsNextStep {
 			roundsAfterReply++
 		} else {
 			roundsAfterReply = 0
