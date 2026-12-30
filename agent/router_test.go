@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -1016,5 +1017,36 @@ func TestTaskWaitsWhileItsBotIsNotConnected(t *testing.T) {
 	}
 	if len(r.agents) != 0 {
 		t.Error("a channel agent started without a connection to Discord")
+	}
+}
+
+func TestNewRouterDeletesOldConversationsOfRemovedServers(t *testing.T) {
+	dir := t.TempDir()
+	cfgStore := config.NewStoreFromConfig(&config.Config{Memory: config.MemoryConfig{DBPath: filepath.Join(dir, "vespra.db")}})
+	client := llm.New(cfgStore)
+	path := filepath.Join(dir, "agents", "removed", "memory.db")
+	mem, err := memory.New(&config.MemoryConfig{DBPath: path}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.LogConversation(t.Context(), "channel", "hello", "", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE conversations SET ts = ?`, time.Now().UTC().AddDate(0, 0, -31)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := NewRouter(t.Context(), cfgStore, client, nil, map[string]*AgentResources{}); err != nil {
+		t.Fatal(err)
+	}
+
+	var left int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM conversations`).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d old conversations left, %v", left, err)
 	}
 }

@@ -9,10 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattn/go-sqlite3"
@@ -107,6 +107,8 @@ type Store struct {
 	llm         *llm.Client
 	mediaDir    string
 	fts5Enabled bool // true when the SQLite build includes FTS5 support
+	needsVacuum atomic.Bool
+	stopCleanUp context.CancelFunc // for testing
 }
 
 func New(cfg *config.MemoryConfig, llmClient *llm.Client) (*Store, error) {
@@ -114,7 +116,7 @@ func New(cfg *config.MemoryConfig, llmClient *llm.Client) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
-	dsn := path + "?_foreign_keys=on&_journal_mode=WAL"
+	dsn := path + "?_foreign_keys=on&_journal_mode=WAL&_secure_delete=on"
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
@@ -133,6 +135,15 @@ func New(cfg *config.MemoryConfig, llmClient *llm.Client) (*Store, error) {
 	); err != nil {
 		slog.Warn("FTS5 not available, falling back to LIKE keyword search (rebuild with -tags sqlite_fts5 for better search)", "error", err)
 		fts5Enabled = false
+	}
+	if fts5Enabled {
+		// Without this FTS5 only marks deleted text as deleted and keeps its words in the index.
+		if _, err := db.ExecContext(context.Background(),
+			`INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1)`,
+		); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("enable fts secure delete: %w", err)
+		}
 	}
 
 	s := &Store{
@@ -161,6 +172,13 @@ func New(cfg *config.MemoryConfig, llmClient *llm.Client) (*Store, error) {
 			}
 		}
 	}
+
+	// An older version or a crash may have left deleted text in the file.
+	s.needsVacuum.Store(true)
+	cleanUpCtx, stop := context.WithCancel(context.Background())
+	s.stopCleanUp = stop
+	s.cleanUp(cleanUpCtx)
+	go s.cleanUpEvery(cleanUpCtx, cleanUpInterval)
 
 	return s, nil
 }
@@ -324,9 +342,14 @@ func (s *Store) update(ctx context.Context, id, serverID, content string, import
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit transaction: %w", err)
+	}
+	s.needsVacuum.Store(true)
+	return nil
 }
 
+// Forget deletes a memory with its embedding and FTS entry.
 func (s *Store) Forget(ctx context.Context, serverID, memoryID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -334,12 +357,12 @@ func (s *Store) Forget(ctx context.Context, serverID, memoryID string) error {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	// The embedding goes with the memory (ON DELETE CASCADE).
 	result, err := tx.ExecContext(ctx,
-		`UPDATE memories SET forgotten = 1, updated_at = ? WHERE id = ? AND server_id = ?`,
-		time.Now().UTC(), memoryID, serverID,
+		`DELETE FROM memories WHERE id = ? AND server_id = ?`, memoryID, serverID,
 	)
 	if err != nil {
-		return err
+		return fmt.Errorf("delete memory: %w", err)
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
@@ -357,7 +380,11 @@ func (s *Store) Forget(ctx context.Context, serverID, memoryID string) error {
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit transaction: %w", err)
+	}
+	s.eraseDeleted(ctx)
+	return nil
 }
 
 type ListOptions struct {
@@ -421,7 +448,7 @@ type ConversationRow struct {
 
 // LogConversation inserts a single conversation turn into the conversations table.
 // toolCallsJSON may be empty if the LLM produced no tool calls.
-// Prunes the table 1 in 500 writes to keep it at most 10 000 rows.
+// cleanUp deletes old turns later.
 func (s *Store) LogConversation(ctx context.Context, channelID, userMsg, toolCallsJSON, response string) error {
 	var tc any
 	if toolCallsJSON != "" {
@@ -433,13 +460,6 @@ func (s *Store) LogConversation(ctx context.Context, channelID, userMsg, toolCal
 	)
 	if err != nil {
 		return fmt.Errorf("insert conversation: %w", err)
-	}
-	if rand.IntN(500) == 0 {
-		// Use context.Background(): prune is a maintenance operation that should
-		// not be cancelled by the short-lived request context that triggered the write.
-		_, _ = s.db.ExecContext(context.Background(),
-			`DELETE FROM conversations WHERE id NOT IN (SELECT id FROM conversations ORDER BY id DESC LIMIT 10000)`,
-		)
 	}
 	return nil
 }
