@@ -200,12 +200,14 @@ func (s *Store) deleteVisuals(ctx context.Context, query string, args ...any) (i
 
 // deleteVisual removes the file first, so that after a failure the row still
 // says what is left to delete. The stored path is out of date when the data
-// folder was moved since, so the file is looked for in the current one too.
+// folder was moved since, and may then lead where the bot has no access.
 func (s *Store) deleteVisual(ctx context.Context, id, filePath string) error {
-	for _, path := range []string{filePath, filepath.Join(s.mediaDir, filepath.Base(filePath))} {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove visual memory file: %w", err)
-		}
+	currentPath := filepath.Join(s.mediaDir, filepath.Base(filePath))
+	if err := os.Remove(currentPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove visual memory file: %w", err)
+	}
+	if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) && !os.IsPermission(err) {
+		return fmt.Errorf("remove visual memory file at its old path: %w", err)
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM visual_memories WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("delete visual memory: %w", err)

@@ -255,8 +255,10 @@ The history the bot answers from is kept only in memory. After a restart the bot
 What is stored on disk is deleted like this:
 
 - **Memories and remembered images**: kept until somebody forgets them with `/memory forget`, by asking the bot or in the web UI, which is the only way to delete an image. The oldest image goes away on its own when a label gets its sixth. The text, embedding, keyword index and image file are deleted for good.
-- **Conversations** in the web UI: what people wrote to the bot, its answer and its tool calls. The bot checks when it starts and every hour, and deletes those older than 30 days and all but the newest 10,000 of each database.
-- **Logs**: the newest 10,000 or so entries of each server, without a time limit; entries that belong to no server count as one more. They include the prompts of generated images, and with `--log-level debug`, which `docker-compose.yml` sets, whole requests to the model with the messages in them.
+- **Conversations** in the web UI: for each time the bot answered, the messages it read as new, also those not addressed to it, its answer, and the names and results of its tools. When it searched or read the channel, the results hold other people's messages. The bot checks when it starts and every hour, and deletes those older than 30 days and all but the newest 10,000 of each database.
+- **Logs**: the newest 10,000 or so entries of each server, without a time limit; entries that belong to no server count as one more. They include the prompts of generated images, web searches that failed and now and then an answer that was held back, and with `--log-level debug`, which `docker-compose.yml` sets, whole requests to the model with the messages in them.
+- **Scheduled tasks**: the text of the task, until it is done or cancelled.
+- **Emoji meanings**: a short meaning of each custom emoji that a model wrote from messages with it, without a time limit.
 
 Conversations can repeat the text of a memory, so a forgotten one can stay there for up to 30 days. The limits also apply to servers removed from the settings, unless their agent had its own `db_path`.
 

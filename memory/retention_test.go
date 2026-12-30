@@ -178,7 +178,7 @@ func TestNewErasesWhatOlderVersionsOnlyMarkedAsForgotten(t *testing.T) {
 		}
 		if i%2 == 0 {
 			mustExec(t, old, `UPDATE memories SET forgotten = 1 WHERE id = ?`, id)
-			if ftsErr == nil {
+			if ftsErr == nil && i > 0 { // an update at the same time could index a forgotten memory again
 				mustExec(t, old, `DELETE FROM memories_fts WHERE memory_id = ?`, id)
 			}
 		}

@@ -61,6 +61,15 @@ func (s *Store) purgeForgotten(ctx context.Context) error {
 		return errors.Join(visualErr, fmt.Errorf("check rows affected: %w", err))
 	}
 
+	if s.fts5Enabled {
+		// Older versions could index a memory again when it was forgotten during an update.
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM memories_fts WHERE memory_id NOT IN (SELECT id FROM memories)`,
+		); err != nil {
+			return errors.Join(visualErr, fmt.Errorf("delete fts of forgotten memories: %w", err))
+		}
+	}
+
 	if memories > 0 || visuals > 0 {
 		s.needsVacuum.Store(true)
 		slog.Info("deleted memories forgotten earlier", "memories", memories, "images", visuals)
