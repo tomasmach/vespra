@@ -2194,7 +2194,7 @@ func (a *ChannelAgent) processTurn(ctx context.Context, cfg *config.Config, tp t
 	var turnErr error
 	var unpostedText string // written next to tool calls and not posted yet
 	var besideCallsAt int   // index in llmMsgs of the last result of the calls that unpostedText or assistantContent stood next to
-	roundsAfterReply := 0   // since the last reply, without new results
+	roundsAfterReply := 0   // since the last reply or look into memory, without new results
 	for iter := 0; ; iter++ {
 		answerRound := iter == maxIter
 		if answerRound && (tp.unasked || tp.reg.Answered()) {

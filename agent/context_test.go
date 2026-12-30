@@ -645,6 +645,15 @@ func TestTurnPostsWhatTheModelWrote(t *testing.T) {
 						lastSaid = "" // history says nobody saw it
 					}
 				}
+				for j, call := range m.ToolCalls {
+					if call.Function.Name == "reply" && strings.HasPrefix(a.history[i+1+j].Content, "Replied.") {
+						var sent struct{ Content string }
+						if err := json.Unmarshal([]byte(call.Function.Arguments), &sent); err != nil {
+							t.Fatal(err)
+						}
+						lastSaid = sent.Content
+					}
+				}
 			}
 			if lastSaid != answer {
 				t.Errorf("history does not end with the posted answer: %+v", a.history)
