@@ -256,17 +256,17 @@ What is stored on disk is deleted like this:
 
 - **Memories and remembered images**: kept until somebody forgets them with `/memory forget`, by asking the bot or in the web UI, which is the only way to delete an image. The oldest image goes away on its own when a label gets its sixth. The text, embedding, keyword index and image file are deleted for good.
 - **Conversations** in the web UI: for each time the bot answered, the messages it read as new, also those not addressed to it, its answer, and the names and results of its tools. When it searched or read the channel, the results hold other people's messages. The bot checks when it starts and every hour, and deletes those older than 30 days and all but the newest 10,000 of each database.
-- **Logs**: the newest 10,000 or so entries of each server, without a time limit; entries that belong to no server count as one more. They include the prompts of generated images, web searches that failed and now and then an answer that was held back, and with `--log-level debug`, which `docker-compose.yml` sets, whole requests to the model with the messages in them.
+- **Logs**: the newest 10,000 or so entries of each server, without a time limit; entries that belong to no server count as one more. At any log level they can hold the text of messages and memories, for example the prompt of a generated image, a failed web search or the whole request when a model provider refuses it. With `--log-level debug`, which `docker-compose.yml` sets, they hold every request to a model.
 - **Scheduled tasks**: the text of the task, until it is done or cancelled.
 - **Emoji meanings**: a short meaning of each custom emoji that a model wrote from messages with it, without a time limit.
 
-Conversations can repeat the text of a memory, so a forgotten one can stay there for up to 30 days. The limits also apply to servers removed from the settings, unless their agent had its own `db_path`.
+Conversations and logs can repeat the text of a memory, so a forgotten one can stay in conversations for up to 30 days and in the logs until newer entries push it out. The limits of conversations also apply to servers removed from the settings, unless their agent had its own `db_path`.
 
 All data is in the folder of `memory.db_path`:
 
 | File | Contents |
 |------|----------|
-| `vespra.db` | Memories from direct messages |
+| `vespra.db` | Memories and conversations from direct messages |
 | `agents/<server_id>/memory.db` | Memories and conversations of one server, unless its agent sets `db_path` |
 | `agents/<server_id>/media/visual/` | Remembered images of that server |
 | `schedule.db` | Scheduled tasks |
