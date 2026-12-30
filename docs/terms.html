@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="site.css">
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
   <header class="bar">
     <a class="name" href="index.html">Machmonstrum</a>
     <nav aria-label="Documents">
@@ -33,9 +34,25 @@
       </ul>
     </nav>
 
-    <main>
+    <main id="main">
       <h1>Terms of Service</h1>
       <p class="date">Effective from <mark>[EFFECTIVE DATE]</mark></p>
+
+      <details class="contents-small">
+        <summary>On this page</summary>
+        <ul>
+          <li><a href="#agreement">Agreement</a></li>
+          <li><a href="#who-may">Who may use the bot</a></li>
+          <li><a href="#servers">Adding the bot to a server</a></li>
+          <li><a href="#not-allowed">What is not allowed</a></li>
+          <li><a href="#answers">AI answers and images</a></li>
+          <li><a href="#content">Your content</a></li>
+          <li><a href="#reports">Reporting a problem</a></li>
+          <li><a href="#ending">Limits and ending use</a></li>
+          <li><a href="#liability">Liability</a></li>
+          <li><a href="#law">Law and changes</a></li>
+        </ul>
+      </details>
 
       <h2 id="agreement">Agreement</h2>
       <p>These terms are an agreement between you and <mark>[OPERATOR NAME]</mark>, based in the Czech Republic ("we"), about the Discord bot Machmonstrum ("the bot"). By adding the bot to a server or using it, you agree to them. If you do not agree, do not use the bot.</p>
@@ -78,9 +95,9 @@
       <p>Report abuse, harmful content, errors or a violation of these terms to <a href="mailto:tomades1@gmail.com">tomades1@gmail.com</a>. Add the server, the channel, the time and a link to the message if you can. We review reports and take action where it is needed. You can also report a message directly to Discord.</p>
 
       <h2 id="ending">Limits and ending use</h2>
-      <p>The bot limits how many messages it takes from one person in a short time and can stop answering that person for a while. We can limit or block a person or a server that breaks these terms, or when it is needed to protect people or keep the bot running. Write to us if you think we made a mistake.</p>
+      <p>The bot limits how many messages it takes from one person in a short time and can stop answering that person for a while. We can make the bot ignore a person on a server, or stop running it on a server, when these terms are broken or when it is needed to protect people or keep the bot working. Write to us if you think we made a mistake.</p>
       <p>You can stop using the bot at any time, and a server manager can remove it from a server. Removing it does not delete the data stored for that server. The <a href="privacy.html#delete">Privacy Policy</a> explains how to have it deleted.</p>
-      <p>We can change the bot or stop running it. We do not promise that it will always be available or that its data will be kept.</p>
+      <p>We can change the bot or stop running it. We do not promise that it will always be available or that its data will be kept. If we stop running it, Discord's rules require us to delete the data we got through Discord.</p>
 
       <h2 id="liability">Liability</h2>
       <p>We provide the bot as it is. As far as the law allows, we are not liable for damage caused by using the bot, by its answers, or by it not being available.</p>
@@ -94,6 +111,7 @@
   </div>
 
   <footer>
+    <p class="footer-links"><a href="privacy.html">Privacy Policy</a> <a href="terms.html">Terms of Service</a> <a href="mailto:tomades1@gmail.com">Contact</a></p>
     <p>Machmonstrum is not made or endorsed by Discord.</p>
   </footer>
 </body>
