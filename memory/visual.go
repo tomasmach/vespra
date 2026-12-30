@@ -153,42 +153,62 @@ func (s *Store) SaveVisual(ctx context.Context, opts VisualSaveOptions) (SaveRes
 }
 
 func (s *Store) pruneVisualLabel(ctx context.Context, serverID, normalizedLabel string) error {
-	rows, err := s.db.QueryContext(ctx,
+	n, err := s.deleteVisuals(ctx,
 		`SELECT id, file_path FROM visual_memories
 		 WHERE server_id = ? AND normalized_label = ? AND forgotten = 0
 		 ORDER BY created_at DESC LIMIT -1 OFFSET ?`,
 		serverID, normalizedLabel, maxVisualMemoriesPerLabel,
 	)
+	if n > 0 {
+		s.eraseDeleted(ctx)
+	}
+	return err
+}
+
+// deleteVisuals deletes the visual memories whose id and file_path query
+// selects and returns how many it deleted. One that fails does not stop the rest.
+func (s *Store) deleteVisuals(ctx context.Context, query string, args ...any) (int, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return fmt.Errorf("query old visual memories: %w", err)
+		return 0, fmt.Errorf("query visual memories to delete: %w", err)
 	}
 	defer rows.Close()
 
-	type oldVisual struct {
-		id       string
-		filePath string
-	}
-	var oldRows []oldVisual
+	filePaths := make(map[string]string)
 	for rows.Next() {
-		var old oldVisual
-		if err := rows.Scan(&old.id, &old.filePath); err != nil {
-			return fmt.Errorf("scan old visual memory: %w", err)
+		var id, filePath string
+		if err := rows.Scan(&id, &filePath); err != nil {
+			return 0, fmt.Errorf("scan visual memory to delete: %w", err)
 		}
-		oldRows = append(oldRows, old)
+		filePaths[id] = filePath
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return 0, fmt.Errorf("read visual memories to delete: %w", err)
 	}
-	for _, old := range oldRows {
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE visual_memories SET forgotten = 1, updated_at = ? WHERE id = ? AND server_id = ?`,
-			time.Now().UTC(), old.id, serverID,
-		); err != nil {
-			return fmt.Errorf("forget old visual memory: %w", err)
+
+	deleted := 0
+	var errs []error
+	for id, filePath := range filePaths {
+		if err := s.deleteVisual(ctx, id, filePath); err != nil {
+			errs = append(errs, err)
+			continue
 		}
-		if err := os.Remove(old.filePath); err != nil && !os.IsNotExist(err) {
-			slog.Warn("remove pruned visual memory file failed", "error", err, "path", old.filePath)
+		deleted++
+	}
+	return deleted, errors.Join(errs...)
+}
+
+// deleteVisual removes the file first, so that after a failure the row still
+// says what is left to delete. The stored path is out of date when the data
+// folder was moved since, so the file is looked for in the current one too.
+func (s *Store) deleteVisual(ctx context.Context, id, filePath string) error {
+	for _, path := range []string{filePath, filepath.Join(s.mediaDir, filepath.Base(filePath))} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove visual memory file: %w", err)
 		}
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM visual_memories WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("delete visual memory: %w", err)
 	}
 	return nil
 }
@@ -304,29 +324,16 @@ func (s *Store) GetVisual(ctx context.Context, serverID, id string) (VisualMemor
 	return out[0], nil
 }
 
-// ForgetVisual soft-deletes a visual memory and removes its stored file.
+// ForgetVisual deletes a visual memory and its stored file.
 func (s *Store) ForgetVisual(ctx context.Context, serverID, id string) error {
 	row, err := s.GetVisual(ctx, serverID, id)
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE visual_memories SET forgotten = 1, updated_at = ? WHERE id = ? AND server_id = ? AND forgotten = 0`,
-		time.Now().UTC(), id, serverID,
-	)
-	if err != nil {
-		return fmt.Errorf("forget visual memory: %w", err)
+	if err := s.deleteVisual(ctx, id, row.FilePath); err != nil {
+		return err
 	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check rows affected: %w", err)
-	}
-	if n == 0 {
-		return ErrMemoryNotFound
-	}
-	if err := os.Remove(row.FilePath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove visual memory file: %w", err)
-	}
+	s.eraseDeleted(ctx)
 	return nil
 }
 

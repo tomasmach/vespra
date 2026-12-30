@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -114,7 +115,23 @@ func NewRouter(ctx context.Context, cfgStore *config.Store, llmClient *llm.Clien
 		return nil, fmt.Errorf("open DM memory store: %w", err)
 	}
 	r.dmMemory = dmMem
+	r.openRemovedServers()
 	return r, nil
+}
+
+// openRemovedServers opens the databases of servers the config no longer has,
+// because old conversations are deleted only from open ones.
+func (r *Router) openRemovedServers() {
+	paths, err := filepath.Glob(filepath.Join(config.ResolveDataDir(r.globalDBPath), "agents", "*", "memory.db"))
+	if err != nil {
+		slog.Warn("failed to look for memory stores of removed servers", "error", err)
+		return
+	}
+	for _, path := range paths {
+		if _, err := r.memoryStore(path); err != nil {
+			slog.Warn("failed to open memory store of a removed server", "error", err, "path", path)
+		}
+	}
 }
 
 // memoryStore returns the store already open for the database at path, or opens
