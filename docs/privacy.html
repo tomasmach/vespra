@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy | Machmonstrum</title>
+  <meta name="description" content="What the Discord bot Machmonstrum reads and stores, for how long, who receives it and how to have it deleted.">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <header class="bar">
+    <a class="name" href="index.html">Machmonstrum</a>
+    <nav aria-label="Documents">
+      <a href="privacy.html" aria-current="page">Privacy</a>
+      <a href="terms.html">Terms</a>
+    </nav>
+  </header>
+
+  <div class="page">
+    <nav class="contents" aria-label="On this page">
+      <ul>
+        <li><a href="#who">Who is responsible</a></li>
+        <li><a href="#reads">What the bot reads</a></li>
+        <li><a href="#stores">What we store and for how long</a></li>
+        <li><a href="#why">Why we use the data</a></li>
+        <li><a href="#services">Services that receive data</a></li>
+        <li><a href="#training">AI training</a></li>
+        <li><a href="#access">Who can see the data</a></li>
+        <li><a href="#delete">See, correct or delete your data</a></li>
+        <li><a href="#rights">Your rights</a></li>
+        <li><a href="#security">Security</a></li>
+        <li><a href="#age">Age</a></li>
+        <li><a href="#website">This website</a></li>
+        <li><a href="#changes">Changes</a></li>
+      </ul>
+    </nav>
+
+    <main>
+      <h1>Privacy Policy</h1>
+      <p class="date">Effective from <mark>[EFFECTIVE DATE]</mark></p>
+      <p>This policy covers the Discord bot Machmonstrum ("the bot"). The bot runs on Vespra, an open source project. Anyone can run their own copy of Vespra, and this policy does not cover copies that other people run.</p>
+
+      <section class="summary" aria-labelledby="short">
+        <h2 id="short">In short</h2>
+        <ul>
+          <li>To answer, the bot reads recent messages in the channel, including messages from people who did not write to it, and sends them to an AI model.</li>
+          <li>It saves notes about people and some images until someone <a href="#delete">deletes them</a>. Records of its conversations are deleted after 30 days.</li>
+          <li>Message content goes to the <a href="#services">services listed here</a>. We do not sell it or use it for advertising.</li>
+          <li>To see, correct or delete your data, write to <a href="mailto:tomades1@gmail.com">tomades1@gmail.com</a>.</li>
+        </ul>
+      </section>
+
+      <h2 id="who">Who is responsible</h2>
+      <p>The bot is operated by <mark>[OPERATOR NAME]</mark>, based in the Czech Republic ("we"). We are the controller of the personal data described here. You can reach us at <a href="mailto:tomades1@gmail.com">tomades1@gmail.com</a>.</p>
+
+      <h2 id="reads">What the bot reads</h2>
+      <p>Discord sends the bot the messages from every channel it can see on a server, and the direct messages people send it. A message comes with its text, attachments, the author's name and user ID, and the server and channel it was posted in. Until a server is set up for the bot, the bot ignores its messages.</p>
+      <p>On a server that is set up, the bot uses messages in these ways:</p>
+      <ul>
+        <li><strong>Answering.</strong> When the bot answers, it reads recent messages in that channel, normally up to 50, and the images and GIFs from the last 30. It sends them to an AI model with your message, so that the answer fits the conversation.</li>
+        <li><strong>Deciding whether to answer.</strong> In its <code>smart</code> mode, the bot can send new messages and up to 12 earlier ones to an AI model to find out whether somebody is talking to it or needs help. In its <code>all</code> mode, it answers every message. Server managers choose the mode, also for single channels.</li>
+        <li><strong>Searching the channel.</strong> When someone asks what was said earlier or wants a recap, the bot searches or reads older messages in that channel.</li>
+        <li><strong>Learning emoji.</strong> The bot looks at recent messages in channels that everyone on the server can read, to learn what the server's custom emoji mean. It sends the emoji and up to three short examples of its use to an AI model, without mentions and links.</li>
+        <li><strong>Reactions.</strong> The bot notes who reacted to its own messages and with which emoji.</li>
+      </ul>
+      <p>While a conversation is going on, the bot keeps recent messages in its working memory. It drops them after the channel has been quiet for a while, normally 10 minutes, or when it restarts. Recently used images stay in working memory until newer ones replace them or the bot restarts.</p>
+
+      <h2 id="stores">What we store and for how long</h2>
+      <table>
+        <thead>
+          <tr><th scope="col">Data</th><th scope="col">What it contains</th><th scope="col">How long we keep it</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Memories</th>
+            <td data-label="What it contains">Short notes the bot writes from conversations, such as your preferences, plans, job, age, location, relationships or hobbies. With each note we store the server, the time, the user ID of the person it is about when the bot knows it, and a numeric form of the text that is used for searching.</td>
+            <td data-label="How long we keep it">Until the memory is deleted. The bot can also replace a memory with a newer version.</td>
+          </tr>
+          <tr>
+            <th scope="row">Remembered images</th>
+            <td data-label="What it contains">Images the bot saves to remember how a person or thing looks, with a name, a description, the user ID of the person when it is given, and the server, channel and message.</td>
+            <td data-label="How long we keep it">Until the image is deleted. The bot keeps the five newest images for each name and deletes older ones.</td>
+          </tr>
+          <tr>
+            <th scope="row">Conversation records</th>
+            <td data-label="What it contains">The messages the bot answered with their authors' names and user IDs, its answer, the channel, the time, and the results of the tools it used. These results can include older messages from the channel. Direct messages are included.</td>
+            <td data-label="How long we keep it">Up to 30 days. The oldest records go sooner when there are more than 10,000.</td>
+          </tr>
+          <tr>
+            <th scope="row">Reminders and tasks</th>
+            <td data-label="What it contains">The text of the reminder or task, who created it, the server, the channel and the schedule.</td>
+            <td data-label="How long we keep it">A one-time reminder until it is done or cancelled. A repeating one until it is cancelled.</td>
+          </tr>
+          <tr>
+            <th scope="row">Technical logs</th>
+            <td data-label="What it contains">Events and errors with server, channel and sometimes user IDs. Logs can also contain the full text sent to an AI model, which includes messages, names and memories, as well as web searches and image requests.</td>
+            <td data-label="How long we keep it">There is no fixed time limit. New entries push out old ones: we keep about 10,000 of the newest entries for each server and about 10,000 that are not linked to a server. A second copy in log files is limited by size.</td>
+          </tr>
+          <tr>
+            <th scope="row">Server settings</th>
+            <td data-label="What it contains">The server ID, language, response modes, channel IDs, the bot's personality on that server and the IDs of people the bot ignores. Also a short meaning of each custom emoji.</td>
+            <td data-label="How long we keep it">Until we remove them.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>The bot creates memories on its own during conversations. Nobody has to ask it to remember something. Please do not share passwords, health or financial information, or other sensitive details in conversations with it.</p>
+
+      <h2 id="why">Why we use the data</h2>
+      <p>We use the data to run the bot's features: to answer in context, remember what people told it, search the channel, work with images and send reminders. We use logs and conversation records to find errors and prevent abuse.</p>
+      <p>The legal basis is our legitimate interest in running the bot that a server's managers added, and in keeping it working and safe (Article 6(1)(f) GDPR). You can <a href="#rights">object to this</a>. When the law requires us to keep or hand over data, the basis is that legal obligation (Article 6(1)(c) GDPR).</p>
+      <p>We do not make decisions about you that have legal or similarly significant effects by automated means.</p>
+
+      <h2 id="services">Services that receive data</h2>
+      <p>The bot needs other companies to work. Which of the AI and search services below it uses depends on its settings and on the server.</p>
+      <table>
+        <thead>
+          <tr><th scope="col">Service</th><th scope="col">What it receives</th><th scope="col">What for</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">AI model services</th>
+            <td data-label="What it receives">Your message, recent channel messages, names and user IDs, related memories, images, GIFs and videos.</td>
+            <td data-label="What for">Writing answers, deciding whether to answer, creating memories and describing images. The services are <a href="https://www.experientiallabs.ai/privacy">Experiential Labs</a>, <a href="https://openrouter.ai/privacy">OpenRouter</a>, <a href="https://docs.z.ai/legal-agreement/privacy-policy">Z.ai (Zhipu AI)</a> and <a href="https://fireworks.ai/privacy-policy">Fireworks AI</a>. The first two pass requests on to the companies that run the chosen model.</td>
+          </tr>
+          <tr>
+            <th scope="row">Text search in memories</th>
+            <td data-label="What it receives">The text of memories and of messages the bot answers.</td>
+            <td data-label="What for">Turning text into numbers, so that the bot can find memories by meaning. This is done by <a href="https://openai.com/policies/privacy-policy/">OpenAI</a>, Experiential Labs or OpenRouter.</td>
+          </tr>
+          <tr>
+            <th scope="row"><a href="https://fal.ai/legal/privacy-policy">fal.ai</a></th>
+            <td data-label="What it receives">The description of the image to make and the images to edit or use as a reference.</td>
+            <td data-label="What for">Making and editing images.</td>
+          </tr>
+          <tr>
+            <th scope="row">Web search</th>
+            <td data-label="What it receives">The search query, which the bot writes from the conversation.</td>
+            <td data-label="What for">Searching the web with <a href="https://api-dashboard.search.brave.com/documentation/resources/privacy-notice">Brave Search</a> or Z.ai (Zhipu AI).</td>
+          </tr>
+          <tr>
+            <th scope="row">Websites</th>
+            <td data-label="What it receives">The address of the page and the IP address of our server, not yours.</td>
+            <td data-label="What for">Reading a web page to answer a question.</td>
+          </tr>
+          <tr>
+            <th scope="row">Hosting</th>
+            <td data-label="What it receives">Everything we store.</td>
+            <td data-label="What for">Running the server the bot is on. Our provider is <mark>[HOSTING PROVIDER AND COUNTRY]</mark>.</td>
+          </tr>
+          <tr>
+            <th scope="row"><a href="https://discord.com/privacy">Discord</a></th>
+            <td data-label="What it receives">The bot's answers, images and reactions.</td>
+            <td data-label="What for">Showing them in the channel. Discord handles your data under its own policy.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>Some of these companies process data outside the European Economic Area, for example in the United States, Singapore or China. Write to us if you want to know which services handle your data and what safeguards apply to the transfer.</p>
+      <p>We do not sell personal data or give it to advertisers or data brokers. We hand data over to authorities only when the law requires it.</p>
+
+      <h2 id="training">AI training</h2>
+      <p>We do not use your messages, images or memories to train AI models.</p>
+      <p><mark>[TRAINING BY AI SERVICES: state here whether the services above may use the content for training, once their account settings are confirmed]</mark></p>
+
+      <h2 id="access">Who can see the data</h2>
+      <ul>
+        <li><strong>People on the same server.</strong> Memories and remembered images belong to the whole server. The bot can use something it learned in one channel when it answers in another channel of that server, even if not everyone there can see the first channel. It does not use them on other servers.</li>
+        <li><strong>Server managers.</strong> By default, people with the Manage Server permission can search and delete the server's memories with the <code>/memory</code> commands.</li>
+        <li><strong>Us.</strong> As the operator, we can read everything we store, including records of direct messages. We do so to fix problems, deal with abuse and handle requests.</li>
+        <li><strong>The services listed above</strong>, for the purposes given there.</li>
+      </ul>
+      <p>Memories from direct messages are kept separately for each person. The bot does not use them on servers.</p>
+
+      <h2 id="delete">See, correct or delete your data</h2>
+      <h3>In Discord</h3>
+      <ul>
+        <li>Ask the bot what it remembers about you, and tell it to forget or correct something. Do it on the server where it learned it, or in direct messages if you told it there. An AI model handles these requests and can miss something, so write to us if you want to be sure.</li>
+        <li>A server manager can use <code>/memory search</code> to find a memory and <code>/memory forget</code> to delete it.</li>
+        <li>Ask the bot to list or cancel reminders.</li>
+      </ul>
+      <h3>By email</h3>
+      <p>Write to <a href="mailto:tomades1@gmail.com">tomades1@gmail.com</a> to get a copy of your data, or to have it corrected or deleted. This includes remembered images, conversation records and logs. Tell us:</p>
+      <ul>
+        <li>your Discord user ID and username,</li>
+        <li>the servers where you met the bot,</li>
+        <li>names the bot may know you by, because a memory does not always contain a user ID.</li>
+      </ul>
+      <p>We may ask you to confirm that the Discord account is yours. We reply within one month. If a request is complex, the law lets us take up to two more months, and we would tell you why.</p>
+      <h3>What deletion does</h3>
+      <ul>
+        <li>A deleted memory or remembered image is removed from the bot's database for good. Conversation records and logs can still mention it until they are deleted as described <a href="#stores">above</a>, or sooner if you ask us by email.</li>
+        <li>Deleting or editing a message in Discord does not change a memory, image or record the bot already made from it.</li>
+        <li>Removing the bot from a server stops it from reading that server, but does not delete the stored data. A server manager can ask us by email to delete it.</li>
+        <li><mark>[BACKUPS: state whether backups exist and when deleted data disappears from them]</mark></li>
+      </ul>
+      <h3>If you do not want the bot to read your messages</h3>
+      <p>We can make the bot ignore you on a server. It then does not answer you and leaves your messages out of the conversation it follows. It can still come across your messages when someone else quotes you or asks it to search the channel, and images you post can still be among the recent images it looks at. Server managers can also turn the bot off in a channel or take away its access to it.</p>
+
+      <h2 id="rights">Your rights</h2>
+      <p>Under the GDPR you can ask us for access to your data, a copy of it, correction, deletion, or a limit on how we use it. You can object to our use of your data for reasons that relate to your situation. Where the conditions of the law are met, you can also receive your data in a portable format. Using these rights is free.</p>
+      <p>You can complain to the data protection authority in your country. In the Czech Republic it is the <a href="https://uoou.gov.cz/">Office for Personal Data Protection</a> (Úřad pro ochranu osobních údajů).</p>
+
+      <h2 id="security">Security</h2>
+      <p>The bot connects to Discord and to the AI, image and search services over encrypted connections. Memories, images and conversation records of each server are kept apart from those of other servers. No system is completely safe. If a breach puts your data at risk, we will tell the authorities, Discord and the people affected as the law and Discord's rules require.</p>
+
+      <h2 id="age">Age</h2>
+      <p>The bot is only for people who may use Discord, which means at least 13 years old, or older where the law of your country says so. If you believe that the bot stored data about a younger child, write to us and we will delete it.</p>
+
+      <h2 id="website">This website</h2>
+      <p>This website has no cookies, analytics or scripts. It is hosted on GitHub Pages, and GitHub logs visitors' IP addresses for security. See the <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub Privacy Statement</a>.</p>
+
+      <h2 id="changes">Changes</h2>
+      <p>When we change this policy, we update this page and the date at the top. Earlier versions are in the <a href="https://github.com/tomasmach/vespra/commits/main/docs/privacy.html">public history of this page</a>.</p>
+    </main>
+  </div>
+
+  <footer>
+    <p>Machmonstrum is not made or endorsed by Discord.</p>
+  </footer>
+</body>
+</html>
